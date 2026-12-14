@@ -41,20 +41,26 @@ jobs:
 
       - name: Ensure debug keystore exists for debugConfig signing
         run: |
+          EXPECTED_SHA256="ddd9098c87777d746f77b5832e72ecf45fbe1df3da317821f1eec87d407bf6e7"
           if [ -f debug.keystore.base64 ]; then
             base64 -d debug.keystore.base64 > debug.keystore
             echo "Decoded persistent keystore from debug.keystore.base64 to debug.keystore"
           elif [ ! -f debug.keystore ]; then
-            echo "Persistent debug.keystore.base64 not found; generating temporary debug.keystore"
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+            echo "ERROR: debug.keystore.base64 is missing from the repository root."
+            exit 1
+          fi
+          KEYSTORE_SHA256=$(keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey \
+            | sed -n 's/^Certificate fingerprint (SHA-256):[[:space:]]*//p' \
+            | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]:')
+          if [ -z "$KEYSTORE_SHA256" ]; then
+            echo "ERROR: Could not read SHA-256 fingerprint from decoded debug.keystore."
+            exit 1
+          fi
+          echo "Decoded keystore SHA-256: $KEYSTORE_SHA256"
+          if [ "$KEYSTORE_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "ERROR: Repository debug.keystore.base64 ($KEYSTORE_SHA256) does not match expected persistent keystore ($EXPECTED_SHA256)."
+            echo "Push the project's root debug.keystore.base64 to GitHub so both environments use the same signing key."
+            exit 1
           fi
 
       - name: Grant execute permission for Gradle wrapper
