@@ -1,0 +1,1153 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.MoneyAllocationEntity
+import com.example.ui.MoneyUiState
+import com.example.ui.MonoliteUiState
+import com.example.ui.components.MonolitePillButton
+import com.example.ui.theme.DimGraphite
+import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.MutedAsh
+import com.example.ui.theme.ObsidianBorder
+import com.example.ui.theme.ObsidianBorderSubtle
+import com.example.ui.theme.ObsidianCard
+import com.example.ui.theme.ObsidianElevated
+import com.example.ui.theme.ObsidianVoid
+import com.example.ui.theme.PureLumen
+import com.example.ui.theme.SilverText
+import com.example.ui.theme.SoftLumen
+import java.text.NumberFormat
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private val AllocationLuminancePalette = listOf(
+    PureLumen,
+    Color(0xFFD4D4DE),
+    Color(0xFFA2A2B2),
+    Color(0xFF767686),
+    Color(0xFF535362),
+    Color(0xFF3E3E4B)
+)
+
+private fun sliceColorForIndex(index: Int): Color =
+    AllocationLuminancePalette[index % AllocationLuminancePalette.size]
+
+private fun formatMoney(amount: Double, symbol: String): String {
+    val formatter = NumberFormat.getNumberInstance(Locale.US).apply {
+        minimumFractionDigits = if (abs(amount - amount.roundToInt()) < 0.005) 0 else 2
+        maximumFractionDigits = 2
+    }
+    val prefix = if (amount < 0) "-" else ""
+    return "$prefix$symbol${formatter.format(abs(amount))}"
+}
+
+private fun isValidDecimalInput(input: String): Boolean {
+    if (input.length > 12) return false
+    if (!input.all { it.isDigit() || it == '.' }) return false
+    if (input.count { it == '.' } > 1) return false
+    val fraction = input.substringAfter('.', "")
+    return fraction.length <= 2
+}
+
+private fun formatEditableNumber(amount: Double): String {
+    return if (abs(amount - amount.roundToInt()) < 0.005) {
+        amount.roundToInt().toString()
+    } else {
+        String.format(Locale.US, "%.2f", amount)
+    }
+}
+
+@Composable
+fun MoneyScreen(
+    uiState: MonoliteUiState,
+    onSaveBudget: (totalAmount: Double, currencySymbol: String) -> Unit,
+    onAddAllocation: (category: String, amount: Double, note: String) -> Unit,
+    onUpdateAllocation: (MoneyAllocationEntity, category: String, amount: Double, note: String) -> Unit,
+    onDeleteAllocation: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val money = uiState.money
+    var showBudgetDialog by remember { mutableStateOf(false) }
+    var showAddAllocationDialog by remember { mutableStateOf(false) }
+    var editingAllocation by remember { mutableStateOf<MoneyAllocationEntity?>(null) }
+    var selectedSliceIndex by remember { mutableStateOf<Int?>(null) }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val isWide = maxWidth >= 660.dp
+
+            if (isWide) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 24.dp, vertical = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(24.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState())
+                            .padding(bottom = 84.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        MoneyHeaderRow(
+                            money = money,
+                            onEditBudget = { showBudgetDialog = true }
+                        )
+                        CapitalSummaryCard(
+                            money = money,
+                            onEditBudget = { showBudgetDialog = true }
+                        )
+                        MoneyDistributionGraphCard(
+                            money = money,
+                            selectedIndex = selectedSliceIndex,
+                            onSelectSlice = { idx ->
+                                selectedSliceIndex = if (selectedSliceIndex == idx) null else idx
+                            }
+                        )
+                    }
+
+                    AllocationsColumn(
+                        money = money,
+                        selectedIndex = selectedSliceIndex,
+                        onSelectSlice = { idx ->
+                            selectedSliceIndex = if (selectedSliceIndex == idx) null else idx
+                        },
+                        onEditAllocation = { editingAllocation = it },
+                        onDeleteAllocation = onDeleteAllocation,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .widthIn(max = 640.dp)
+                        .align(Alignment.TopCenter),
+                    contentPadding = PaddingValues(
+                        start = 20.dp,
+                        end = 20.dp,
+                        top = 14.dp,
+                        bottom = 110.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    item {
+                        MoneyHeaderRow(
+                            money = money,
+                            onEditBudget = { showBudgetDialog = true }
+                        )
+                    }
+
+                    item {
+                        CapitalSummaryCard(
+                            money = money,
+                            onEditBudget = { showBudgetDialog = true }
+                        )
+                    }
+
+                    item {
+                        MoneyDistributionGraphCard(
+                            money = money,
+                            selectedIndex = selectedSliceIndex,
+                            onSelectSlice = { idx ->
+                                selectedSliceIndex = if (selectedSliceIndex == idx) null else idx
+                            }
+                        )
+                    }
+
+                    item {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "YOUR ALLOCATIONS",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedAsh
+                            )
+                            Text(
+                                text = "${money.allocations.size} buckets",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = SilverText
+                            )
+                        }
+                    }
+
+                    if (money.allocations.isEmpty()) {
+                        item {
+                            EmptyAllocationCard(onAdd = { showAddAllocationDialog = true })
+                        }
+                    } else {
+                        val baseTotal = maxOf(money.totalAmount, money.allocatedTotal, 1.0)
+                        itemsIndexed(
+                            items = money.allocations,
+                            key = { _, item -> item.id }
+                        ) { idx, allocation ->
+                            AllocationRowCard(
+                                allocation = allocation,
+                                currencySymbol = money.currencySymbol,
+                                baseTotal = baseTotal,
+                                swatchColor = sliceColorForIndex(idx),
+                                isSelected = selectedSliceIndex == idx,
+                                onSelect = {
+                                    selectedSliceIndex = if (selectedSliceIndex == idx) null else idx
+                                },
+                                onEdit = { editingAllocation = allocation },
+                                onDelete = { onDeleteAllocation(allocation.id) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        FloatingActionButton(
+            onClick = { showAddAllocationDialog = true },
+            containerColor = PureLumen,
+            contentColor = ObsidianVoid,
+            shape = RoundedCornerShape(50),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 20.dp, bottom = 20.dp)
+                .testTag("add_allocation_button")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(imageVector = Icons.Filled.Add, contentDescription = null)
+                Text(
+                    text = "Allocate",
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+        }
+    }
+
+    if (showBudgetDialog) {
+        BudgetEditorDialog(
+            initialAmount = money.totalAmount,
+            initialCurrency = money.currencySymbol,
+            onDismiss = { showBudgetDialog = false },
+            onConfirm = { total, symbol ->
+                onSaveBudget(total, symbol)
+                showBudgetDialog = false
+            }
+        )
+    }
+
+    if (showAddAllocationDialog) {
+        AllocationEditorDialog(
+            currencySymbol = money.currencySymbol,
+            remainingHint = money.remainingAmount,
+            onDismiss = { showAddAllocationDialog = false },
+            onConfirm = { category, amount, note ->
+                onAddAllocation(category, amount, note)
+                showAddAllocationDialog = false
+            }
+        )
+    }
+
+    editingAllocation?.let { target ->
+        AllocationEditorDialog(
+            existing = target,
+            currencySymbol = money.currencySymbol,
+            remainingHint = money.remainingAmount + target.amount,
+            onDismiss = { editingAllocation = null },
+            onConfirm = { category, amount, note ->
+                onUpdateAllocation(target, category, amount, note)
+                editingAllocation = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun MoneyHeaderRow(
+    money: MoneyUiState,
+    onEditBudget: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column {
+            Text(
+                text = "MONEY MANAGEMENT",
+                style = MaterialTheme.typography.labelSmall,
+                color = MutedAsh
+            )
+            Text(
+                text = "Capital Allocation",
+                style = MaterialTheme.typography.headlineMedium,
+                color = PureLumen
+            )
+        }
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(ObsidianElevated)
+                .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
+                .clickable(onClick = onEditBudget)
+                .padding(horizontal = 14.dp, vertical = 9.dp)
+                .testTag("edit_total_money_button"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.AccountBalanceWallet,
+                contentDescription = "Set total money",
+                tint = PureLumen,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = if (money.totalAmount > 0.0) "Edit Total" else "Set Total",
+                style = MaterialTheme.typography.labelMedium,
+                color = PureLumen
+            )
+        }
+    }
+}
+
+@Composable
+private fun CapitalSummaryCard(
+    money: MoneyUiState,
+    onEditBudget: () -> Unit
+) {
+    val allocatedPct = if (money.totalAmount > 0.0) {
+        ((money.allocatedTotal / money.totalAmount) * 100.0).roundToInt()
+    } else 0
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .background(ObsidianCard)
+            .border(1.dp, ObsidianBorder, RoundedCornerShape(22.dp))
+            .clickable(onClick = onEditBudget)
+            .padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Bottom
+        ) {
+            Column {
+                Text(
+                    text = "TOTAL AVAILABLE MONEY",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedAsh
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = formatMoney(money.totalAmount, money.currencySymbol),
+                    style = MaterialTheme.typography.displaySmall.copy(
+                        fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = PureLumen
+                )
+            }
+            Text(
+                text = if (money.totalAmount > 0.0) "$allocatedPct% allotted" else "Tap to set",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (money.isOverAllocated) PureLumen else SilverText
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            SummaryMetricTile(
+                label = "ALLOCATED",
+                value = formatMoney(money.allocatedTotal, money.currencySymbol),
+                highlighted = false,
+                modifier = Modifier.weight(1f)
+            )
+            SummaryMetricTile(
+                label = if (money.isOverAllocated) "OVER BUDGET" else "UNALLOCATED",
+                value = if (money.isOverAllocated) {
+                    formatMoney(abs(money.remainingAmount), money.currencySymbol)
+                } else {
+                    formatMoney(money.remainingAmount.coerceAtLeast(0.0), money.currencySymbol)
+                },
+                highlighted = money.isOverAllocated,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SummaryMetricTile(
+    label: String,
+    value: String,
+    highlighted: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(ObsidianVoid)
+            .border(
+                width = 1.dp,
+                color = if (highlighted) PureLumen.copy(alpha = 0.7f) else ObsidianBorderSubtle,
+                shape = RoundedCornerShape(14.dp)
+            )
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (highlighted) PureLumen else MutedAsh
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
+            color = PureLumen,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun MoneyDistributionGraphCard(
+    money: MoneyUiState,
+    selectedIndex: Int?,
+    onSelectSlice: (Int) -> Unit
+) {
+    val allocations = money.allocations
+    val totalBase = maxOf(money.totalAmount, money.allocatedTotal)
+    val unallocated = (money.totalAmount - money.allocatedTotal).coerceAtLeast(0.0)
+
+    val sweepProgress = remember { Animatable(0f) }
+    LaunchedEffect(allocations.size, money.totalAmount, money.allocatedTotal) {
+        sweepProgress.snapTo(0f)
+        sweepProgress.animateTo(1f, tween(800, easing = FastOutSlowInEasing))
+    }
+
+    val selectedAlloc = selectedIndex?.let { allocations.getOrNull(it) }
+    val centerTitle = selectedAlloc?.category ?: "ALLOCATED"
+    val centerAmount = selectedAlloc?.let { formatMoney(it.amount, money.currencySymbol) }
+        ?: formatMoney(money.allocatedTotal, money.currencySymbol)
+    val centerSub = if (selectedAlloc != null && totalBase > 0.0) {
+        "${((selectedAlloc.amount / totalBase) * 100.0).roundToInt()}% of money"
+    } else if (money.totalAmount > 0.0) {
+        "${((money.allocatedTotal / money.totalAmount) * 100.0).roundToInt()}% of total"
+    } else {
+        "${allocations.size} items"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .background(ObsidianCard)
+            .border(1.dp, ObsidianBorder, RoundedCornerShape(22.dp))
+            .padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = "WHERE YOUR MONEY GOES",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedAsh
+                )
+                Text(
+                    text = "Allocation Graph",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = PureLumen
+                )
+            }
+            if (selectedAlloc != null) {
+                Text(
+                    text = "Clear focus",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SilverText,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(ObsidianElevated)
+                        .clickable { onSelectSlice(selectedIndex) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                )
+            }
+        }
+
+        if (totalBase <= 0.0 || allocations.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(176.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.size(152.dp)) {
+                    drawArc(
+                        color = DimGraphite.copy(alpha = 0.5f),
+                        startAngle = 0f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        style = Stroke(width = 22.dp.toPx(), cap = StrokeCap.Butt)
+                    )
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = formatMoney(0.0, money.currencySymbol),
+                        style = MaterialTheme.typography.titleLarge.copy(fontFamily = MonoFontFamily),
+                        color = SilverText
+                    )
+                    Text(
+                        text = "Add money & allocations",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MutedAsh
+                    )
+                }
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(210.dp)
+                    .clickable {
+                        if (allocations.isNotEmpty()) {
+                            val next = if (selectedIndex == null) 0 else (selectedIndex + 1) % allocations.size
+                            onSelectSlice(next)
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.size(186.dp)) {
+                    val strokePx = 24.dp.toPx()
+                    val selectedStrokePx = 30.dp.toPx()
+                    val pad = selectedStrokePx / 2f + 2.dp.toPx()
+                    val arcSize = Size(size.width - pad * 2f, size.height - pad * 2f)
+                    val topLeft = Offset(pad, pad)
+
+                    // Base ring
+                    drawArc(
+                        color = ObsidianElevated,
+                        startAngle = 0f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = Stroke(width = strokePx)
+                    )
+
+                    var currentAngle = -90f
+                    val gapDegrees = if (allocations.size > 1 || unallocated > 0.0) 2.5f else 0f
+
+                    allocations.forEachIndexed { idx, alloc ->
+                        val rawSweep = ((alloc.amount / totalBase).toFloat() * 360f) * sweepProgress.value
+                        val drawSweep = (rawSweep - gapDegrees).coerceAtLeast(1.5f)
+                        val isSel = selectedIndex == idx
+                        val alpha = if (selectedIndex == null || isSel) 1f else 0.34f
+                        drawArc(
+                            color = sliceColorForIndex(idx).copy(alpha = alpha),
+                            startAngle = currentAngle,
+                            sweepAngle = drawSweep,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(
+                                width = if (isSel) selectedStrokePx else strokePx,
+                                cap = StrokeCap.Butt
+                            )
+                        )
+                        currentAngle += rawSweep
+                    }
+
+                    if (unallocated > 0.0) {
+                        val rawSweep = ((unallocated / totalBase).toFloat() * 360f) * sweepProgress.value
+                        val drawSweep = (rawSweep - gapDegrees).coerceAtLeast(1f)
+                        drawArc(
+                            color = DimGraphite.copy(alpha = 0.5f),
+                            startAngle = currentAngle,
+                            sweepAngle = drawSweep,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokePx * 0.72f, cap = StrokeCap.Butt)
+                        )
+                    }
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 28.dp)
+                ) {
+                    Text(
+                        text = centerTitle.uppercase(Locale.US),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = MutedAsh,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = centerAmount,
+                        style = MaterialTheme.typography.titleLarge.copy(fontFamily = MonoFontFamily),
+                        color = PureLumen,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = centerSub,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SilverText
+                    )
+                }
+            }
+
+            // Proportional distribution bar list
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                allocations.forEachIndexed { idx, alloc ->
+                    val fraction = (alloc.amount / totalBase).toFloat().coerceIn(0f, 1f)
+                    val animatedFrac by animateFloatAsState(
+                        targetValue = fraction,
+                        animationSpec = tween(600, easing = FastOutSlowInEasing),
+                        label = "bar_$idx"
+                    )
+                    val pct = (fraction * 100f).roundToInt()
+                    val isSel = selectedIndex == idx
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onSelectSlice(idx) }
+                            .padding(vertical = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(9.dp)
+                                        .clip(CircleShape)
+                                        .background(sliceColorForIndex(idx))
+                                )
+                                Text(
+                                    text = alloc.category,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (isSel || selectedIndex == null) PureLumen else SilverText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = "${formatMoney(alloc.amount, money.currencySymbol)} • $pct%",
+                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                                color = SilverText
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(ObsidianVoid)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .fillMaxWidth(animatedFrac)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(sliceColorForIndex(idx))
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AllocationsColumn(
+    money: MoneyUiState,
+    selectedIndex: Int?,
+    onSelectSlice: (Int) -> Unit,
+    onEditAllocation: (MoneyAllocationEntity) -> Unit,
+    onDeleteAllocation: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val baseTotal = maxOf(money.totalAmount, money.allocatedTotal, 1.0)
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(top = 4.dp, bottom = 104.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        if (money.allocations.isEmpty()) {
+            item { EmptyAllocationCard(onAdd = {}) }
+        } else {
+            itemsIndexed(
+                items = money.allocations,
+                key = { _, item -> item.id }
+            ) { idx, item ->
+                AllocationRowCard(
+                    allocation = item,
+                    currencySymbol = money.currencySymbol,
+                    baseTotal = baseTotal,
+                    swatchColor = sliceColorForIndex(idx),
+                    isSelected = selectedIndex == idx,
+                    onSelect = { onSelectSlice(idx) },
+                    onEdit = { onEditAllocation(item) },
+                    onDelete = { onDeleteAllocation(item.id) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AllocationRowCard(
+    allocation: MoneyAllocationEntity,
+    currencySymbol: String,
+    baseTotal: Double,
+    swatchColor: Color,
+    isSelected: Boolean,
+    onSelect: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val pct = ((allocation.amount / baseTotal) * 100.0).roundToInt()
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(if (isSelected) ObsidianElevated else ObsidianCard)
+            .border(
+                width = 1.dp,
+                color = if (isSelected) PureLumen.copy(alpha = 0.65f) else ObsidianBorderSubtle,
+                shape = RoundedCornerShape(18.dp)
+            )
+            .clickable(onClick = onSelect)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("allocation_card_${allocation.id}"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(12.dp)
+                .clip(CircleShape)
+                .background(swatchColor)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = allocation.category,
+                style = MaterialTheme.typography.titleMedium,
+                color = PureLumen,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "${formatMoney(allocation.amount, currencySymbol)} ($pct%)",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                    color = SoftLumen
+                )
+                if (allocation.note.isNotBlank()) {
+                    Text(
+                        text = "• ${allocation.note}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedAsh,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        IconButton(
+            onClick = onEdit,
+            modifier = Modifier.size(40.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Edit,
+                contentDescription = "Edit allocation",
+                tint = SilverText,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        IconButton(
+            onClick = onDelete,
+            modifier = Modifier.size(40.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.DeleteOutline,
+                contentDescription = "Delete allocation",
+                tint = MutedAsh,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun EmptyAllocationCard(onAdd: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(ObsidianCard)
+            .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(20.dp))
+            .clickable(onClick = onAdd)
+            .padding(22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "No allocations yet",
+            style = MaterialTheme.typography.titleMedium,
+            color = PureLumen
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Set how much money you have and allot portions to your own categories like Rent, Savings, Food, or Gear.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MutedAsh
+        )
+    }
+}
+
+@Composable
+private fun moneyDialogFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = PureLumen,
+    unfocusedTextColor = PureLumen,
+    focusedBorderColor = PureLumen,
+    unfocusedBorderColor = ObsidianBorder,
+    focusedLabelColor = PureLumen,
+    unfocusedLabelColor = SilverText,
+    cursorColor = PureLumen,
+    focusedContainerColor = ObsidianVoid,
+    unfocusedContainerColor = ObsidianVoid
+)
+
+@Composable
+private fun BudgetEditorDialog(
+    initialAmount: Double,
+    initialCurrency: String,
+    onDismiss: () -> Unit,
+    onConfirm: (Double, String) -> Unit
+) {
+    var amountText by remember {
+        mutableStateOf(
+            if (initialAmount > 0.0) {
+                if (abs(initialAmount - initialAmount.roundToInt()) < 0.005) {
+                    initialAmount.roundToInt().toString()
+                } else {
+                    initialAmount.toString()
+                }
+            } else ""
+        )
+    }
+    var currency by remember { mutableStateOf(initialCurrency) }
+    val parsed = amountText.toDoubleOrNull()
+    val valid = parsed != null && parsed >= 0.0
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ObsidianCard,
+        titleContentColor = PureLumen,
+        textContentColor = SilverText,
+        shape = RoundedCornerShape(24.dp),
+        title = {
+            Text(
+                text = "Set Total Money",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Enter how much total money you have to allocate across your categories.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = SilverText
+                )
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = { input ->
+                        if (isValidDecimalInput(input)) {
+                            amountText = input
+                        }
+                    },
+                    label = { Text("Total Amount ($currency)") },
+                    placeholder = { Text("e.g. 2500") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    colors = moneyDialogFieldColors(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("budget_amount_input")
+                )
+                Text(
+                    text = "Currency",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedAsh
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("$", "₹", "€", "£").forEach { sym ->
+                        val selected = currency == sym
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) PureLumen else ObsidianElevated)
+                                .border(1.dp, if (selected) PureLumen else ObsidianBorder, RoundedCornerShape(10.dp))
+                                .clickable { currency = sym }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = sym,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (selected) ObsidianVoid else PureLumen
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            MonolitePillButton(
+                text = "Save",
+                filled = valid,
+                onClick = {
+                    if (parsed != null && parsed >= 0.0) {
+                        onConfirm(parsed, currency)
+                    }
+                },
+                modifier = Modifier.testTag("confirm_budget_button")
+            )
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = SilverText)
+            }
+        }
+    )
+}
+
+@Composable
+private fun AllocationEditorDialog(
+    existing: MoneyAllocationEntity? = null,
+    currencySymbol: String,
+    remainingHint: Double,
+    onDismiss: () -> Unit,
+    onConfirm: (category: String, amount: Double, note: String) -> Unit
+) {
+    var category by remember { mutableStateOf(existing?.category ?: "") }
+    var amountText by remember {
+        mutableStateOf(
+            if (existing != null) {
+                if (abs(existing.amount - existing.amount.roundToInt()) < 0.005) {
+                    existing.amount.roundToInt().toString()
+                } else {
+                    existing.amount.toString()
+                }
+            } else ""
+        )
+    }
+    var note by remember { mutableStateOf(existing?.note ?: "") }
+    val parsedAmount = amountText.toDoubleOrNull() ?: 0.0
+    val valid = category.isNotBlank() && parsedAmount > 0.0
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ObsidianCard,
+        titleContentColor = PureLumen,
+        textContentColor = SilverText,
+        shape = RoundedCornerShape(24.dp),
+        title = {
+            Text(
+                text = if (existing == null) "Allocate Money" else "Edit Allocation",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = category,
+                    onValueChange = { category = it },
+                    label = { Text("Category Name") },
+                    placeholder = { Text("e.g. Savings, Rent, Food, Travel") },
+                    singleLine = true,
+                    colors = moneyDialogFieldColors(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("allocation_category_input")
+                )
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = { input ->
+                        if (isValidDecimalInput(input)) {
+                            amountText = input
+                        }
+                    },
+                    label = { Text("Amount ($currencySymbol)") },
+                    placeholder = {
+                        Text(
+                            if (remainingHint > 0.0) {
+                                "Available: ${formatMoney(remainingHint, currencySymbol)}"
+                            } else "e.g. 500"
+                        )
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    colors = moneyDialogFieldColors(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("allocation_amount_input")
+                )
+                if (remainingHint > 0.0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Remaining: ${formatMoney(remainingHint, currencySymbol)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedAsh
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(ObsidianElevated)
+                                .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
+                                .clickable {
+                                    amountText = formatEditableNumber(remainingHint)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .testTag("fill_remaining_allocation_button")
+                        ) {
+                            Text(
+                                text = "Fill Remaining",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PureLumen
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it },
+                    label = { Text("Note (Optional)") },
+                    placeholder = { Text("e.g. Monthly reserve") },
+                    singleLine = true,
+                    colors = moneyDialogFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            MonolitePillButton(
+                text = if (existing == null) "Add" else "Save",
+                filled = valid,
+                onClick = {
+                    if (valid) {
+                        onConfirm(category.trim(), parsedAmount, note.trim())
+                    }
+                },
+                modifier = Modifier.testTag("confirm_allocation_button")
+            )
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = SilverText)
+            }
+        }
+    )
+}

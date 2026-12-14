@@ -16,6 +16,8 @@ class PomodoroTimerStore(context: Context) {
 
     companion object {
         private const val KEY_TARGET_MINUTES = "target_minutes"
+        private const val KEY_REST_MINUTES = "rest_minutes"
+        private const val KEY_PRESET_NAME = "preset_name"
         private const val KEY_IS_BREAK = "is_break_phase"
         private const val KEY_IS_RUNNING = "is_running"
         private const val KEY_RUNNING_STARTED_AT = "running_started_at"
@@ -38,9 +40,11 @@ class PomodoroTimerStore(context: Context) {
     @Synchronized
     fun readSnapshot(nowMillis: Long = System.currentTimeMillis()): LivePomodoroSnapshot {
         val targetMinutes = prefs.getInt(KEY_TARGET_MINUTES, 25).coerceIn(1, 180)
+        val restMinutes = prefs.getInt(KEY_REST_MINUTES, 5).coerceIn(1, 60)
+        val presetName = prefs.getString(KEY_PRESET_NAME, "Classic") ?: "Classic"
         val isBreak = prefs.getBoolean(KEY_IS_BREAK, false)
         val isRunning = prefs.getBoolean(KEY_IS_RUNNING, false)
-        val defaultRemaining = (if (isBreak) 5 else targetMinutes) * 60L
+        val defaultRemaining = (if (isBreak) restMinutes else targetMinutes) * 60L
         val baseRemaining = prefs.getLong(KEY_BASE_REMAINING, defaultRemaining).coerceAtLeast(0L)
         val baseElapsed = prefs.getLong(KEY_BASE_ELAPSED, 0L).coerceAtLeast(0L)
         val startedAt = prefs.getLong(KEY_RUNNING_STARTED_AT, nowMillis)
@@ -59,6 +63,8 @@ class PomodoroTimerStore(context: Context) {
             LivePomodoroSnapshot(
                 uiState = PomodoroUiState(
                     targetMinutes = targetMinutes,
+                    restMinutes = restMinutes,
+                    presetName = presetName,
                     remainingSeconds = remaining,
                     elapsedSeconds = elapsed,
                     isRunning = !expired,
@@ -73,6 +79,8 @@ class PomodoroTimerStore(context: Context) {
             LivePomodoroSnapshot(
                 uiState = PomodoroUiState(
                     targetMinutes = targetMinutes,
+                    restMinutes = restMinutes,
+                    presetName = presetName,
                     remainingSeconds = baseRemaining,
                     elapsedSeconds = baseElapsed,
                     isRunning = false,
@@ -87,17 +95,26 @@ class PomodoroTimerStore(context: Context) {
     }
 
     @Synchronized
-    fun selectTargetMinutes(minutes: Int) {
+    fun selectPreset(focusMinutes: Int, restMinutes: Int, presetName: String) {
         val current = readSnapshot().uiState
         if (current.isRunning) return
-        val clamped = minutes.coerceIn(1, 180)
+        val clampedFocus = focusMinutes.coerceIn(1, 180)
+        val clampedRest = restMinutes.coerceIn(1, 60)
         prefs.edit()
-            .putInt(KEY_TARGET_MINUTES, clamped)
+            .putInt(KEY_TARGET_MINUTES, clampedFocus)
+            .putInt(KEY_REST_MINUTES, clampedRest)
+            .putString(KEY_PRESET_NAME, presetName.ifBlank { "${clampedFocus}/${clampedRest}" })
             .putBoolean(KEY_IS_BREAK, false)
             .putBoolean(KEY_IS_RUNNING, false)
-            .putLong(KEY_BASE_REMAINING, clamped * 60L)
+            .putLong(KEY_BASE_REMAINING, clampedFocus * 60L)
             .putLong(KEY_BASE_ELAPSED, 0L)
             .apply()
+    }
+
+    @Synchronized
+    fun selectTargetMinutes(minutes: Int) {
+        val current = readSnapshot().uiState
+        selectPreset(minutes, current.restMinutes, "${minutes}m Custom")
     }
 
     @Synchronized
@@ -163,10 +180,11 @@ class PomodoroTimerStore(context: Context) {
 
     @Synchronized
     fun enterBreakPhase(): PomodoroUiState {
+        val restMinutes = prefs.getInt(KEY_REST_MINUTES, 5).coerceIn(1, 60)
         prefs.edit()
             .putBoolean(KEY_IS_RUNNING, false)
             .putBoolean(KEY_IS_BREAK, true)
-            .putLong(KEY_BASE_REMAINING, 5 * 60L)
+            .putLong(KEY_BASE_REMAINING, restMinutes * 60L)
             .putLong(KEY_BASE_ELAPSED, 0L)
             .putLong(KEY_LINKED_TASK_ID, -1L)
             .putString(KEY_LINKED_TASK_TITLE, null)

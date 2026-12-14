@@ -11,9 +11,15 @@ import com.example.blocker.MonoliteBlockerService
 import com.example.data.BlockedAppEntity
 import com.example.data.CycleResetHelper
 import com.example.data.DailyEvaluationEntity
+import com.example.data.GoalEntity
+import com.example.data.MilestoneRecordEntity
 import com.example.data.MissedTaskEntity
+import com.example.data.MoneyAllocationEntity
+import com.example.data.MoneyBudgetEntity
 import com.example.data.MonoliteDatabase
 import com.example.data.MonoliteRepository
+import com.example.data.MonthEndReviewEntity
+import com.example.data.PomodoroPresetEntity
 import com.example.data.PomodoroSessionEntity
 import com.example.data.PomodoroTimerStore
 import com.example.data.RoutineEntity
@@ -23,6 +29,7 @@ import com.example.data.ScreenExchangeMode
 import com.example.data.TaskEntity
 import com.example.data.WeeklyDayRecordEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +37,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -124,6 +132,8 @@ data class InstalledAppInfo(
 
 data class PomodoroUiState(
     val targetMinutes: Int = 25,
+    val restMinutes: Int = 5,
+    val presetName: String = "Classic",
     val remainingSeconds: Long = 25 * 60L,
     val elapsedSeconds: Long = 0L,
     val isRunning: Boolean = false,
@@ -133,7 +143,7 @@ data class PomodoroUiState(
     val linkedTaskSource: String? = null
 ) {
     val totalTargetSeconds: Long
-        get() = (if (isBreakPhase) 5 else targetMinutes) * 60L
+        get() = (if (isBreakPhase) restMinutes else targetMinutes) * 60L
 
     val progressFraction: Float
         get() = if (totalTargetSeconds > 0L) {
@@ -143,6 +153,7 @@ data class PomodoroUiState(
 
 data class FocusBlockerUiState(
     val pomodoro: PomodoroUiState = PomodoroUiState(),
+    val presets: List<PomodoroPresetEntity> = emptyList(),
     val allowance: ScreenAllowanceSnapshot = ScreenAllowanceSnapshot(),
     val blockedApps: List<BlockedAppEntity> = emptyList(),
     val installedApps: List<InstalledAppInfo> = emptyList(),
@@ -155,6 +166,25 @@ data class XpPulseEvent(
     val xpDelta: Int,
     val label: String,
     val timestamp: Long = System.currentTimeMillis()
+)
+
+data class MoneyUiState(
+    val totalAmount: Double = 0.0,
+    val currencySymbol: String = "$",
+    val allocations: List<MoneyAllocationEntity> = emptyList()
+) {
+    val allocatedTotal: Double get() = allocations.sumOf { it.amount }
+    val remainingAmount: Double get() = totalAmount - allocatedTotal
+    val isOverAllocated: Boolean get() = totalAmount > 0.0 && allocatedTotal > totalAmount
+}
+
+data class GoalsUiState(
+    val weeklyGoals: List<GoalEntity> = emptyList(),
+    val monthlyGoals: List<GoalEntity> = emptyList(),
+    val milestones: List<MilestoneRecordEntity> = emptyList(),
+    val monthEndReviews: List<MonthEndReviewEntity> = emptyList(),
+    val currentWeekKey: String = CycleResetHelper.currentWeekKey(),
+    val currentMonthKey: String = CycleResetHelper.currentMonthKey()
 )
 
 data class MonoliteUiState(
@@ -179,6 +209,8 @@ data class MonoliteUiState(
     val dailyEvaluations: List<DailyEvaluationEntity> = emptyList(),
     val streak: StreakUiState = StreakUiState(),
     val focusBlocker: FocusBlockerUiState = FocusBlockerUiState(),
+    val money: MoneyUiState = MoneyUiState(),
+    val goals: GoalsUiState = GoalsUiState(),
     val todayDateKey: String = CycleResetHelper.currentDayKey()
 )
 
@@ -205,6 +237,12 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     private val _xpPulse = MutableStateFlow<XpPulseEvent?>(null)
     val xpPulse: StateFlow<XpPulseEvent?> = _xpPulse.asStateFlow()
 
+    private val _activeMilestoneCelebration = MutableStateFlow<MilestoneRecordEntity?>(null)
+    val activeMilestoneCelebration: StateFlow<MilestoneRecordEntity?> = _activeMilestoneCelebration.asStateFlow()
+
+    private val _activeMonthEndFailOverlay = MutableStateFlow<MonthEndReviewEntity?>(null)
+    val activeMonthEndFailOverlay: StateFlow<MonthEndReviewEntity?> = _activeMonthEndFailOverlay.asStateFlow()
+
     private val _pomodoroState = MutableStateFlow(timerStore.readSnapshot().uiState)
     private val _rawInstalledApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
     private val _isLoadingApps = MutableStateFlow(true)
@@ -213,20 +251,39 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     )
 
     private var timerJob: Job? = null
-    private val currentWeekKey = CycleResetHelper.currentWeekKey()
+    private val _currentWeekKey = MutableStateFlow(CycleResetHelper.currentWeekKey())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val weeklyPairFlow = _currentWeekKey.flatMapLatest { weekKey ->
+        combine(
+            repository.observeWeeklyRecords(weekKey),
+            repository.observeMissedTasks(weekKey),
+            ::Pair
+        )
+    }
 
     private val baseDataFlow = combine(
         repository.routines,
         repository.allTasks,
         repository.dailyEvaluations,
-        repository.observeWeeklyRecords(currentWeekKey),
-        repository.observeMissedTasks(currentWeekKey)
-    ) { routines, allTasks, evaluations, weeklyRecords, missedTasks ->
+        weeklyPairFlow
+    ) { routines, allTasks, evaluations, (weeklyRecords, missedTasks) ->
         BaseSnapshot(routines, allTasks, evaluations, weeklyRecords, missedTasks)
+    }
+
+    private val moneyGoalsFlow = combine(
+        repository.moneyBudget,
+        repository.moneyAllocations,
+        repository.allGoals,
+        repository.milestoneRecords,
+        repository.monthEndReviews
+    ) { budget, allocations, allGoals, milestones, monthEndReviews ->
+        MoneyGoalsSnapshot(budget, allocations, allGoals, milestones, monthEndReviews)
     }
 
     private val focusDataFlow = combine(
         _pomodoroState,
+        repository.pomodoroPresets,
         allowanceStore.state,
         repository.blockedApps,
         _rawInstalledApps,
@@ -236,15 +293,17 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val pom = values[0] as PomodoroUiState
-        val allowance = values[1] as ScreenAllowanceSnapshot
         @Suppress("UNCHECKED_CAST")
-        val blocked = values[2] as List<BlockedAppEntity>
+        val presets = values[1] as List<PomodoroPresetEntity>
+        val allowance = values[2] as ScreenAllowanceSnapshot
         @Suppress("UNCHECKED_CAST")
-        val rawApps = values[3] as List<InstalledAppInfo>
+        val blocked = values[3] as List<BlockedAppEntity>
         @Suppress("UNCHECKED_CAST")
-        val sessions = values[4] as List<PomodoroSessionEntity>
-        val a11yEnabled = values[5] as Boolean
-        val loadingApps = values[6] as Boolean
+        val rawApps = values[4] as List<InstalledAppInfo>
+        @Suppress("UNCHECKED_CAST")
+        val sessions = values[5] as List<PomodoroSessionEntity>
+        val a11yEnabled = values[6] as Boolean
+        val loadingApps = values[7] as Boolean
 
         val blockedSet = blocked.map { it.packageName }.toSet()
         val mergedApps = rawApps.map { it.copy(isBlocked = blockedSet.contains(it.packageName)) }
@@ -252,6 +311,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
         FocusBlockerUiState(
             pomodoro = pom,
+            presets = presets,
             allowance = allowance,
             blockedApps = blocked,
             installedApps = mergedApps,
@@ -263,8 +323,9 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     val uiState: StateFlow<MonoliteUiState> = combine(
         baseDataFlow,
-        focusDataFlow
-    ) { base, focusState ->
+        focusDataFlow,
+        moneyGoalsFlow
+    ) { base, focusState, moneyGoals ->
         val routines = base.routines
         val allTasks = base.allTasks
         val evaluations = base.dailyEvaluations
@@ -342,6 +403,11 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
             hasAnyPersonalTasks = personalTasks.isNotEmpty() || weeklyDays.any { it.personalTasksCompleted > 0 || it.personalXpGained > 0 }
         )
 
+        val currentWeek = CycleResetHelper.currentWeekKey()
+        val currentMonth = CycleResetHelper.currentMonthKey()
+        val weeklyGoals = moneyGoals.allGoals.filter { it.periodType == "WEEKLY" && it.periodKey == currentWeek }
+        val monthlyGoals = moneyGoals.allGoals.filter { it.periodType == "MONTHLY" && it.periodKey == currentMonth }
+
         MonoliteUiState(
             isLoading = false,
             routines = routineProgressList,
@@ -364,6 +430,19 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
             dailyEvaluations = evaluations,
             streak = streakState,
             focusBlocker = focusState,
+            money = MoneyUiState(
+                totalAmount = moneyGoals.budget?.totalAmount ?: 0.0,
+                currencySymbol = moneyGoals.budget?.currencySymbol ?: "$",
+                allocations = moneyGoals.allocations
+            ),
+            goals = GoalsUiState(
+                weeklyGoals = weeklyGoals,
+                monthlyGoals = monthlyGoals,
+                milestones = moneyGoals.milestones,
+                monthEndReviews = moneyGoals.monthEndReviews,
+                currentWeekKey = currentWeek,
+                currentMonthKey = currentMonth
+            ),
             todayDateKey = CycleResetHelper.currentDayKey()
         )
     }.stateIn(
@@ -375,6 +454,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     init {
         viewModelScope.launch {
             repository.seedStarterDataIfNeeded()
+            repository.ensureDefaultPomodoroPresetsIfNeeded()
             checkAutoResetIfNeeded()
             loadInstalledApps()
             syncTimerFromStore()
@@ -442,7 +522,13 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun checkAutoResetIfNeeded() {
         viewModelScope.launch {
             val outcome = repository.checkAndPerformCycleResets()
-            if (outcome.didWeeklyReset) {
+            val latestWeekKey = CycleResetHelper.currentWeekKey()
+            if (_currentWeekKey.value != latestWeekKey) {
+                _currentWeekKey.value = latestWeekKey
+            }
+            if (outcome.monthEndFailureReview != null) {
+                _activeMonthEndFailOverlay.value = outcome.monthEndFailureReview
+            } else if (outcome.didWeeklyReset) {
                 _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Sunday 12:00 AM weekly reset")
             } else if (outcome.didDailyReset) {
                 allowanceStore.lockAllImmediately()
@@ -457,6 +543,32 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         if (timerStore.readSnapshot().uiState.isRunning) return
         timerStore.selectTargetMinutes(minutes)
         _pomodoroState.value = timerStore.readSnapshot().uiState
+    }
+
+    fun selectPomodoroPreset(preset: PomodoroPresetEntity) {
+        if (timerStore.readSnapshot().uiState.isRunning) return
+        timerStore.selectPreset(preset.focusMinutes, preset.restMinutes, preset.name)
+        _pomodoroState.value = timerStore.readSnapshot().uiState
+    }
+
+    fun createCustomPomodoroPreset(name: String, focusMinutes: Int, restMinutes: Int) {
+        viewModelScope.launch {
+            val saved = repository.saveCustomPomodoroPreset(name, focusMinutes, restMinutes)
+            if (!timerStore.readSnapshot().uiState.isRunning) {
+                timerStore.selectPreset(saved.focusMinutes, saved.restMinutes, saved.name)
+                _pomodoroState.value = timerStore.readSnapshot().uiState
+            }
+            _xpPulse.value = XpPulseEvent(
+                xpDelta = 0,
+                label = "Custom Pomo saved (${saved.focusMinutes}m / ${saved.restMinutes}m rest)"
+            )
+        }
+    }
+
+    fun deleteCustomPomodoroPreset(id: Long) {
+        viewModelScope.launch {
+            repository.deleteCustomPomodoroPreset(id)
+        }
     }
 
     fun selectLinkedTask(task: TaskEntity?, sourceLabel: String?) {
@@ -533,11 +645,10 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                 actualFocusedSeconds = focused,
                 completeTask = snap.linkedTaskId != null
             )
-            val grantedMins = (grantedSeconds / 60L).toInt()
             val bannerMsg = if (snap.linkedTaskId != null) {
-                "Task done • +${formatMinutesOrSeconds(grantedSeconds)} unlocked (1:1)"
+                "Task done • +${formatMinutesOrSeconds(grantedSeconds)} stacked"
             } else {
-                "Focus saved • +${if (grantedMins > 0) "${grantedMins}m" else "${grantedSeconds}s"} unlocked"
+                "Focus saved • +${formatMinutesOrSeconds(grantedSeconds)} stacked"
             }
             _xpPulse.value = XpPulseEvent(xpDelta = 0, label = bannerMsg)
         }
@@ -549,7 +660,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
         if (snap.isBreakPhase) {
             _pomodoroState.value = timerStore.resetToIdle()
-            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Break finished • Ready to focus")
+            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Rest finished • Ready to focus")
             return
         }
 
@@ -558,14 +669,14 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val grantedSeconds = repository.recordPomodoroSession(
                 taskId = snap.linkedTaskId,
-                sessionTitle = snap.linkedTaskTitle ?: "Focus (${snap.targetMinutes}m)",
+                sessionTitle = snap.linkedTaskTitle ?: "${snap.presetName} (${snap.targetMinutes}m)",
                 targetSeconds = snap.targetMinutes * 60L,
                 actualFocusedSeconds = focused,
                 completeTask = snap.linkedTaskId != null
             )
             _xpPulse.value = XpPulseEvent(
                 xpDelta = 0,
-                label = "Focus complete • +${formatMinutesOrSeconds(grantedSeconds)} unlocked"
+                label = "Focus complete • +${formatMinutesOrSeconds(grantedSeconds)} stacked in bank"
             )
         }
     }
@@ -580,9 +691,36 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         allowanceStore.setExchangeMode(mode)
     }
 
+    fun spendStackedScreenMinutes(minutes: Int) {
+        if (minutes <= 0) return
+        val spent = allowanceStore.spendFromBank(minutes * 60L)
+        if (spent > 0L) {
+            _xpPulse.value = XpPulseEvent(
+                xpDelta = 0,
+                label = "Activated ${formatMinutesOrSeconds(spent)} from stacked bank"
+            )
+        }
+    }
+
+    fun spendStackedScreenSeconds(seconds: Long) {
+        if (seconds <= 0L) return
+        val spent = allowanceStore.spendFromBank(seconds)
+        if (spent > 0L) {
+            _xpPulse.value = XpPulseEvent(
+                xpDelta = 0,
+                label = "Activated ${formatMinutesOrSeconds(spent)} from stacked bank"
+            )
+        }
+    }
+
+    fun returnActivePassToBank() {
+        allowanceStore.returnActivePassToBank()
+        _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Apps locked • Unused time returned to bank")
+    }
+
     fun lockBlockedAppsNow() {
-        allowanceStore.lockAllImmediately()
-        _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "All selected apps locked")
+        allowanceStore.returnActivePassToBank()
+        _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Apps locked • Unused pass returned to bank")
     }
 
     private fun formatMinutesOrSeconds(seconds: Long): String {
@@ -710,6 +848,111 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
             repository.deleteEvaluation(evaluationId)
         }
     }
+
+    // --- Money Management Actions ---
+
+    fun saveMoneyBudget(totalAmount: Double, currencySymbol: String) {
+        viewModelScope.launch {
+            repository.saveMoneyBudget(totalAmount, currencySymbol)
+            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Total money updated")
+        }
+    }
+
+    fun addMoneyAllocation(category: String, amount: Double, note: String) {
+        if (category.isBlank() || amount <= 0.0) return
+        viewModelScope.launch {
+            repository.addMoneyAllocation(category, amount, note)
+        }
+    }
+
+    fun updateMoneyAllocation(allocation: MoneyAllocationEntity, category: String, amount: Double, note: String) {
+        if (category.isBlank() || amount <= 0.0) return
+        viewModelScope.launch {
+            repository.updateMoneyAllocation(allocation, category, amount, note)
+        }
+    }
+
+    fun deleteMoneyAllocation(id: Long) {
+        viewModelScope.launch {
+            repository.deleteMoneyAllocation(id)
+        }
+    }
+
+    // --- Weekly & Monthly Goals + Milestones + Month-End Porsche Review ---
+
+    fun addGoal(title: String, periodType: String, targetNote: String) {
+        if (title.isBlank()) return
+        viewModelScope.launch {
+            repository.addGoal(title, periodType, targetNote)
+        }
+    }
+
+    fun updateGoal(goal: GoalEntity, title: String, targetNote: String) {
+        if (title.isBlank()) return
+        viewModelScope.launch {
+            repository.updateGoal(goal, title, targetNote)
+        }
+    }
+
+    fun toggleGoal(goal: GoalEntity) {
+        viewModelScope.launch {
+            val milestone = repository.toggleGoalCompleted(goal)
+            if (milestone != null) {
+                _activeMilestoneCelebration.value = milestone
+            }
+        }
+    }
+
+    fun deleteGoal(goalId: Long) {
+        viewModelScope.launch {
+            repository.deleteGoal(goalId)
+        }
+    }
+
+    fun deleteMilestoneRecord(id: Long) {
+        viewModelScope.launch {
+            repository.deleteMilestoneRecord(id)
+        }
+    }
+
+    fun replayMilestoneCelebration(record: MilestoneRecordEntity) {
+        _activeMilestoneCelebration.value = record
+    }
+
+    fun dismissMilestoneCelebration() {
+        _activeMilestoneCelebration.value = null
+    }
+
+    fun replayMonthEndReview(review: MonthEndReviewEntity) {
+        _activeMonthEndFailOverlay.value = review
+    }
+
+    fun triggerManualMonthEndCheck() {
+        val goalsState = uiState.value.goals
+        val monthly = goalsState.monthlyGoals
+        if (monthly.isEmpty()) {
+            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Add monthly goals first")
+            return
+        }
+        val failed = monthly.filter { !it.isCompleted }
+        if (failed.isEmpty()) {
+            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "All monthly goals accomplished!")
+            return
+        }
+        viewModelScope.launch {
+            val review = repository.recordManualMonthEndReview(
+                monthKey = goalsState.currentMonthKey,
+                completedCount = monthly.size - failed.size,
+                totalCount = monthly.size,
+                failedTitlesSummary = failed.joinToString(", ") { it.title }
+            )
+            _activeMonthEndFailOverlay.value = review
+        }
+    }
+
+    fun dismissMonthEndFailOverlay() {
+        _activeMonthEndFailOverlay.value = null
+    }
 }
 
 private data class BaseSnapshot(
@@ -718,4 +961,12 @@ private data class BaseSnapshot(
     val dailyEvaluations: List<DailyEvaluationEntity>,
     val weeklyRecords: List<WeeklyDayRecordEntity>,
     val missedTasks: List<MissedTaskEntity>
+)
+
+private data class MoneyGoalsSnapshot(
+    val budget: MoneyBudgetEntity?,
+    val allocations: List<MoneyAllocationEntity>,
+    val allGoals: List<GoalEntity>,
+    val milestones: List<MilestoneRecordEntity>,
+    val monthEndReviews: List<MonthEndReviewEntity>
 )

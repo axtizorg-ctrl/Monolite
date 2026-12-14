@@ -102,3 +102,62 @@ data class PomodoroSessionEntity(
     val completedTask: Boolean,
     val completedAt: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "money_budget")
+data class MoneyBudgetEntity(
+    @PrimaryKey val id: Int = 1,
+    val totalAmount: Double = 0.0,
+    val currencySymbol: String = "$"
+)
+
+@Entity(tableName = "money_allocations")
+data class MoneyAllocationEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val category: String,
+    val amount: Double,
+    val note: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "goals")
+data class GoalEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val title: String,
+    val periodType: String, // "WEEKLY" or "MONTHLY"
+    val periodKey: String,
+    val targetNote: String = "",
+    val isCompleted: Boolean = false,
+    val completedAt: Long? = null,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "milestone_records")
+data class MilestoneRecordEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val goalId: Long,
+    val goalTitle: String,
+    val periodType: String,
+    val periodKey: String,
+    val achievedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "month_end_reviews")
+data class MonthEndReviewEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val monthKey: String,
+    val completedCount: Int,
+    val totalCount: Int,
+    val failedTitlesSummary: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "pomodoro_presets")
+data class PomodoroPresetEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val name: String,
+    val focusMinutes: Int,
+    val restMinutes: Int,
+    val isDefault: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+)
+

@@ -1,12 +1,15 @@
 package com.example
 
 import com.example.data.CycleResetHelper
+import com.example.data.MoneyAllocationEntity
 import com.example.data.ScreenAllowanceMath
 import com.example.data.ScreenExchangeMode
 import com.example.data.TaskEntity
+import com.example.ui.MoneyUiState
 import com.example.ui.RingPortionCalculator
 import com.example.ui.rankForPercent
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -70,6 +73,45 @@ class ExampleUnitTest {
     }
 
     @Test
+    fun monthlyReset_switchesAtMonthBoundary() {
+        val endOfDecember = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 31, 23, 59, 0)
+        }.timeInMillis
+        val startOfJanuary = Calendar.getInstance().apply {
+            set(2027, Calendar.JANUARY, 1, 0, 0, 1)
+        }.timeInMillis
+
+        val decKey = CycleResetHelper.currentMonthKey(endOfDecember)
+        val janKey = CycleResetHelper.currentMonthKey(startOfJanuary)
+
+        assertEquals("2026-12", decKey)
+        assertEquals("2027-01", janKey)
+        assertNotEquals(decKey, janKey)
+    }
+
+    @Test
+    fun moneyUiState_computesAllocatedRemainingAndOverAllocated() {
+        val balanced = MoneyUiState(
+            totalAmount = 2000.0,
+            currencySymbol = "$",
+            allocations = listOf(
+                MoneyAllocationEntity(id = 1, category = "Rent", amount = 900.0),
+                MoneyAllocationEntity(id = 2, category = "Savings", amount = 600.0)
+            )
+        )
+        assertEquals(1500.0, balanced.allocatedTotal, 0.01)
+        assertEquals(500.0, balanced.remainingAmount, 0.01)
+        assertFalse(balanced.isOverAllocated)
+
+        val over = balanced.copy(
+            allocations = balanced.allocations + MoneyAllocationEntity(id = 3, category = "Travel", amount = 700.0)
+        )
+        assertEquals(2200.0, over.allocatedTotal, 0.01)
+        assertEquals(-200.0, over.remainingAmount, 0.01)
+        assertTrue(over.isOverAllocated)
+    }
+
+    @Test
     fun screenAllowanceMath_strictlyCapsUnlockTimeAndNeverInflatesFocus() {
         val tenMinutesSeconds = 10L * 60L // 600s
         val thirtyMinutesSeconds = 30L * 60L // 1800s
@@ -110,6 +152,33 @@ class ExampleUnitTest {
         assertEquals(1, standaloneOnly.size)
         assertEquals(150, standaloneOnly.sumOf { it.xp })
     }
+
+    @Test
+    fun screenAllowanceMath_oneToOne60MinutesAndStackedSpendCapping() {
+        val sixtyMinutesSeconds = 60L * 60L // 3600s
+        val earned = ScreenAllowanceMath.computeGrantedUnlockSeconds(
+            actualFocusedSeconds = sixtyMinutesSeconds,
+            mode = ScreenExchangeMode.ONE_TO_ONE
+        )
+        assertEquals(sixtyMinutesSeconds, earned)
+
+        // Stacked 50m (3000s), user requests 10m (600s) -> spends 600s, leaving 2400s
+        val fiftyMinutesSeconds = 50L * 60L
+        val tenMinutesSeconds = 10L * 60L
+        val spent = ScreenAllowanceMath.computeSpendableSeconds(
+            requestedSeconds = tenMinutesSeconds,
+            bankedVaultSeconds = fiftyMinutesSeconds
+        )
+        assertEquals(tenMinutesSeconds, spent)
+        assertEquals(40L * 60L, fiftyMinutesSeconds - spent)
+
+        // Requesting more than banked caps strictly to bankedVaultSeconds
+        val overRequested = ScreenAllowanceMath.computeSpendableSeconds(
+            requestedSeconds = 90L * 60L,
+            bankedVaultSeconds = fiftyMinutesSeconds
+        )
+        assertEquals(fiftyMinutesSeconds, overRequested)
+        assertEquals(0L, ScreenAllowanceMath.computeSpendableSeconds(600L, 0L))
+        assertEquals(0L, ScreenAllowanceMath.computeSpendableSeconds(-60L, fiftyMinutesSeconds))
+    }
 }
-
-

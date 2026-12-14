@@ -15,11 +15,18 @@ object CycleResetHelper {
     private val dateFormatter
         get() = SimpleDateFormat("yyyy-MM-dd", Locale.US)
 
+    private val monthFormatter
+        get() = SimpleDateFormat("yyyy-MM", Locale.US)
+
     /**
      * Daily cycle resets every night after 12:00 AM (00:00).
      */
     fun currentDayKey(nowMillis: Long = System.currentTimeMillis()): String {
         return dateFormatter.format(Date(nowMillis))
+    }
+
+    fun currentMonthKey(nowMillis: Long = System.currentTimeMillis()): String {
+        return monthFormatter.format(Date(nowMillis))
     }
 
     /**
@@ -67,6 +74,12 @@ class MonoliteRepository(
     val dailyEvaluations: Flow<List<DailyEvaluationEntity>> = dao.observeDailyEvaluations()
     val blockedApps: Flow<List<BlockedAppEntity>> = dao.observeBlockedApps()
     val pomodoroSessions: Flow<List<PomodoroSessionEntity>> = dao.observePomodoroSessions()
+    val moneyBudget: Flow<MoneyBudgetEntity?> = dao.observeMoneyBudget()
+    val moneyAllocations: Flow<List<MoneyAllocationEntity>> = dao.observeMoneyAllocations()
+    val allGoals: Flow<List<GoalEntity>> = dao.observeAllGoals()
+    val milestoneRecords: Flow<List<MilestoneRecordEntity>> = dao.observeMilestoneRecords()
+    val monthEndReviews: Flow<List<MonthEndReviewEntity>> = dao.observeMonthEndReviews()
+    val pomodoroPresets: Flow<List<PomodoroPresetEntity>> = dao.observePomodoroPresets()
 
     fun observeWeeklyRecords(weekKey: String): Flow<List<WeeklyDayRecordEntity>> =
         dao.observeWeeklyRecords(weekKey)
@@ -108,13 +121,30 @@ class MonoliteRepository(
 
         val todayKey = CycleResetHelper.currentDayKey()
         val weekKey = CycleResetHelper.currentWeekKey()
+        val monthKey = CycleResetHelper.currentMonthKey()
         prefs.edit()
             .putBoolean("seeded_v2", true)
             .putString("last_day_key", todayKey)
             .putString("last_week_key", weekKey)
+            .putString("last_month_key", monthKey)
             .apply()
 
         syncTodayWeeklyRecordInternal()
+        ensureDefaultPomodoroPresetsIfNeeded()
+    }
+
+    suspend fun ensureDefaultPomodoroPresetsIfNeeded() = withContext(Dispatchers.IO) {
+        if (dao.countPomodoroPresets() == 0) {
+            dao.insertPomodoroPresets(
+                listOf(
+                    PomodoroPresetEntity(name = "Starter", focusMinutes = 15, restMinutes = 3, isDefault = true),
+                    PomodoroPresetEntity(name = "Classic", focusMinutes = 25, restMinutes = 5, isDefault = true),
+                    PomodoroPresetEntity(name = "Deep Work", focusMinutes = 50, restMinutes = 10, isDefault = true),
+                    PomodoroPresetEntity(name = "52/17", focusMinutes = 52, restMinutes = 17, isDefault = true),
+                    PomodoroPresetEntity(name = "Flow State", focusMinutes = 90, restMinutes = 20, isDefault = true)
+                )
+            )
+        }
     }
 
     /**
@@ -131,12 +161,15 @@ class MonoliteRepository(
         val now = System.currentTimeMillis()
         val currentDay = CycleResetHelper.currentDayKey(now)
         val currentWeek = CycleResetHelper.currentWeekKey(now)
+        val currentMonth = CycleResetHelper.currentMonthKey(now)
 
         val lastDay = prefs.getString("last_day_key", null)
         val lastWeek = prefs.getString("last_week_key", null)
+        val lastMonth = prefs.getString("last_month_key", null)
 
         var didDailyReset = false
         var didWeeklyReset = false
+        var monthEndFailureReview: MonthEndReviewEntity? = null
 
         // 1. Check daily 12:00 AM reset
         if (lastDay == null) {
@@ -229,9 +262,40 @@ class MonoliteRepository(
             didWeeklyReset = true
         }
 
+        // 3. Check end-of-month rollover for Monthly Goals
+        if (lastMonth == null) {
+            prefs.edit().putString("last_month_key", currentMonth).apply()
+        } else if (lastMonth != currentMonth) {
+            val allGoals = dao.getAllGoalsOnce()
+            val prevMonthlyGoals = allGoals.filter {
+                it.periodType == "MONTHLY" && it.periodKey == lastMonth
+            }
+            if (prevMonthlyGoals.isNotEmpty()) {
+                val failed = prevMonthlyGoals.filter { !it.isCompleted }
+                if (failed.isNotEmpty()) {
+                    val existingReview = dao.getMonthEndReviewByMonth(lastMonth)
+                    val review = MonthEndReviewEntity(
+                        id = existingReview?.id ?: 0L,
+                        monthKey = lastMonth,
+                        completedCount = prevMonthlyGoals.size - failed.size,
+                        totalCount = prevMonthlyGoals.size,
+                        failedTitlesSummary = failed.joinToString(", ") { it.title },
+                        createdAt = now
+                    )
+                    dao.insertMonthEndReview(review)
+                    monthEndFailureReview = review
+                }
+            }
+            prefs.edit().putString("last_month_key", currentMonth).apply()
+        }
+
         syncTodayWeeklyRecordInternal(now)
 
-        ResetOutcome(didDailyReset = didDailyReset, didWeeklyReset = didWeeklyReset)
+        ResetOutcome(
+            didDailyReset = didDailyReset,
+            didWeeklyReset = didWeeklyReset,
+            monthEndFailureReview = monthEndFailureReview
+        )
     }
 
     private suspend fun syncTodayWeeklyRecordInternal(nowMillis: Long = System.currentTimeMillis()) {
@@ -410,9 +474,155 @@ class MonoliteRepository(
         )
         return grantedUnlockSeconds
     }
+
+    // --- Money Management CRUD ---
+
+    suspend fun saveMoneyBudget(totalAmount: Double, currencySymbol: String) {
+        dao.upsertMoneyBudget(
+            MoneyBudgetEntity(
+                id = 1,
+                totalAmount = totalAmount.coerceAtLeast(0.0),
+                currencySymbol = currencySymbol.ifBlank { "$" }
+            )
+        )
+    }
+
+    suspend fun addMoneyAllocation(category: String, amount: Double, note: String) {
+        if (category.isBlank() || amount <= 0.0) return
+        dao.upsertMoneyAllocation(
+            MoneyAllocationEntity(
+                category = category.trim(),
+                amount = amount,
+                note = note.trim()
+            )
+        )
+    }
+
+    suspend fun updateMoneyAllocation(allocation: MoneyAllocationEntity, category: String, amount: Double, note: String) {
+        if (category.isBlank() || amount <= 0.0) return
+        dao.upsertMoneyAllocation(
+            allocation.copy(
+                category = category.trim(),
+                amount = amount,
+                note = note.trim()
+            )
+        )
+    }
+
+    suspend fun deleteMoneyAllocation(id: Long) {
+        dao.deleteMoneyAllocation(id)
+    }
+
+    // --- Weekly & Monthly Goals + Milestones ---
+
+    suspend fun addGoal(title: String, periodType: String, targetNote: String) {
+        if (title.isBlank()) return
+        val now = System.currentTimeMillis()
+        val key = if (periodType == "MONTHLY") {
+            CycleResetHelper.currentMonthKey(now)
+        } else {
+            CycleResetHelper.currentWeekKey(now)
+        }
+        dao.insertGoal(
+            GoalEntity(
+                title = title.trim(),
+                periodType = periodType,
+                periodKey = key,
+                targetNote = targetNote.trim()
+            )
+        )
+    }
+
+    suspend fun updateGoal(goal: GoalEntity, title: String, targetNote: String) {
+        if (title.isBlank()) return
+        dao.updateGoal(
+            goal.copy(
+                title = title.trim(),
+                targetNote = targetNote.trim()
+            )
+        )
+    }
+
+    suspend fun toggleGoalCompleted(goal: GoalEntity): MilestoneRecordEntity? {
+        val nextCompleted = !goal.isCompleted
+        val now = System.currentTimeMillis()
+        dao.updateGoal(
+            goal.copy(
+                isCompleted = nextCompleted,
+                completedAt = if (nextCompleted) now else null
+            )
+        )
+        return if (nextCompleted) {
+            val existing = dao.getMilestoneForGoalAndPeriod(goal.id, goal.periodKey)
+            if (existing != null) {
+                val updated = existing.copy(goalTitle = goal.title)
+                if (updated != existing) {
+                    dao.insertMilestoneRecord(updated)
+                }
+                updated
+            } else {
+                val record = MilestoneRecordEntity(
+                    goalId = goal.id,
+                    goalTitle = goal.title,
+                    periodType = goal.periodType,
+                    periodKey = goal.periodKey,
+                    achievedAt = now
+                )
+                val insertedId = dao.insertMilestoneRecord(record)
+                record.copy(id = insertedId)
+            }
+        } else {
+            null
+        }
+    }
+
+    suspend fun deleteGoal(goalId: Long) {
+        dao.deleteGoal(goalId)
+    }
+
+    suspend fun deleteMilestoneRecord(id: Long) {
+        dao.deleteMilestoneRecord(id)
+    }
+
+    suspend fun recordManualMonthEndReview(
+        monthKey: String,
+        completedCount: Int,
+        totalCount: Int,
+        failedTitlesSummary: String
+    ): MonthEndReviewEntity {
+        val existing = dao.getMonthEndReviewByMonth(monthKey)
+        val review = MonthEndReviewEntity(
+            id = existing?.id ?: 0L,
+            monthKey = monthKey,
+            completedCount = completedCount,
+            totalCount = totalCount,
+            failedTitlesSummary = failedTitlesSummary
+        )
+        dao.insertMonthEndReview(review)
+        return review
+    }
+
+    suspend fun saveCustomPomodoroPreset(name: String, focusMinutes: Int, restMinutes: Int): PomodoroPresetEntity {
+        val safeFocus = focusMinutes.coerceIn(1, 180)
+        val safeRest = restMinutes.coerceIn(1, 60)
+        val safeName = name.trim().ifBlank { "$safeFocus/$safeRest" }
+        val entity = PomodoroPresetEntity(
+            name = safeName,
+            focusMinutes = safeFocus,
+            restMinutes = safeRest,
+            isDefault = false
+        )
+        val id = dao.upsertPomodoroPreset(entity)
+        return entity.copy(id = id)
+    }
+
+    suspend fun deleteCustomPomodoroPreset(id: Long) {
+        dao.deleteCustomPomodoroPreset(id)
+    }
 }
 
 data class ResetOutcome(
     val didDailyReset: Boolean,
-    val didWeeklyReset: Boolean
+    val didWeeklyReset: Boolean,
+    val monthEndFailureReview: MonthEndReviewEntity? = null
 )

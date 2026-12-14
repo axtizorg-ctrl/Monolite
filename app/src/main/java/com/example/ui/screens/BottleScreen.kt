@@ -21,10 +21,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,6 +62,7 @@ fun BottleScreen(
     modifier: Modifier = Modifier
 ) {
     var showEvaluateDialog by remember { mutableStateOf(false) }
+    var showResetConfirmDialog by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -174,7 +177,7 @@ fun BottleScreen(
                         MonolitePillButton(
                             text = "Reset Day",
                             filled = false,
-                            onClick = onResetCheckboxes,
+                            onClick = { showResetConfirmDialog = true },
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("reset_day_button")
@@ -248,6 +251,45 @@ fun BottleScreen(
             onConfirm = { note, resetAfter ->
                 onEvaluateDay(note, resetAfter)
                 showEvaluateDialog = false
+            }
+        )
+    }
+
+    if (showResetConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirmDialog = false },
+            containerColor = ObsidianCard,
+            titleContentColor = PureLumen,
+            textContentColor = SilverText,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = "Reset Today's Tasks?",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Text(
+                    text = "This clears today's standalone Daily Tasks and unchecks Routine tasks. Logged evaluations and weekly streaks stay saved.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = SilverText
+                )
+            },
+            confirmButton = {
+                MonolitePillButton(
+                    text = "Reset Day",
+                    filled = true,
+                    onClick = {
+                        showResetConfirmDialog = false
+                        onResetCheckboxes()
+                    },
+                    modifier = Modifier.testTag("confirm_reset_day_button")
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetConfirmDialog = false }) {
+                    Text("Cancel", color = SilverText)
+                }
             }
         )
     }

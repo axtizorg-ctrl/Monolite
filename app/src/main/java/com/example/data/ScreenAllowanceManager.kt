@@ -6,17 +6,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Enforces strict focus-to-screen accounting:
- * - Never inflates focus time (e.g., 10 min focus NEVER grants 30 min screen time).
- * - Screen unlock allowance is strictly capped at 1:1 (<= actual focused seconds) or 2:1 (half).
+ * Enforces strict focus-to-screen accounting with Screentime Stacking:
+ * - 1:1 Ratio: 60 mins of focus earns 60 mins of distracting app time (never inflated like 10m -> 30m).
+ * - 2:1 Strict: 60 mins of focus earns 30 mins of distracting app time.
+ * - Earned screen time stacks into `bankedVaultSeconds` instead of forcing immediate spend.
+ * - Users choose how much stacked time to activate (`spendFromBank`), keeping the rest stacked.
  * - While a Pomodoro focus session is actively running, blocked apps stay locked.
  */
 enum class ScreenExchangeMode(val label: String, val divisor: Int) {
-    ONE_TO_ONE("1:1 Exact (10m focus = 10m screen)", 1),
-    TWO_TO_ONE("2:1 Strict (10m focus = 5m screen)", 2)
+    ONE_TO_ONE("1:1 Ratio (60m focus = 60m app time)", 1),
+    TWO_TO_ONE("2:1 Strict (60m focus = 30m app time)", 2)
 }
 
 data class ScreenAllowanceSnapshot(
+    val bankedVaultSeconds: Long = 0L,
     val remainingUnlockSeconds: Long = 0L,
     val focusedSecondsToday: Long = 0L,
     val earnedUnlockSecondsToday: Long = 0L,
@@ -37,6 +40,17 @@ object ScreenAllowanceMath {
         val safeDivisor = mode.divisor.coerceAtLeast(1)
         return (actualFocusedSeconds / safeDivisor).coerceAtMost(actualFocusedSeconds)
     }
+
+    /**
+     * Computes how many seconds can be moved from stacked bank into active screen unlock.
+     */
+    fun computeSpendableSeconds(
+        requestedSeconds: Long,
+        bankedVaultSeconds: Long
+    ): Long {
+        if (requestedSeconds <= 0L || bankedVaultSeconds <= 0L) return 0L
+        return requestedSeconds.coerceAtMost(bankedVaultSeconds)
+    }
 }
 
 class ScreenAllowanceStore(context: Context) {
@@ -46,6 +60,7 @@ class ScreenAllowanceStore(context: Context) {
     )
 
     companion object {
+        private const val KEY_BANKED_VAULT = "banked_vault_seconds"
         private const val KEY_REMAINING = "remaining_unlock_seconds"
         private const val KEY_FOCUSED_TODAY = "focused_seconds_today"
         private const val KEY_EARNED_TODAY = "earned_unlock_seconds_today"
@@ -83,6 +98,7 @@ class ScreenAllowanceStore(context: Context) {
             .getOrDefault(ScreenExchangeMode.ONE_TO_ONE)
 
         return ScreenAllowanceSnapshot(
+            bankedVaultSeconds = prefs.getLong(KEY_BANKED_VAULT, 0L).coerceAtLeast(0L),
             remainingUnlockSeconds = prefs.getLong(KEY_REMAINING, 0L).coerceAtLeast(0L),
             focusedSecondsToday = prefs.getLong(KEY_FOCUSED_TODAY, 0L).coerceAtLeast(0L),
             earnedUnlockSecondsToday = prefs.getLong(KEY_EARNED_TODAY, 0L).coerceAtLeast(0L),
@@ -103,6 +119,10 @@ class ScreenAllowanceStore(context: Context) {
         _state.value = readSnapshot()
     }
 
+    /**
+     * Adds earned screen unlock seconds to the persistent stacked screentime bank.
+     * Unused time stays stacked across breaks and subsequent study sessions.
+     */
     @Synchronized
     fun grantFocusReward(actualFocusedSeconds: Long): Long {
         val current = readSnapshot()
@@ -111,12 +131,48 @@ class ScreenAllowanceStore(context: Context) {
             mode = current.exchangeMode
         )
         prefs.edit()
-            .putLong(KEY_REMAINING, current.remainingUnlockSeconds + granted)
+            .putLong(KEY_BANKED_VAULT, current.bankedVaultSeconds + granted)
             .putLong(KEY_FOCUSED_TODAY, current.focusedSecondsToday + actualFocusedSeconds)
             .putLong(KEY_EARNED_TODAY, current.earnedUnlockSecondsToday + granted)
             .apply()
         _state.value = readSnapshot()
         return granted
+    }
+
+    /**
+     * Moves a user-selected slice of stacked bank seconds into active unlock time.
+     * Blocked apps remain accessible until this active slice runs out, while any
+     * unspent balance stays safely stacked in the bank.
+     */
+    @Synchronized
+    fun spendFromBank(requestedSeconds: Long): Long {
+        val current = readSnapshot()
+        if (current.isFocusSessionActive) return 0L
+        val spend = ScreenAllowanceMath.computeSpendableSeconds(
+            requestedSeconds = requestedSeconds,
+            bankedVaultSeconds = current.bankedVaultSeconds
+        )
+        if (spend <= 0L) return 0L
+        prefs.edit()
+            .putLong(KEY_BANKED_VAULT, (current.bankedVaultSeconds - spend).coerceAtLeast(0L))
+            .putLong(KEY_REMAINING, current.remainingUnlockSeconds + spend)
+            .apply()
+        _state.value = readSnapshot()
+        return spend
+    }
+
+    /**
+     * Returns any unused active pass seconds back into the stacked bank and locks apps immediately.
+     */
+    @Synchronized
+    fun returnActivePassToBank() {
+        val current = readSnapshot()
+        val leftover = current.remainingUnlockSeconds.coerceAtLeast(0L)
+        prefs.edit()
+            .putLong(KEY_BANKED_VAULT, current.bankedVaultSeconds + leftover)
+            .putLong(KEY_REMAINING, 0L)
+            .apply()
+        _state.value = readSnapshot()
     }
 
     @Synchronized

@@ -110,4 +110,77 @@ interface MonoliteDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPomodoroSession(session: PomodoroSessionEntity)
+
+    // --- Money Management ---
+
+    @Query("SELECT * FROM money_budget WHERE id = 1 LIMIT 1")
+    fun observeMoneyBudget(): Flow<MoneyBudgetEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMoneyBudget(budget: MoneyBudgetEntity)
+
+    @Query("SELECT * FROM money_allocations ORDER BY amount DESC, createdAt ASC")
+    fun observeMoneyAllocations(): Flow<List<MoneyAllocationEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMoneyAllocation(allocation: MoneyAllocationEntity): Long
+
+    @Query("DELETE FROM money_allocations WHERE id = :id")
+    suspend fun deleteMoneyAllocation(id: Long)
+
+    // --- Weekly & Monthly Goals + Milestones ---
+
+    @Query("SELECT * FROM goals ORDER BY isCompleted ASC, createdAt DESC")
+    fun observeAllGoals(): Flow<List<GoalEntity>>
+
+    @Query("SELECT * FROM goals")
+    suspend fun getAllGoalsOnce(): List<GoalEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertGoal(goal: GoalEntity): Long
+
+    @Update
+    suspend fun updateGoal(goal: GoalEntity)
+
+    @Query("DELETE FROM goals WHERE id = :goalId")
+    suspend fun deleteGoal(goalId: Long)
+
+    @Query("SELECT * FROM milestone_records ORDER BY achievedAt DESC")
+    fun observeMilestoneRecords(): Flow<List<MilestoneRecordEntity>>
+
+    @Query("SELECT * FROM milestone_records WHERE goalId = :goalId AND periodKey = :periodKey LIMIT 1")
+    suspend fun getMilestoneForGoalAndPeriod(goalId: Long, periodKey: String): MilestoneRecordEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMilestoneRecord(record: MilestoneRecordEntity): Long
+
+    @Query("DELETE FROM milestone_records WHERE id = :id")
+    suspend fun deleteMilestoneRecord(id: Long)
+
+    @Query("SELECT * FROM month_end_reviews ORDER BY createdAt DESC LIMIT 24")
+    fun observeMonthEndReviews(): Flow<List<MonthEndReviewEntity>>
+
+    @Query("SELECT * FROM month_end_reviews WHERE monthKey = :monthKey LIMIT 1")
+    suspend fun getMonthEndReviewByMonth(monthKey: String): MonthEndReviewEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMonthEndReview(review: MonthEndReviewEntity)
+
+    // --- Pomodoro Presets (5 Default + Custom) ---
+
+    @Query("SELECT * FROM pomodoro_presets ORDER BY isDefault DESC, focusMinutes ASC, createdAt ASC")
+    fun observePomodoroPresets(): Flow<List<PomodoroPresetEntity>>
+
+    @Query("SELECT COUNT(*) FROM pomodoro_presets")
+    suspend fun countPomodoroPresets(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPomodoroPresets(presets: List<PomodoroPresetEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPomodoroPreset(preset: PomodoroPresetEntity): Long
+
+    @Query("DELETE FROM pomodoro_presets WHERE id = :id AND isDefault = 0")
+    suspend fun deleteCustomPomodoroPreset(id: Long)
 }
+

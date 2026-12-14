@@ -34,7 +34,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -50,6 +52,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -78,6 +82,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.core.graphics.drawable.toBitmap
+import com.example.data.PomodoroPresetEntity
 import com.example.data.PomodoroSessionEntity
 import com.example.data.ScreenExchangeMode
 import com.example.data.TaskEntity
@@ -97,6 +102,7 @@ import com.example.ui.theme.SilverText
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private data class LinkableTaskOption(
     val task: TaskEntity,
@@ -106,13 +112,17 @@ private data class LinkableTaskOption(
 @Composable
 fun FocusScreen(
     uiState: MonoliteUiState,
-    onSelectMinutes: (Int) -> Unit,
+    onSelectPreset: (PomodoroPresetEntity) -> Unit,
+    onCreateCustomPreset: (name: String, focusMinutes: Int, restMinutes: Int) -> Unit,
+    onDeleteCustomPreset: (Long) -> Unit,
     onSelectLinkedTask: (TaskEntity?, String?) -> Unit,
     onToggleRunning: () -> Unit,
     onResetPomodoro: () -> Unit,
     onCompleteTaskViaPomodoro: () -> Unit,
     onToggleBlockedApp: (InstalledAppInfo, Boolean) -> Unit,
     onSetExchangeMode: (ScreenExchangeMode) -> Unit,
+    onSpendStackedMinutes: (Int) -> Unit,
+    onSpendStackedSeconds: (Long) -> Unit,
     onLockBlockedAppsNow: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -122,20 +132,15 @@ fun FocusScreen(
 
     var selectedSubTab by remember { mutableIntStateOf(0) } // 0 = Pomodoro, 1 = App Blocker
     var showTaskPicker by remember { mutableStateOf(false) }
-    var showCustomDurationDialog by remember { mutableStateOf(false) }
+    var showCustomPresetDialog by remember { mutableStateOf(false) }
+    var showSpendBankDialog by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
 
-    val linkableTasks = remember(uiState.routines, uiState.normalTasks) {
-        buildList {
-            uiState.routines.forEach { rp ->
-                rp.tasks.filter { !it.isCompleted && !it.excludeFromFocusCharts }.forEach { task ->
-                    add(LinkableTaskOption(task = task, sourceLabel = rp.routine.title))
-                }
-            }
-            uiState.normalTasks.filter { !it.isCompleted && !it.excludeFromFocusCharts }.forEach { task ->
-                add(LinkableTaskOption(task = task, sourceLabel = "Tasks"))
-            }
-        }
+    // Only Daily Tasks (standalone Tasks tab, e.g. "Study Science") — never Routine tasks
+    val linkableTasks = remember(uiState.normalTasks) {
+        uiState.normalTasks
+            .filter { !it.isCompleted && !it.excludeFromFocusCharts }
+            .map { task -> LinkableTaskOption(task = task, sourceLabel = "Daily Task") }
     }
 
     val openAccessibilitySettings = {
@@ -214,9 +219,9 @@ fun FocusScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Live Screen Unlock Balance Card
+            // Stacked Screentime Bank & Active App Pass Card
             val isUnlockedNow = !allowance.isFocusSessionActive && allowance.remainingUnlockSeconds > 0L
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(18.dp))
@@ -227,66 +232,94 @@ fun FocusScreen(
                         shape = RoundedCornerShape(18.dp)
                     )
                     .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(if (isUnlockedNow) PureLumen else ObsidianElevated)
-                            .border(1.dp, ObsidianBorder, CircleShape),
-                        contentAlignment = Alignment.Center
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(
-                            imageVector = if (isUnlockedNow) Icons.Outlined.LockOpen else Icons.Filled.Lock,
-                            contentDescription = "Lock balance state",
-                            tint = if (isUnlockedNow) ObsidianVoid else PureLumen,
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-
-                    Column {
-                        val statusLabel = when {
-                            allowance.isFocusSessionActive -> "LOCKED DURING FOCUS"
-                            allowance.remainingUnlockSeconds > 0L -> "UNLOCKED • ${formatMmSs(allowance.remainingUnlockSeconds)}"
-                            else -> "LOCKED • 00:00"
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(if (isUnlockedNow) PureLumen else ObsidianElevated)
+                                .border(1.dp, ObsidianBorder, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isUnlockedNow) Icons.Outlined.LockOpen else Icons.Filled.Lock,
+                                contentDescription = "Lock balance state",
+                                tint = if (isUnlockedNow) ObsidianVoid else PureLumen,
+                                modifier = Modifier.size(17.dp)
+                            )
                         }
-                        Text(
-                            text = statusLabel,
-                            style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
-                            color = PureLumen
-                        )
-                        Text(
-                            text = "${focusState.blockedApps.size} blocked • ${allowance.exchangeMode.label}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SilverText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
 
-                if (allowance.remainingUnlockSeconds > 0L && !allowance.isFocusSessionActive) {
-                    Box(
-                        modifier = Modifier
-                            .testTag("lock_apps_now_button")
-                            .clip(RoundedCornerShape(50))
-                            .background(ObsidianElevated)
-                            .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
-                            .clickable(onClick = onLockBlockedAppsNow)
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                        Text(
-                            text = "Lock Now",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = PureLumen
-                        )
+                        Column {
+                            val statusLabel = when {
+                                allowance.isFocusSessionActive -> "LOCKED DURING FOCUS"
+                                allowance.remainingUnlockSeconds > 0L -> "ACTIVE PASS • ${formatMmSs(allowance.remainingUnlockSeconds)}"
+                                else -> "STACKED BANK • ${formatCompactDuration(allowance.bankedVaultSeconds)}"
+                            }
+                            Text(
+                                text = statusLabel,
+                                style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
+                                color = PureLumen
+                            )
+                            Text(
+                                text = if (allowance.remainingUnlockSeconds > 0L) {
+                                    "Banked reserve: ${formatCompactDuration(allowance.bankedVaultSeconds)} • ${focusState.blockedApps.size} blocked"
+                                } else {
+                                    "${focusState.blockedApps.size} blocked • ${allowance.exchangeMode.label}"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SilverText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (!allowance.isFocusSessionActive && allowance.bankedVaultSeconds > 0L) {
+                            Box(
+                                modifier = Modifier
+                                    .testTag("open_spend_bank_dialog")
+                                    .clip(RoundedCornerShape(50))
+                                    .background(PureLumen)
+                                    .clickable { showSpendBankDialog = true }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                            ) {
+                                Text(
+                                    text = "Spend",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = ObsidianVoid
+                                )
+                            }
+                        }
+
+                        if (isUnlockedNow) {
+                            Box(
+                                modifier = Modifier
+                                    .testTag("lock_apps_now_button")
+                                    .clip(RoundedCornerShape(50))
+                                    .background(ObsidianElevated)
+                                    .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
+                                    .clickable(onClick = onLockBlockedAppsNow)
+                                    .padding(horizontal = 11.dp, vertical = 7.dp)
+                            ) {
+                                Text(
+                                    text = "Re-Bank",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = PureLumen
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -337,8 +370,9 @@ fun FocusScreen(
                     PomodoroTabContent(
                         uiState = uiState,
                         onOpenTaskPicker = { showTaskPicker = true },
-                        onOpenCustomDuration = { showCustomDurationDialog = true },
-                        onSelectMinutes = onSelectMinutes,
+                        onOpenCustomPreset = { showCustomPresetDialog = true },
+                        onSelectPreset = onSelectPreset,
+                        onDeleteCustomPreset = onDeleteCustomPreset,
                         onToggleRunning = onToggleRunning,
                         onResetPomodoro = onResetPomodoro,
                         onCompleteTaskViaPomodoro = onCompleteTaskViaPomodoro
@@ -369,13 +403,29 @@ fun FocusScreen(
         )
     }
 
-    if (showCustomDurationDialog) {
-        CustomMinutesDialog(
-            currentMinutes = focusState.pomodoro.targetMinutes,
-            onDismiss = { showCustomDurationDialog = false },
-            onConfirm = { mins ->
-                onSelectMinutes(mins)
-                showCustomDurationDialog = false
+    if (showCustomPresetDialog) {
+        CustomPomodoroDialog(
+            initialFocus = focusState.pomodoro.targetMinutes,
+            initialRest = focusState.pomodoro.restMinutes,
+            onDismiss = { showCustomPresetDialog = false },
+            onConfirm = { name, focusMins, restMins ->
+                onCreateCustomPreset(name, focusMins, restMins)
+                showCustomPresetDialog = false
+            }
+        )
+    }
+
+    if (showSpendBankDialog) {
+        SpendStackedTimeDialog(
+            bankedSeconds = allowance.bankedVaultSeconds,
+            onDismiss = { showSpendBankDialog = false },
+            onSpendMinutes = { mins ->
+                onSpendStackedMinutes(mins)
+                showSpendBankDialog = false
+            },
+            onSpendExactSeconds = { secs ->
+                onSpendStackedSeconds(secs)
+                showSpendBankDialog = false
             }
         )
     }
@@ -420,15 +470,16 @@ private fun FocusSubTabButton(
 private fun PomodoroTabContent(
     uiState: MonoliteUiState,
     onOpenTaskPicker: () -> Unit,
-    onOpenCustomDuration: () -> Unit,
-    onSelectMinutes: (Int) -> Unit,
+    onOpenCustomPreset: () -> Unit,
+    onSelectPreset: (PomodoroPresetEntity) -> Unit,
+    onDeleteCustomPreset: (Long) -> Unit,
     onToggleRunning: () -> Unit,
     onResetPomodoro: () -> Unit,
     onCompleteTaskViaPomodoro: () -> Unit
 ) {
     val pom = uiState.focusBlocker.pomodoro
+    val presets = uiState.focusBlocker.presets
     val sessions = uiState.focusBlocker.pomodoroSessions
-    val presets = listOf(10, 15, 25, 45, 60)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -436,7 +487,7 @@ private fun PomodoroTabContent(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            // Task Link Selector Pill
+            // Daily Task Link Selector Pill (Strictly Daily Tasks like "Study Science")
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -456,13 +507,13 @@ private fun PomodoroTabContent(
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Link,
-                        contentDescription = "Link task",
+                        contentDescription = "Link daily task",
                         tint = PureLumen,
                         modifier = Modifier.size(18.dp)
                     )
                     Column {
                         Text(
-                            text = pom.linkedTaskTitle ?: "Free Focus (No Linked Task)",
+                            text = pom.linkedTaskTitle ?: "Free Focus (No Daily Task Linked)",
                             style = MaterialTheme.typography.titleMedium,
                             color = PureLumen,
                             maxLines = 1,
@@ -470,9 +521,9 @@ private fun PomodoroTabContent(
                         )
                         Text(
                             text = if (pom.linkedTaskSource != null) {
-                                "Recording time for ${pom.linkedTaskSource} task"
+                                "Recording time for ${pom.linkedTaskSource}"
                             } else {
-                                "Tap to link a task and record exact completion time"
+                                "Tap to link a Daily Task (e.g. Study Science)"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = SilverText,
@@ -490,30 +541,52 @@ private fun PomodoroTabContent(
         }
 
         item {
-            // Preset duration chips + Custom
+            // 5 Default Standard Pomos + User-created Custom Pomos + "+ Custom" builder
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                items(presets) { mins ->
-                    val selected = !pom.isBreakPhase && pom.targetMinutes == mins
-                    DurationChip(
-                        label = "${mins}m",
+                items(presets, key = { it.id }) { preset ->
+                    val selected = !pom.isBreakPhase &&
+                        pom.targetMinutes == preset.focusMinutes &&
+                        pom.restMinutes == preset.restMinutes &&
+                        pom.presetName == preset.name
+                    PomodoroPresetChip(
+                        preset = preset,
                         selected = selected,
                         enabled = !pom.isRunning,
-                        onClick = { onSelectMinutes(mins) },
-                        modifier = Modifier.testTag("preset_minutes_$mins")
+                        onClick = { onSelectPreset(preset) },
+                        onDelete = if (!preset.isDefault && !pom.isRunning) {
+                            { onDeleteCustomPreset(preset.id) }
+                        } else null,
+                        modifier = Modifier.testTag("preset_chip_${preset.id}")
                     )
                 }
                 item {
-                    val isCustom = !pom.isBreakPhase && pom.targetMinutes !in presets
-                    DurationChip(
-                        label = if (isCustom) "${pom.targetMinutes}m" else "Custom",
-                        selected = isCustom,
-                        enabled = !pom.isRunning,
-                        onClick = onOpenCustomDuration,
-                        modifier = Modifier.testTag("preset_minutes_custom")
-                    )
+                    Row(
+                        modifier = Modifier
+                            .height(50.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(ObsidianElevated)
+                            .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
+                            .clickable(enabled = !pom.isRunning, onClick = onOpenCustomPreset)
+                            .padding(horizontal = 14.dp)
+                            .testTag("create_custom_pomo_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "Create custom Pomodoro",
+                            tint = if (!pom.isRunning) PureLumen else MutedAsh,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Custom",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (!pom.isRunning) PureLumen else MutedAsh
+                        )
+                    }
                 }
             }
         }
@@ -529,9 +602,9 @@ private fun PomodoroTabContent(
                     remainingText = formatMmSs(pom.remainingSeconds),
                     elapsedText = "ELAPSED ${formatMmSs(pom.elapsedSeconds)}",
                     phaseLabel = when {
-                        pom.isBreakPhase -> "BREAK PHASE"
+                        pom.isBreakPhase -> "REST PHASE • ${pom.restMinutes}M"
                         pom.isRunning -> "FOCUSING • APPS LOCKED"
-                        else -> "READY • ${pom.targetMinutes}M TARGET"
+                        else -> "${pom.presetName.uppercase(Locale.US)} • ${pom.targetMinutes}M / ${pom.restMinutes}M REST"
                     }
                 )
             }
@@ -566,6 +639,7 @@ private fun PomodoroTabContent(
                         Text(
                             text = when {
                                 pom.isRunning -> "Pause"
+                                pom.isBreakPhase -> "Start Rest"
                                 pom.elapsedSeconds > 0L -> "Resume Focus"
                                 else -> "Start Focus"
                             },
@@ -609,9 +683,9 @@ private fun PomodoroTabContent(
         if (pom.elapsedSeconds > 0L && !pom.isBreakPhase) {
             item {
                 val actionTitle = if (pom.linkedTaskId != null) {
-                    "Complete Task & Save Time (${formatMmSs(pom.elapsedSeconds)})"
+                    "Complete Task & Stack Time (${formatMmSs(pom.elapsedSeconds)})"
                 } else {
-                    "Finish & Claim Unlock (${formatMmSs(pom.elapsedSeconds)})"
+                    "Finish & Stack Time (${formatMmSs(pom.elapsedSeconds)})"
                 }
                 Box(
                     modifier = Modifier
@@ -630,7 +704,7 @@ private fun PomodoroTabContent(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Check,
-                            contentDescription = "Complete and save focus time",
+                            contentDescription = "Complete and stack focus time",
                             tint = PureLumen,
                             modifier = Modifier.size(18.dp)
                         )
@@ -664,7 +738,7 @@ private fun PomodoroTabContent(
                         .padding(18.dp)
                 ) {
                     Text(
-                        text = "No focus records yet. Complete a timer or linked task to log how long it took and unlock blocked apps 1:1.",
+                        text = "No focus records yet. Complete a timer or linked daily task to stack distracting-app minutes into your bank.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = SilverText
                     )
@@ -674,6 +748,66 @@ private fun PomodoroTabContent(
             items(sessions, key = { it.id }) { session ->
                 PomodoroRecordCard(session = session)
             }
+        }
+    }
+}
+
+@Composable
+private fun PomodoroPresetChip(
+    preset: PomodoroPresetEntity,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    onDelete: (() -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .height(50.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (selected) PureLumen else ObsidianCard)
+            .border(
+                width = 1.dp,
+                color = if (selected) PureLumen else ObsidianBorder,
+                shape = RoundedCornerShape(16.dp)
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Column {
+            Text(
+                text = preset.name,
+                style = MaterialTheme.typography.labelMedium,
+                color = when {
+                    selected -> ObsidianVoid
+                    enabled -> PureLumen
+                    else -> MutedAsh
+                }
+            )
+            Text(
+                text = "${preset.focusMinutes}m • ${preset.restMinutes}m rest",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = MonoFontFamily,
+                    fontSize = 10.sp
+                ),
+                color = when {
+                    selected -> ObsidianVoid.copy(alpha = 0.78f)
+                    enabled -> SilverText
+                    else -> MutedAsh
+                }
+            )
+        }
+        if (onDelete != null) {
+            Icon(
+                imageVector = Icons.Filled.Close,
+                contentDescription = "Delete custom preset",
+                tint = if (selected) ObsidianVoid.copy(alpha = 0.75f) else MutedAsh,
+                modifier = Modifier
+                    .size(15.dp)
+                    .clickable(onClick = onDelete)
+            )
         }
     }
 }
@@ -703,7 +837,6 @@ private fun PomodoroCountdownRing(
             val topLeft = Offset((size.width - diameter) / 2f, (size.height - diameter) / 2f)
             val arcSize = Size(diameter, diameter)
 
-            // Outer obsidian bezel
             drawArc(
                 color = Color(0xFF050507),
                 startAngle = 0f,
@@ -713,7 +846,6 @@ private fun PomodoroCountdownRing(
                 size = arcSize,
                 style = Stroke(width = strokePx + 6.dp.toPx())
             )
-            // Subtle inner guide ring
             drawArc(
                 color = ObsidianBorder,
                 startAngle = 0f,
@@ -726,7 +858,6 @@ private fun PomodoroCountdownRing(
 
             val sweep = 360f * animatedProgress
             if (sweep > 0.5f) {
-                // Soft outer white aura
                 drawArc(
                     color = PureLumen.copy(alpha = 0.22f),
                     startAngle = -90f,
@@ -736,7 +867,6 @@ private fun PomodoroCountdownRing(
                     size = arcSize,
                     style = Stroke(width = strokePx + 10.dp.toPx(), cap = StrokeCap.Round)
                 )
-                // Crisp luminous white progress arc
                 drawArc(
                     color = PureLumen,
                     startAngle = -90f,
@@ -781,40 +911,6 @@ private fun PomodoroCountdownRing(
 }
 
 @Composable
-private fun DurationChip(
-    label: String,
-    selected: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Box(
-        modifier = modifier
-            .height(40.dp)
-            .clip(RoundedCornerShape(50))
-            .background(if (selected) PureLumen else ObsidianCard)
-            .border(
-                width = 1.dp,
-                color = if (selected) PureLumen else ObsidianBorder,
-                shape = RoundedCornerShape(50)
-            )
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 16.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
-            color = when {
-                selected -> ObsidianVoid
-                enabled -> PureLumen
-                else -> MutedAsh
-            }
-        )
-    }
-}
-
-@Composable
 private fun PomodoroRecordCard(session: PomodoroSessionEntity) {
     val timeFormatter = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
     Row(
@@ -836,7 +932,7 @@ private fun PomodoroRecordCard(session: PomodoroSessionEntity) {
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(2.dp))
-            val tag = if (session.completedTask) "Task Completed" else "Focus Session"
+            val tag = if (session.completedTask) "Daily Task Completed" else "Focus Session"
             Text(
                 text = "$tag • ${timeFormatter.format(Date(session.completedAt))}",
                 style = MaterialTheme.typography.labelSmall,
@@ -853,7 +949,7 @@ private fun PomodoroRecordCard(session: PomodoroSessionEntity) {
                 color = PureLumen
             )
             Text(
-                text = "+${formatCompactDuration(session.unlockSecondsEarned)} screen",
+                text = "+${formatCompactDuration(session.unlockSecondsEarned)} banked",
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                 color = MutedAsh
             )
@@ -905,7 +1001,7 @@ private fun AppBlockerTabContent(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Grant Accessibility Service permission so Monolite can intercept and lock your chosen apps until you focus.",
+                        text = "Grant Accessibility Service permission so Monolite can lock chosen apps and let you spend stacked minutes on them.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = PureLumen
                     )
@@ -923,7 +1019,6 @@ private fun AppBlockerTabContent(
         }
 
         item {
-            // Strict Screen Exchange Mode Card
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -933,13 +1028,13 @@ private fun AppBlockerTabContent(
                     .padding(16.dp)
             ) {
                 Text(
-                    text = "STRICT FOCUS-TO-SCREEN EXCHANGE",
+                    text = "FOCUS-TO-APP STACKING RATIO",
                     style = MaterialTheme.typography.labelSmall,
                     color = MutedAsh
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Never inflates focus time: 10m focus unlocks at most 10m screen time (never 30m).",
+                    text = "1:1 Ratio means 60 mins of study earns 60 mins in your Screentime Bank. Unused time stacks across sessions so you can choose how much to spend later.",
                     style = MaterialTheme.typography.bodySmall,
                     color = SilverText
                 )
@@ -966,12 +1061,12 @@ private fun AppBlockerTabContent(
                         ) {
                             Column {
                                 Text(
-                                    text = if (mode == ScreenExchangeMode.ONE_TO_ONE) "1:1 Exact" else "2:1 Strict",
+                                    text = if (mode == ScreenExchangeMode.ONE_TO_ONE) "1:1 Ratio" else "2:1 Strict",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = if (selected) ObsidianVoid else PureLumen
                                 )
                                 Text(
-                                    text = if (mode == ScreenExchangeMode.ONE_TO_ONE) "10m → 10m max" else "10m → 5m max",
+                                    text = if (mode == ScreenExchangeMode.ONE_TO_ONE) "60m focus → 60m" else "60m focus → 30m",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (selected) ObsidianVoid.copy(alpha = 0.8f) else SilverText
                                 )
@@ -1151,13 +1246,13 @@ private fun LinkTaskPickerDialog(
                 .padding(20.dp)
         ) {
             Text(
-                text = "Link Task to Pomodoro",
+                text = "Link Daily Task",
                 style = MaterialTheme.typography.titleLarge,
                 color = PureLumen
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "When you complete the task here, the Pomodoro records the exact time it took.",
+                text = "Pick a Daily Task (e.g. Study Science). Completing it logs the exact time taken and stacks your reward.",
                 style = MaterialTheme.typography.bodySmall,
                 color = SilverText
             )
@@ -1189,7 +1284,7 @@ private fun LinkTaskPickerDialog(
                                 color = if (isFree) ObsidianVoid else PureLumen
                             )
                             Text(
-                                text = "Earn unlock time without linking a task",
+                                text = "Stack distracting-app minutes without linking a daily task",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (isFree) ObsidianVoid.copy(alpha = 0.75f) else SilverText
                             )
@@ -1197,32 +1292,51 @@ private fun LinkTaskPickerDialog(
                     }
                 }
 
-                items(options, key = { it.task.id }) { option ->
-                    val selected = option.task.id == selectedTaskId
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (selected) PureLumen else ObsidianCard)
-                            .border(1.dp, ObsidianBorder, RoundedCornerShape(14.dp))
-                            .clickable { onSelect(option) }
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                if (options.isEmpty()) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(ObsidianCard)
+                                .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(14.dp))
+                                .padding(14.dp)
+                        ) {
                             Text(
-                                text = option.task.title,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = if (selected) ObsidianVoid else PureLumen,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                text = "No incomplete Daily Tasks right now. Add one in the Tasks tab.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MutedAsh
                             )
-                            Text(
-                                text = "${option.sourceLabel} • +${option.task.xp} XP",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (selected) ObsidianVoid.copy(alpha = 0.75f) else SilverText
-                            )
+                        }
+                    }
+                } else {
+                    items(options, key = { it.task.id }) { option ->
+                        val selected = option.task.id == selectedTaskId
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (selected) PureLumen else ObsidianCard)
+                                .border(1.dp, ObsidianBorder, RoundedCornerShape(14.dp))
+                                .clickable { onSelect(option) }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = option.task.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = if (selected) ObsidianVoid else PureLumen,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${option.sourceLabel} • +${option.task.xp} XP",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) ObsidianVoid.copy(alpha = 0.75f) else SilverText
+                                )
+                            }
                         }
                     }
                 }
@@ -1240,12 +1354,27 @@ private fun LinkTaskPickerDialog(
 }
 
 @Composable
-private fun CustomMinutesDialog(
-    currentMinutes: Int,
+private fun CustomPomodoroDialog(
+    initialFocus: Int,
+    initialRest: Int,
     onDismiss: () -> Unit,
-    onConfirm: (Int) -> Unit
+    onConfirm: (name: String, focusMinutes: Int, restMinutes: Int) -> Unit
 ) {
-    var textValue by remember { mutableStateOf(currentMinutes.toString()) }
+    var name by remember { mutableStateOf("") }
+    var focusText by remember { mutableStateOf(initialFocus.toString()) }
+    var restText by remember { mutableStateOf(initialRest.toString()) }
+
+    val parsedFocus = focusText.toIntOrNull()?.coerceIn(1, 180)
+    val parsedRest = restText.toIntOrNull()?.coerceIn(1, 60)
+    val isValid = parsedFocus != null && parsedRest != null
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = PureLumen,
+        unfocusedBorderColor = ObsidianBorder,
+        focusedTextColor = PureLumen,
+        unfocusedTextColor = PureLumen,
+        cursorColor = PureLumen
+    )
 
     Dialog(onDismissRequest = onDismiss) {
         Column(
@@ -1257,33 +1386,62 @@ private fun CustomMinutesDialog(
                 .padding(22.dp)
         ) {
             Text(
-                text = "Custom Focus Duration",
+                text = "Create Custom Pomo",
                 style = MaterialTheme.typography.titleLarge,
                 color = PureLumen
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Choose any focus duration from 1 to 180 minutes.",
+                text = "Set your own Focus and Rest lengths (e.g., 30 mins focus and 10 mins rest).",
                 style = MaterialTheme.typography.bodySmall,
                 color = SilverText
             )
             Spacer(modifier = Modifier.height(14.dp))
+
             OutlinedTextField(
-                value = textValue,
-                onValueChange = { input -> textValue = input.filter { it.isDigit() }.take(3) },
-                label = { Text("Minutes", color = SilverText) },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Name (Optional)", color = SilverText) },
+                placeholder = { Text("e.g. Science Block", color = MutedAsh) },
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = PureLumen,
-                    unfocusedBorderColor = ObsidianBorder,
-                    focusedTextColor = PureLumen,
-                    unfocusedTextColor = PureLumen,
-                    cursorColor = PureLumen
-                ),
-                modifier = Modifier.fillMaxWidth()
+                colors = fieldColors,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("custom_pomo_name_input")
             )
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = focusText,
+                    onValueChange = { input -> focusText = input.filter { it.isDigit() }.take(3) },
+                    label = { Text("Focus (min)", color = SilverText) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = fieldColors,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("custom_pomo_focus_input")
+                )
+                OutlinedTextField(
+                    value = restText,
+                    onValueChange = { input -> restText = input.filter { it.isDigit() }.take(2) },
+                    label = { Text("Rest (min)", color = SilverText) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = fieldColors,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("custom_pomo_rest_input")
+                )
+            }
+
             Spacer(modifier = Modifier.height(16.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1296,14 +1454,150 @@ private fun CustomMinutesDialog(
                     modifier = Modifier.weight(1f)
                 )
                 MonolitePillButton(
-                    text = "Set Timer",
-                    filled = true,
+                    text = "Save Pomo",
+                    filled = isValid,
                     onClick = {
-                        val parsed = textValue.toIntOrNull()?.coerceIn(1, 180) ?: currentMinutes
-                        onConfirm(parsed)
+                        if (parsedFocus != null && parsedRest != null) {
+                            onConfirm(name.trim(), parsedFocus, parsedRest)
+                        }
                     },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("confirm_custom_pomo_button")
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpendStackedTimeDialog(
+    bankedSeconds: Long,
+    onDismiss: () -> Unit,
+    onSpendMinutes: (Int) -> Unit,
+    onSpendExactSeconds: (Long) -> Unit
+) {
+    val bankedMins = (bankedSeconds / 60L).toInt()
+    var selectedMins by remember(bankedMins) {
+        mutableIntStateOf(if (bankedMins > 0) bankedMins.coerceAtMost(10) else 0)
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(ObsidianElevated)
+                .border(1.dp, ObsidianBorder, RoundedCornerShape(24.dp))
+                .padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Spend Stacked Time",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = PureLumen
+                )
+                Text(
+                    text = formatCompactDuration(bankedSeconds),
+                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
+                    color = PureLumen
+                )
+            }
+
+            Text(
+                text = "Choose how much of your stacked screentime to spend on blocked apps right now. Unused time stays stacked.",
+                style = MaterialTheme.typography.bodySmall,
+                color = SilverText
+            )
+
+            if (bankedMins >= 1) {
+                val quickChoices = listOf(5, 10, 15, 30, 60).filter { it <= bankedMins }
+                if (quickChoices.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        quickChoices.forEach { mins ->
+                            val selected = selectedMins == mins
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) PureLumen else ObsidianCard)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (selected) PureLumen else ObsidianBorder,
+                                        shape = RoundedCornerShape(12.dp)
+                                    )
+                                    .clickable { selectedMins = mins }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "${mins}m",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                                    color = if (selected) ObsidianVoid else PureLumen
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (bankedMins > 1) {
+                    Slider(
+                        value = selectedMins.coerceIn(1, bankedMins).toFloat(),
+                        onValueChange = { selectedMins = it.roundToInt().coerceIn(1, bankedMins) },
+                        valueRange = 1f..bankedMins.toFloat(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = PureLumen,
+                            activeTrackColor = PureLumen,
+                            inactiveTrackColor = ObsidianBorder
+                        )
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    MonolitePillButton(
+                        text = "Cancel",
+                        filled = false,
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MonolitePillButton(
+                        text = "Unlock ${selectedMins.coerceAtLeast(1)}m",
+                        filled = true,
+                        onClick = { onSpendMinutes(selectedMins.coerceAtLeast(1)) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("confirm_spend_bank_button")
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    MonolitePillButton(
+                        text = "Cancel",
+                        filled = false,
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MonolitePillButton(
+                        text = "Unlock ${bankedSeconds}s",
+                        filled = true,
+                        onClick = { onSpendExactSeconds(bankedSeconds) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
     }

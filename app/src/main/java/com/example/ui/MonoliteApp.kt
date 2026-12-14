@@ -28,11 +28,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Science
@@ -72,10 +74,13 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.R
 import com.example.ui.components.ObsidianAtmosphere
+import com.example.ui.components.PorscheMilestoneDriftOverlay
+import com.example.ui.components.PorscheMonthEndFailOverlay
 import com.example.ui.components.RoutineEditorDialog
 import com.example.ui.components.XpPulseBanner
 import com.example.ui.screens.BottleScreen
 import com.example.ui.screens.FocusScreen
+import com.example.ui.screens.MoneyScreen
 import com.example.ui.screens.NormalTasksScreen
 import com.example.ui.screens.RoutineDetailScreen
 import com.example.ui.screens.RoutinesScreen
@@ -93,6 +98,7 @@ object MonoliteRoutes {
     const val ROUTINES = "routines"
     const val TASKS = "tasks"
     const val FOCUS = "focus"
+    const val MONEY = "money"
     const val BOTTLE = "bottle"
     const val STREAK = "streak"
     const val ROUTINE_DETAIL = "routine_detail/{routineId}"
@@ -107,6 +113,8 @@ fun MonoliteApp(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val xpPulse by viewModel.xpPulse.collectAsStateWithLifecycle()
+    val activeMilestoneCelebration by viewModel.activeMilestoneCelebration.collectAsStateWithLifecycle()
+    val activeMonthEndFailOverlay by viewModel.activeMonthEndFailOverlay.collectAsStateWithLifecycle()
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: MonoliteRoutes.ROUTINES
@@ -146,6 +154,7 @@ fun MonoliteApp(
         MonoliteRoutes.ROUTINES,
         MonoliteRoutes.TASKS,
         MonoliteRoutes.FOCUS,
+        MonoliteRoutes.MONEY,
         MonoliteRoutes.BOTTLE,
         MonoliteRoutes.STREAK
     )
@@ -220,21 +229,45 @@ fun MonoliteApp(
                         onAddTask = { title, xp, exclude -> viewModel.addTask(null, title, xp, excludeFromFocusCharts = exclude) },
                         onUpdateTask = { task, title, xp, exclude -> viewModel.updateTask(task, title, xp, excludeFromFocusCharts = exclude) },
                         onToggleTask = { task -> viewModel.toggleTask(task) },
-                        onDeleteTask = { id -> viewModel.deleteTask(id) }
+                        onDeleteTask = { id -> viewModel.deleteTask(id) },
+                        onAddGoal = { title, period, note -> viewModel.addGoal(title, period, note) },
+                        onUpdateGoal = { goal, title, note -> viewModel.updateGoal(goal, title, note) },
+                        onToggleGoal = { goal -> viewModel.toggleGoal(goal) },
+                        onDeleteGoal = { id -> viewModel.deleteGoal(id) },
+                        onReplayMilestone = { record -> viewModel.replayMilestoneCelebration(record) },
+                        onDeleteMilestone = { id -> viewModel.deleteMilestoneRecord(id) },
+                        onTriggerMonthEndCheck = { viewModel.triggerManualMonthEndCheck() },
+                        onReplayMonthEndReview = { review -> viewModel.replayMonthEndReview(review) }
                     )
                 }
 
                 composable(MonoliteRoutes.FOCUS) {
                     FocusScreen(
                         uiState = uiState,
-                        onSelectMinutes = { mins -> viewModel.selectFocusMinutes(mins) },
+                        onSelectPreset = { preset -> viewModel.selectPomodoroPreset(preset) },
+                        onCreateCustomPreset = { name, focusMins, restMins ->
+                            viewModel.createCustomPomodoroPreset(name, focusMins, restMins)
+                        },
+                        onDeleteCustomPreset = { id -> viewModel.deleteCustomPomodoroPreset(id) },
                         onSelectLinkedTask = { task, source -> viewModel.selectLinkedTask(task, source) },
                         onToggleRunning = { viewModel.togglePomodoroRunning() },
                         onResetPomodoro = { viewModel.resetPomodoro() },
                         onCompleteTaskViaPomodoro = { viewModel.completeTaskViaPomodoro() },
                         onToggleBlockedApp = { app, blocked -> viewModel.toggleBlockedApp(app, blocked) },
                         onSetExchangeMode = { mode -> viewModel.setExchangeMode(mode) },
+                        onSpendStackedMinutes = { mins -> viewModel.spendStackedScreenMinutes(mins) },
+                        onSpendStackedSeconds = { secs -> viewModel.spendStackedScreenSeconds(secs) },
                         onLockBlockedAppsNow = { viewModel.lockBlockedAppsNow() }
+                    )
+                }
+
+                composable(MonoliteRoutes.MONEY) {
+                    MoneyScreen(
+                        uiState = uiState,
+                        onSaveBudget = { total, symbol -> viewModel.saveMoneyBudget(total, symbol) },
+                        onAddAllocation = { cat, amt, note -> viewModel.addMoneyAllocation(cat, amt, note) },
+                        onUpdateAllocation = { alloc, cat, amt, note -> viewModel.updateMoneyAllocation(alloc, cat, amt, note) },
+                        onDeleteAllocation = { id -> viewModel.deleteMoneyAllocation(id) }
                     )
                 }
 
@@ -280,6 +313,20 @@ fun MonoliteApp(
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .padding(top = 12.dp)
         )
+
+        activeMilestoneCelebration?.let { milestone ->
+            PorscheMilestoneDriftOverlay(
+                milestone = milestone,
+                onDismiss = { viewModel.dismissMilestoneCelebration() }
+            )
+        }
+
+        activeMonthEndFailOverlay?.let { review ->
+            PorscheMonthEndFailOverlay(
+                review = review,
+                onDismiss = { viewModel.dismissMonthEndFailOverlay() }
+            )
+        }
     }
 
     if (showCreateRoutineDialog) {
@@ -306,18 +353,18 @@ private fun MonoliteMainBottomBar(
             .background(ObsidianSurface.copy(alpha = 0.96f))
             .border(1.dp, ObsidianBorderSubtle)
             .windowInsetsPadding(WindowInsets.navigationBars)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 8.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 560.dp)
+                .widthIn(max = 600.dp)
                 .clip(RoundedCornerShape(50))
                 .background(ObsidianCard)
                 .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
                 .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp)
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             BottomNavTabItem(
                 label = stringResource(R.string.nav_routines),
@@ -345,6 +392,15 @@ private fun MonoliteMainBottomBar(
                 modifier = Modifier
                     .weight(1f)
                     .testTag("nav_tab_focus")
+            )
+            BottomNavTabItem(
+                label = stringResource(R.string.nav_money),
+                selected = currentRoute == MonoliteRoutes.MONEY,
+                icon = if (currentRoute == MonoliteRoutes.MONEY) Icons.Filled.AccountBalanceWallet else Icons.Outlined.AccountBalanceWallet,
+                onClick = { onNavigate(MonoliteRoutes.MONEY) },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("nav_tab_money")
             )
             BottomNavTabItem(
                 label = stringResource(R.string.nav_bottle),
@@ -382,7 +438,7 @@ private fun BottomNavTabItem(
             .clip(RoundedCornerShape(50))
             .background(if (selected) PureLumen else ObsidianCard)
             .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp),
+            .padding(horizontal = 2.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -390,12 +446,12 @@ private fun BottomNavTabItem(
             imageVector = icon,
             contentDescription = label,
             tint = if (selected) ObsidianVoid else SilverText,
-            modifier = Modifier.size(18.dp)
+            modifier = Modifier.size(17.dp)
         )
         Spacer(modifier = Modifier.height(2.dp))
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge.copy(fontSize = 10.sp),
+            style = MaterialTheme.typography.labelLarge.copy(fontSize = 9.5.sp),
             color = if (selected) ObsidianVoid else SilverText,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
