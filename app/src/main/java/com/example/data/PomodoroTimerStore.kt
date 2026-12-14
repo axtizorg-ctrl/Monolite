@@ -1,0 +1,177 @@
+package com.example.data
+
+import android.content.Context
+import com.example.ui.PomodoroUiState
+
+data class LivePomodoroSnapshot(
+    val uiState: PomodoroUiState,
+    val hasExpiredJustNow: Boolean
+)
+
+class PomodoroTimerStore(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences(
+        "monolite_pomodoro_prefs",
+        Context.MODE_PRIVATE
+    )
+
+    companion object {
+        private const val KEY_TARGET_MINUTES = "target_minutes"
+        private const val KEY_IS_BREAK = "is_break_phase"
+        private const val KEY_IS_RUNNING = "is_running"
+        private const val KEY_RUNNING_STARTED_AT = "running_started_at"
+        private const val KEY_BASE_REMAINING = "base_remaining_seconds"
+        private const val KEY_BASE_ELAPSED = "base_elapsed_seconds"
+        private const val KEY_LINKED_TASK_ID = "linked_task_id"
+        private const val KEY_LINKED_TASK_TITLE = "linked_task_title"
+        private const val KEY_LINKED_TASK_SOURCE = "linked_task_source"
+
+        @Volatile
+        private var INSTANCE: PomodoroTimerStore? = null
+
+        fun getInstance(context: Context): PomodoroTimerStore {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: PomodoroTimerStore(context).also { INSTANCE = it }
+            }
+        }
+    }
+
+    @Synchronized
+    fun readSnapshot(nowMillis: Long = System.currentTimeMillis()): LivePomodoroSnapshot {
+        val targetMinutes = prefs.getInt(KEY_TARGET_MINUTES, 25).coerceIn(1, 180)
+        val isBreak = prefs.getBoolean(KEY_IS_BREAK, false)
+        val isRunning = prefs.getBoolean(KEY_IS_RUNNING, false)
+        val defaultRemaining = (if (isBreak) 5 else targetMinutes) * 60L
+        val baseRemaining = prefs.getLong(KEY_BASE_REMAINING, defaultRemaining).coerceAtLeast(0L)
+        val baseElapsed = prefs.getLong(KEY_BASE_ELAPSED, 0L).coerceAtLeast(0L)
+        val startedAt = prefs.getLong(KEY_RUNNING_STARTED_AT, nowMillis)
+
+        val linkedIdRaw = prefs.getLong(KEY_LINKED_TASK_ID, -1L)
+        val linkedTaskId = if (linkedIdRaw > 0L) linkedIdRaw else null
+        val linkedTaskTitle = prefs.getString(KEY_LINKED_TASK_TITLE, null)
+        val linkedTaskSource = prefs.getString(KEY_LINKED_TASK_SOURCE, null)
+
+        return if (isRunning) {
+            val deltaSeconds = ((nowMillis - startedAt) / 1000L).coerceAtLeast(0L)
+            val remaining = (baseRemaining - deltaSeconds).coerceAtLeast(0L)
+            val addedFocus = deltaSeconds.coerceAtMost(baseRemaining)
+            val elapsed = if (isBreak) baseElapsed else (baseElapsed + addedFocus)
+            val expired = baseRemaining - deltaSeconds <= 0L
+            LivePomodoroSnapshot(
+                uiState = PomodoroUiState(
+                    targetMinutes = targetMinutes,
+                    remainingSeconds = remaining,
+                    elapsedSeconds = elapsed,
+                    isRunning = !expired,
+                    isBreakPhase = isBreak,
+                    linkedTaskId = linkedTaskId,
+                    linkedTaskTitle = linkedTaskTitle,
+                    linkedTaskSource = linkedTaskSource
+                ),
+                hasExpiredJustNow = expired
+            )
+        } else {
+            LivePomodoroSnapshot(
+                uiState = PomodoroUiState(
+                    targetMinutes = targetMinutes,
+                    remainingSeconds = baseRemaining,
+                    elapsedSeconds = baseElapsed,
+                    isRunning = false,
+                    isBreakPhase = isBreak,
+                    linkedTaskId = linkedTaskId,
+                    linkedTaskTitle = linkedTaskTitle,
+                    linkedTaskSource = linkedTaskSource
+                ),
+                hasExpiredJustNow = false
+            )
+        }
+    }
+
+    @Synchronized
+    fun selectTargetMinutes(minutes: Int) {
+        val current = readSnapshot().uiState
+        if (current.isRunning) return
+        val clamped = minutes.coerceIn(1, 180)
+        prefs.edit()
+            .putInt(KEY_TARGET_MINUTES, clamped)
+            .putBoolean(KEY_IS_BREAK, false)
+            .putBoolean(KEY_IS_RUNNING, false)
+            .putLong(KEY_BASE_REMAINING, clamped * 60L)
+            .putLong(KEY_BASE_ELAPSED, 0L)
+            .apply()
+    }
+
+    @Synchronized
+    fun setLinkedTask(taskId: Long?, title: String?, source: String?) {
+        prefs.edit()
+            .putLong(KEY_LINKED_TASK_ID, taskId ?: -1L)
+            .putString(KEY_LINKED_TASK_TITLE, title)
+            .putString(KEY_LINKED_TASK_SOURCE, source)
+            .apply()
+    }
+
+    @Synchronized
+    fun start(nowMillis: Long = System.currentTimeMillis()): PomodoroUiState {
+        val snap = readSnapshot(nowMillis).uiState
+        if (snap.isRunning) return snap
+        val remaining = snap.remainingSeconds.coerceAtLeast(1L)
+        prefs.edit()
+            .putBoolean(KEY_IS_RUNNING, true)
+            .putLong(KEY_RUNNING_STARTED_AT, nowMillis)
+            .putLong(KEY_BASE_REMAINING, remaining)
+            .putLong(KEY_BASE_ELAPSED, snap.elapsedSeconds)
+            .apply()
+        return readSnapshot(nowMillis).uiState
+    }
+
+    @Synchronized
+    fun pause(nowMillis: Long = System.currentTimeMillis()): PomodoroUiState {
+        val snap = readSnapshot(nowMillis).uiState
+        prefs.edit()
+            .putBoolean(KEY_IS_RUNNING, false)
+            .putLong(KEY_BASE_REMAINING, snap.remainingSeconds)
+            .putLong(KEY_BASE_ELAPSED, snap.elapsedSeconds)
+            .apply()
+        return readSnapshot(nowMillis).uiState
+    }
+
+    @Synchronized
+    fun resetToIdle(): PomodoroUiState {
+        val targetMinutes = prefs.getInt(KEY_TARGET_MINUTES, 25).coerceIn(1, 180)
+        prefs.edit()
+            .putBoolean(KEY_IS_RUNNING, false)
+            .putBoolean(KEY_IS_BREAK, false)
+            .putLong(KEY_BASE_REMAINING, targetMinutes * 60L)
+            .putLong(KEY_BASE_ELAPSED, 0L)
+            .apply()
+        return readSnapshot().uiState
+    }
+
+    @Synchronized
+    fun clearTaskAndResetToIdle(): PomodoroUiState {
+        val targetMinutes = prefs.getInt(KEY_TARGET_MINUTES, 25).coerceIn(1, 180)
+        prefs.edit()
+            .putBoolean(KEY_IS_RUNNING, false)
+            .putBoolean(KEY_IS_BREAK, false)
+            .putLong(KEY_BASE_REMAINING, targetMinutes * 60L)
+            .putLong(KEY_BASE_ELAPSED, 0L)
+            .putLong(KEY_LINKED_TASK_ID, -1L)
+            .putString(KEY_LINKED_TASK_TITLE, null)
+            .putString(KEY_LINKED_TASK_SOURCE, null)
+            .apply()
+        return readSnapshot().uiState
+    }
+
+    @Synchronized
+    fun enterBreakPhase(): PomodoroUiState {
+        prefs.edit()
+            .putBoolean(KEY_IS_RUNNING, false)
+            .putBoolean(KEY_IS_BREAK, true)
+            .putLong(KEY_BASE_REMAINING, 5 * 60L)
+            .putLong(KEY_BASE_ELAPSED, 0L)
+            .putLong(KEY_LINKED_TASK_ID, -1L)
+            .putString(KEY_LINKED_TASK_TITLE, null)
+            .putString(KEY_LINKED_TASK_SOURCE, null)
+            .apply()
+        return readSnapshot().uiState
+    }
+}

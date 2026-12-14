@@ -1,0 +1,6 @@
+{
+  "name": "Monolite",
+  "description": "Cinematic monochrome routine and task tracker with XP-weighted luminous progress rings, custom routine photos, and a daily XP bottle evaluation log.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,721 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.drawable.Drawable
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.blocker.MonoliteBlockerService
+import com.example.data.BlockedAppEntity
+import com.example.data.CycleResetHelper
+import com.example.data.DailyEvaluationEntity
+import com.example.data.MissedTaskEntity
+import com.example.data.MonoliteDatabase
+import com.example.data.MonoliteRepository
+import com.example.data.PomodoroSessionEntity
+import com.example.data.PomodoroTimerStore
+import com.example.data.RoutineEntity
+import com.example.data.ScreenAllowanceSnapshot
+import com.example.data.ScreenAllowanceStore
+import com.example.data.ScreenExchangeMode
+import com.example.data.TaskEntity
+import com.example.data.WeeklyDayRecordEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * Converts each task's XP into an exact percentage portion of 100%
+ * (e.g. totalXp = 500, taskXp = 50 -> (50 / 500) * 100 = 10.0%)
+ * and sums the completed task portions.
+ */
+object RingPortionCalculator {
+    fun taskPortionPercent(taskXp: Int, totalXp: Int): Float {
+        if (totalXp <= 0 || taskXp <= 0) return 0f
+        return (taskXp.toFloat() / totalXp.toFloat()) * 100f
+    }
+
+    fun completedPercentSum(tasks: List<TaskEntity>): Float {
+        val totalXp = tasks.sumOf { it.xp }
+        if (totalXp <= 0) return 0f
+        return tasks
+            .filter { it.isCompleted }
+            .sumOf { taskPortionPercent(it.xp, totalXp).toDouble() }
+            .toFloat()
+            .coerceIn(0f, 100f)
+    }
+
+    fun formatPercentLabel(percent: Float): String {
+        val rounded = (percent * 10f).roundToInt() / 10f
+        return if (abs(rounded - rounded.toInt()) < 0.05f) {
+            "${rounded.toInt()}%"
+        } else {
+            "${rounded}%"
+        }
+    }
+}
+
+data class RoutineProgress(
+    val routine: RoutineEntity,
+    val tasks: List<TaskEntity>,
+    val earnedXp: Int,
+    val totalXp: Int,
+    val completionFraction: Float,
+    val completionPercent: Int,
+    val completionPercentFormatted: String,
+    val completedCount: Int
+)
+
+data class XpBottleState(
+    val earnedXpToday: Int,
+    val totalPlannedXpToday: Int,
+    val fillFraction: Float,
+    val completionPercent: Int,
+    val completedTasksCount: Int,
+    val totalTasksCount: Int,
+    val rankTitle: String,
+    val rankVerdict: String
+)
+
+data class WeeklyDayUi(
+    val dayIndex: Int,
+    val shortLabel: String,
+    val xpGained: Int,
+    val tasksCompleted: Int,
+    val focusSeconds: Long = 0L,
+    val personalTasksCompleted: Int = 0,
+    val personalXpGained: Int = 0,
+    val isToday: Boolean
+)
+
+data class StreakUiState(
+    val weekKey: String = CycleResetHelper.currentWeekKey(),
+    val days: List<WeeklyDayUi> = emptyList(),
+    val totalWeeklyXp: Int = 0,
+    val totalWeeklyTasks: Int = 0,
+    val totalWeeklyFocusSeconds: Long = 0L,
+    val totalWeeklyPersonalTasks: Int = 0,
+    val totalWeeklyPersonalXp: Int = 0,
+    val activeDaysCount: Int = 0,
+    val missedTasks: List<MissedTaskEntity> = emptyList(),
+    val hasAnyPersonalTasks: Boolean = false
+)
+
+data class InstalledAppInfo(
+    val packageName: String,
+    val appName: String,
+    val icon: Drawable?,
+    val isBlocked: Boolean
+)
+
+data class PomodoroUiState(
+    val targetMinutes: Int = 25,
+    val remainingSeconds: Long = 25 * 60L,
+    val elapsedSeconds: Long = 0L,
+    val isRunning: Boolean = false,
+    val isBreakPhase: Boolean = false,
+    val linkedTaskId: Long? = null,
+    val linkedTaskTitle: String? = null,
+    val linkedTaskSource: String? = null
+) {
+    val totalTargetSeconds: Long
+        get() = (if (isBreakPhase) 5 else targetMinutes) * 60L
+
+    val progressFraction: Float
+        get() = if (totalTargetSeconds > 0L) {
+            ((totalTargetSeconds - remainingSeconds).toFloat() / totalTargetSeconds.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+}
+
+data class FocusBlockerUiState(
+    val pomodoro: PomodoroUiState = PomodoroUiState(),
+    val allowance: ScreenAllowanceSnapshot = ScreenAllowanceSnapshot(),
+    val blockedApps: List<BlockedAppEntity> = emptyList(),
+    val installedApps: List<InstalledAppInfo> = emptyList(),
+    val pomodoroSessions: List<PomodoroSessionEntity> = emptyList(),
+    val isAccessibilityEnabled: Boolean = false,
+    val isLoadingApps: Boolean = true
+)
+
+data class XpPulseEvent(
+    val xpDelta: Int,
+    val label: String,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+data class MonoliteUiState(
+    val isLoading: Boolean = true,
+    val routines: List<RoutineProgress> = emptyList(),
+    val normalTasks: List<TaskEntity> = emptyList(),
+    val normalTasksEarnedXp: Int = 0,
+    val normalTasksTotalXp: Int = 0,
+    val normalTasksFraction: Float = 0f,
+    val normalTasksPercent: Int = 0,
+    val normalTasksPercentFormatted: String = "0%",
+    val bottle: XpBottleState = XpBottleState(
+        earnedXpToday = 0,
+        totalPlannedXpToday = 0,
+        fillFraction = 0f,
+        completionPercent = 0,
+        completedTasksCount = 0,
+        totalTasksCount = 0,
+        rankTitle = "DORMANT",
+        rankVerdict = "Complete a task to pour XP into the bottle."
+    ),
+    val dailyEvaluations: List<DailyEvaluationEntity> = emptyList(),
+    val streak: StreakUiState = StreakUiState(),
+    val focusBlocker: FocusBlockerUiState = FocusBlockerUiState(),
+    val todayDateKey: String = CycleResetHelper.currentDayKey()
+)
+
+fun rankForPercent(percent: Int, hasTasks: Boolean): Pair<String, String> {
+    if (!hasTasks || percent == 0) {
+        return "DORMANT" to "Zero XP poured yet. Begin with one deliberate action."
+    }
+    return when {
+        percent >= 90 -> "MONOLITH" to "Unbroken discipline. You carved the whole structure."
+        percent >= 70 -> "APEX" to "High-velocity execution with commanding momentum."
+        percent >= 45 -> "MOMENTUM" to "Solid output. Push past the midpoint to lock the day."
+        else -> "SPARK" to "Ignition achieved. Keep stacking deliberate wins."
+    }
+}
+
+class MonoliteViewModel(application: Application) : AndroidViewModel(application) {
+    private val repository = MonoliteRepository(
+        context = application,
+        dao = MonoliteDatabase.getInstance(application).monoliteDao()
+    )
+    private val allowanceStore = ScreenAllowanceStore.getInstance(application)
+    private val timerStore = PomodoroTimerStore.getInstance(application)
+
+    private val _xpPulse = MutableStateFlow<XpPulseEvent?>(null)
+    val xpPulse: StateFlow<XpPulseEvent?> = _xpPulse.asStateFlow()
+
+    private val _pomodoroState = MutableStateFlow(timerStore.readSnapshot().uiState)
+    private val _rawInstalledApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
+    private val _isLoadingApps = MutableStateFlow(true)
+    private val _isAccessibilityEnabled = MutableStateFlow(
+        MonoliteBlockerService.isAccessibilityServiceEnabled(application)
+    )
+
+    private var timerJob: Job? = null
+    private val currentWeekKey = CycleResetHelper.currentWeekKey()
+
+    private val baseDataFlow = combine(
+        repository.routines,
+        repository.allTasks,
+        repository.dailyEvaluations,
+        repository.observeWeeklyRecords(currentWeekKey),
+        repository.observeMissedTasks(currentWeekKey)
+    ) { routines, allTasks, evaluations, weeklyRecords, missedTasks ->
+        BaseSnapshot(routines, allTasks, evaluations, weeklyRecords, missedTasks)
+    }
+
+    private val focusDataFlow = combine(
+        _pomodoroState,
+        allowanceStore.state,
+        repository.blockedApps,
+        _rawInstalledApps,
+        repository.pomodoroSessions,
+        _isAccessibilityEnabled,
+        _isLoadingApps
+    ) { values ->
+        @Suppress("UNCHECKED_CAST")
+        val pom = values[0] as PomodoroUiState
+        val allowance = values[1] as ScreenAllowanceSnapshot
+        @Suppress("UNCHECKED_CAST")
+        val blocked = values[2] as List<BlockedAppEntity>
+        @Suppress("UNCHECKED_CAST")
+        val rawApps = values[3] as List<InstalledAppInfo>
+        @Suppress("UNCHECKED_CAST")
+        val sessions = values[4] as List<PomodoroSessionEntity>
+        val a11yEnabled = values[5] as Boolean
+        val loadingApps = values[6] as Boolean
+
+        val blockedSet = blocked.map { it.packageName }.toSet()
+        val mergedApps = rawApps.map { it.copy(isBlocked = blockedSet.contains(it.packageName)) }
+            .sortedWith(compareByDescending<InstalledAppInfo> { it.isBlocked }.thenBy { it.appName.lowercase() })
+
+        FocusBlockerUiState(
+            pomodoro = pom,
+            allowance = allowance,
+            blockedApps = blocked,
+            installedApps = mergedApps,
+            pomodoroSessions = sessions,
+            isAccessibilityEnabled = a11yEnabled,
+            isLoadingApps = loadingApps
+        )
+    }
+
+    val uiState: StateFlow<MonoliteUiState> = combine(
+        baseDataFlow,
+        focusDataFlow
+    ) { base, focusState ->
+        val routines = base.routines
+        val allTasks = base.allTasks
+        val evaluations = base.dailyEvaluations
+        val weeklyRecords = base.weeklyRecords
+        val missedTasks = base.missedTasks
+        val tasksByRoutine = allTasks.groupBy { it.routineId }
+
+        val routineProgressList = routines.map { routine ->
+            val rTasks = tasksByRoutine[routine.id].orEmpty()
+            val totalXp = rTasks.sumOf { it.xp }
+            val earnedXp = rTasks.filter { it.isCompleted }.sumOf { it.xp }
+            val percentSum = RingPortionCalculator.completedPercentSum(rTasks)
+            val fraction = (percentSum / 100f).coerceIn(0f, 1f)
+            RoutineProgress(
+                routine = routine,
+                tasks = rTasks,
+                earnedXp = earnedXp,
+                totalXp = totalXp,
+                completionFraction = fraction,
+                completionPercent = percentSum.roundToInt(),
+                completionPercentFormatted = RingPortionCalculator.formatPercentLabel(percentSum),
+                completedCount = rTasks.count { it.isCompleted }
+            )
+        }
+
+        val normalTasks = tasksByRoutine[null].orEmpty()
+        val normalTotalXp = normalTasks.sumOf { it.xp }
+        val normalEarnedXp = normalTasks.filter { it.isCompleted }.sumOf { it.xp }
+        val normalPercentSum = RingPortionCalculator.completedPercentSum(normalTasks)
+        val normalFraction = (normalPercentSum / 100f).coerceIn(0f, 1f)
+
+        val focusTasks = allTasks.filter { !it.excludeFromFocusCharts }
+        val personalTasks = allTasks.filter { it.excludeFromFocusCharts }
+
+        val totalPlannedToday = focusTasks.sumOf { it.xp }
+        val earnedToday = focusTasks.filter { it.isCompleted }.sumOf { it.xp }
+        val bottlePercentSum = RingPortionCalculator.completedPercentSum(focusTasks)
+        val bottleFraction = (bottlePercentSum / 100f).coerceIn(0f, 1f)
+        val bottlePercent = bottlePercentSum.roundToInt()
+        val (rank, verdict) = rankForPercent(bottlePercent, focusTasks.isNotEmpty())
+
+        val dayLabels = listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+        val todayIndex = CycleResetHelper.dayOfWeekIndex()
+        val recordsByDay = weeklyRecords.associateBy { it.dayOfWeekIndex }
+
+        val weeklyDays = (0..6).map { idx ->
+            val record = recordsByDay[idx]
+            val xp = if (idx == todayIndex) earnedToday else (record?.xpGained ?: 0)
+            val tasksDone = if (idx == todayIndex) focusTasks.count { it.isCompleted } else (record?.tasksCompleted ?: 0)
+            val focusSec = record?.focusSeconds ?: 0L
+            val personalDone = if (idx == todayIndex) personalTasks.count { it.isCompleted } else (record?.personalTasksCompleted ?: 0)
+            val personalXp = if (idx == todayIndex) personalTasks.filter { it.isCompleted }.sumOf { it.xp } else (record?.personalXpGained ?: 0)
+            WeeklyDayUi(
+                dayIndex = idx,
+                shortLabel = dayLabels[idx],
+                xpGained = xp,
+                tasksCompleted = tasksDone,
+                focusSeconds = focusSec,
+                personalTasksCompleted = personalDone,
+                personalXpGained = personalXp,
+                isToday = idx == todayIndex
+            )
+        }
+
+        val streakState = StreakUiState(
+            weekKey = CycleResetHelper.currentWeekKey(),
+            days = weeklyDays,
+            totalWeeklyXp = weeklyDays.sumOf { it.xpGained },
+            totalWeeklyTasks = weeklyDays.sumOf { it.tasksCompleted },
+            totalWeeklyFocusSeconds = weeklyDays.sumOf { it.focusSeconds },
+            totalWeeklyPersonalTasks = weeklyDays.sumOf { it.personalTasksCompleted },
+            totalWeeklyPersonalXp = weeklyDays.sumOf { it.personalXpGained },
+            activeDaysCount = weeklyDays.count { it.xpGained > 0 || it.tasksCompleted > 0 || it.focusSeconds > 0L },
+            missedTasks = missedTasks,
+            hasAnyPersonalTasks = personalTasks.isNotEmpty() || weeklyDays.any { it.personalTasksCompleted > 0 || it.personalXpGained > 0 }
+        )
+
+        MonoliteUiState(
+            isLoading = false,
+            routines = routineProgressList,
+            normalTasks = normalTasks,
+            normalTasksEarnedXp = normalEarnedXp,
+            normalTasksTotalXp = normalTotalXp,
+            normalTasksFraction = normalFraction,
+            normalTasksPercent = normalPercentSum.roundToInt(),
+            normalTasksPercentFormatted = RingPortionCalculator.formatPercentLabel(normalPercentSum),
+            bottle = XpBottleState(
+                earnedXpToday = earnedToday,
+                totalPlannedXpToday = totalPlannedToday,
+                fillFraction = bottleFraction,
+                completionPercent = bottlePercent,
+                completedTasksCount = focusTasks.count { it.isCompleted },
+                totalTasksCount = focusTasks.size,
+                rankTitle = rank,
+                rankVerdict = verdict
+            ),
+            dailyEvaluations = evaluations,
+            streak = streakState,
+            focusBlocker = focusState,
+            todayDateKey = CycleResetHelper.currentDayKey()
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = MonoliteUiState()
+    )
+
+    init {
+        viewModelScope.launch {
+            repository.seedStarterDataIfNeeded()
+            checkAutoResetIfNeeded()
+            loadInstalledApps()
+            syncTimerFromStore()
+        }
+        viewModelScope.launch {
+            while (isActive) {
+                delay(30_000L)
+                checkAutoResetIfNeeded()
+            }
+        }
+    }
+
+    fun refreshBlockerStatus() {
+        _isAccessibilityEnabled.value = MonoliteBlockerService.isAccessibilityServiceEnabled(getApplication())
+        allowanceStore.readSnapshot()
+        syncTimerFromStore()
+        loadInstalledApps()
+    }
+
+    private fun syncTimerFromStore() {
+        val snap = timerStore.readSnapshot()
+        if (snap.hasExpiredJustNow) {
+            finishPomodoroInterval(snap.uiState)
+        } else {
+            _pomodoroState.value = snap.uiState
+            if (snap.uiState.isRunning) {
+                allowanceStore.setFocusSessionActive(!snap.uiState.isBreakPhase)
+                if (timerJob?.isActive != true) {
+                    startTickerLoop()
+                }
+            }
+        }
+    }
+
+    private fun loadInstalledApps() {
+        viewModelScope.launch {
+            _isLoadingApps.value = true
+            val apps = withContext(Dispatchers.IO) {
+                val app = getApplication<Application>()
+                val pm = app.packageManager
+                val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                }
+                val resolveInfos = pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
+                resolveInfos
+                    .mapNotNull { info ->
+                        val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+                        if (pkg == app.packageName) return@mapNotNull null
+                        val label = info.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
+                        val icon = runCatching { info.loadIcon(pm) }.getOrNull()
+                        InstalledAppInfo(
+                            packageName = pkg,
+                            appName = label,
+                            icon = icon,
+                            isBlocked = false
+                        )
+                    }
+                    .distinctBy { it.packageName }
+            }
+            _rawInstalledApps.value = apps
+            _isLoadingApps.value = false
+        }
+    }
+
+    fun checkAutoResetIfNeeded() {
+        viewModelScope.launch {
+            val outcome = repository.checkAndPerformCycleResets()
+            if (outcome.didWeeklyReset) {
+                _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Sunday 12:00 AM weekly reset")
+            } else if (outcome.didDailyReset) {
+                allowanceStore.lockAllImmediately()
+                _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "12:00 AM reset • Normal tasks cleared")
+            }
+        }
+    }
+
+    // --- Pomodoro & Blocker Controls ---
+
+    fun selectFocusMinutes(minutes: Int) {
+        if (timerStore.readSnapshot().uiState.isRunning) return
+        timerStore.selectTargetMinutes(minutes)
+        _pomodoroState.value = timerStore.readSnapshot().uiState
+    }
+
+    fun selectLinkedTask(task: TaskEntity?, sourceLabel: String?) {
+        timerStore.setLinkedTask(task?.id, task?.title, sourceLabel)
+        _pomodoroState.value = timerStore.readSnapshot().uiState
+    }
+
+    fun togglePomodoroRunning() {
+        val current = timerStore.readSnapshot().uiState
+        if (current.isRunning) {
+            pausePomodoro()
+        } else {
+            startPomodoro()
+        }
+    }
+
+    private fun startPomodoro() {
+        val snap = timerStore.readSnapshot()
+        if (snap.uiState.isRunning) {
+            _pomodoroState.value = snap.uiState
+            if (timerJob?.isActive != true) startTickerLoop()
+            return
+        }
+        val started = timerStore.start()
+        _pomodoroState.value = started
+        allowanceStore.setFocusSessionActive(!started.isBreakPhase)
+        startTickerLoop()
+    }
+
+    private fun startTickerLoop() {
+        timerJob?.cancel()
+        timerJob = viewModelScope.launch {
+            while (isActive) {
+                delay(1_000L)
+                val snap = timerStore.readSnapshot()
+                if (snap.hasExpiredJustNow) {
+                    finishPomodoroInterval(snap.uiState)
+                    break
+                } else if (!snap.uiState.isRunning) {
+                    _pomodoroState.value = snap.uiState
+                    break
+                } else {
+                    _pomodoroState.value = snap.uiState
+                }
+            }
+        }
+    }
+
+    private fun pausePomodoro() {
+        timerJob?.cancel()
+        _pomodoroState.value = timerStore.pause()
+        allowanceStore.setFocusSessionActive(false)
+    }
+
+    fun resetPomodoro() {
+        timerJob?.cancel()
+        allowanceStore.setFocusSessionActive(false)
+        _pomodoroState.value = timerStore.resetToIdle()
+    }
+
+    fun completeTaskViaPomodoro() {
+        val snap = timerStore.readSnapshot().uiState
+        val focused = snap.elapsedSeconds.coerceAtLeast(1L)
+        timerJob?.cancel()
+        allowanceStore.setFocusSessionActive(false)
+        _pomodoroState.value = timerStore.clearTaskAndResetToIdle()
+
+        viewModelScope.launch {
+            val sessionTitle = snap.linkedTaskTitle ?: "Deep Focus"
+            val grantedSeconds = repository.recordPomodoroSession(
+                taskId = snap.linkedTaskId,
+                sessionTitle = sessionTitle,
+                targetSeconds = snap.targetMinutes * 60L,
+                actualFocusedSeconds = focused,
+                completeTask = snap.linkedTaskId != null
+            )
+            val grantedMins = (grantedSeconds / 60L).toInt()
+            val bannerMsg = if (snap.linkedTaskId != null) {
+                "Task done • +${formatMinutesOrSeconds(grantedSeconds)} unlocked (1:1)"
+            } else {
+                "Focus saved • +${if (grantedMins > 0) "${grantedMins}m" else "${grantedSeconds}s"} unlocked"
+            }
+            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = bannerMsg)
+        }
+    }
+
+    private fun finishPomodoroInterval(snap: PomodoroUiState = timerStore.readSnapshot().uiState) {
+        timerJob?.cancel()
+        allowanceStore.setFocusSessionActive(false)
+
+        if (snap.isBreakPhase) {
+            _pomodoroState.value = timerStore.resetToIdle()
+            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Break finished • Ready to focus")
+            return
+        }
+
+        val focused = snap.elapsedSeconds.coerceAtLeast(snap.targetMinutes * 60L)
+        _pomodoroState.value = timerStore.enterBreakPhase()
+        viewModelScope.launch {
+            val grantedSeconds = repository.recordPomodoroSession(
+                taskId = snap.linkedTaskId,
+                sessionTitle = snap.linkedTaskTitle ?: "Focus (${snap.targetMinutes}m)",
+                targetSeconds = snap.targetMinutes * 60L,
+                actualFocusedSeconds = focused,
+                completeTask = snap.linkedTaskId != null
+            )
+            _xpPulse.value = XpPulseEvent(
+                xpDelta = 0,
+                label = "Focus complete • +${formatMinutesOrSeconds(grantedSeconds)} unlocked"
+            )
+        }
+    }
+
+    fun toggleBlockedApp(app: InstalledAppInfo, blocked: Boolean) {
+        viewModelScope.launch {
+            repository.setAppBlocked(app.packageName, app.appName, blocked)
+        }
+    }
+
+    fun setExchangeMode(mode: ScreenExchangeMode) {
+        allowanceStore.setExchangeMode(mode)
+    }
+
+    fun lockBlockedAppsNow() {
+        allowanceStore.lockAllImmediately()
+        _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "All selected apps locked")
+    }
+
+    private fun formatMinutesOrSeconds(seconds: Long): String {
+        val mins = seconds / 60L
+        return if (mins >= 1L) "${mins}m" else "${seconds}s"
+    }
+
+    // --- Routines & Tasks ---
+
+    fun createRoutine(title: String, subtitle: String, artKey: String = "mountain", onCreated: (Long) -> Unit = {}) {
+        if (title.isBlank()) return
+        viewModelScope.launch {
+            val id = repository.createRoutine(title, subtitle, artKey)
+            onCreated(id)
+        }
+    }
+
+    fun updateRoutine(routine: RoutineEntity, title: String, subtitle: String) {
+        if (title.isBlank()) return
+        viewModelScope.launch {
+            repository.updateRoutine(routine.copy(title = title.trim(), subtitle = subtitle.trim()))
+        }
+    }
+
+    fun deleteRoutine(routine: RoutineEntity) {
+        viewModelScope.launch {
+            repository.deleteRoutine(routine)
+        }
+    }
+
+    fun uploadRoutinePhoto(routineId: Long, uri: Uri) {
+        viewModelScope.launch {
+            repository.setRoutinePhoto(routineId, uri)
+        }
+    }
+
+    fun removeRoutinePhoto(routine: RoutineEntity) {
+        viewModelScope.launch {
+            repository.removeRoutinePhoto(routine)
+        }
+    }
+
+    fun addTask(
+        routineId: Long?,
+        title: String,
+        xp: Int,
+        scheduledTime: String = "",
+        excludeFromFocusCharts: Boolean = false
+    ) {
+        if (title.isBlank() || xp <= 0) return
+        viewModelScope.launch {
+            repository.addTask(routineId, title, xp, scheduledTime, excludeFromFocusCharts)
+        }
+    }
+
+    fun updateTask(
+        task: TaskEntity,
+        title: String,
+        xp: Int,
+        scheduledTime: String = task.scheduledTime,
+        excludeFromFocusCharts: Boolean = task.excludeFromFocusCharts
+    ) {
+        if (title.isBlank() || xp <= 0) return
+        viewModelScope.launch {
+            repository.updateTask(
+                task.copy(
+                    title = title.trim(),
+                    xp = xp,
+                    scheduledTime = scheduledTime.trim(),
+                    excludeFromFocusCharts = excludeFromFocusCharts
+                )
+            )
+        }
+    }
+
+    fun toggleTask(task: TaskEntity) {
+        viewModelScope.launch {
+            repository.toggleTask(task)
+            if (!task.isCompleted) {
+                _xpPulse.value = XpPulseEvent(xpDelta = task.xp, label = "+${task.xp} XP poured")
+            }
+        }
+    }
+
+    fun clearXpPulse() {
+        _xpPulse.value = null
+    }
+
+    fun deleteTask(taskId: Long) {
+        viewModelScope.launch {
+            repository.deleteTask(taskId)
+        }
+    }
+
+    fun evaluateDay(note: String, resetCheckboxesAfter: Boolean) {
+        val current = uiState.value
+        viewModelScope.launch {
+            repository.saveDailyEvaluation(
+                DailyEvaluationEntity(
+                    dateKey = current.todayDateKey,
+                    earnedXp = current.bottle.earnedXpToday,
+                    totalPlannedXp = current.bottle.totalPlannedXpToday,
+                    completionPercent = current.bottle.completionPercent,
+                    completedTasksCount = current.bottle.completedTasksCount,
+                    totalTasksCount = current.bottle.totalTasksCount,
+                    rankTitle = current.bottle.rankTitle,
+                    note = note.trim(),
+                    evaluatedAt = System.currentTimeMillis()
+                )
+            )
+            if (resetCheckboxesAfter) {
+                repository.resetTasksOnManualDayReset()
+            }
+        }
+    }
+
+    fun resetDayCheckboxes() {
+        viewModelScope.launch {
+            repository.resetTasksOnManualDayReset()
+        }
+    }
+
+    fun deleteEvaluation(evaluationId: Long) {
+        viewModelScope.launch {
+            repository.deleteEvaluation(evaluationId)
+        }
+    }
+}
+
+private data class BaseSnapshot(
+    val routines: List<RoutineEntity>,
+    val allTasks: List<TaskEntity>,
+    val dailyEvaluations: List<DailyEvaluationEntity>,
+    val weeklyRecords: List<WeeklyDayRecordEntity>,
+    val missedTasks: List<MissedTaskEntity>
+)

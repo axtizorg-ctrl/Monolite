@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">Monolite</string>
+    <string name="nav_routines">Routines</string>
+    <string name="nav_tasks">Tasks</string>
+    <string name="nav_focus">Focus</string>
+    <string name="nav_bottle">Bottle</string>
+    <string name="nav_streak">Streak</string>
+    <string name="routines_title">Monolite</string>
+    <string name="routines_subtitle">Discipline, distilled.</string>
+    <string name="new_routine">New Routine</string>
+    <string name="new_task">Add Task</string>
+    <string name="tab_progress">Ring</string>
+    <string name="tab_checklist">Tasks</string>
+    <string name="upload_photo">Upload Photo</string>
+    <string name="change_photo">Change Photo</string>
+    <string name="evaluate_day">Evaluate Day</string>
+    <string name="daily_log">Daily Log</string>
+    <string name="reset_day_tasks">Reset Checkboxes</string>
+    <string name="no_tasks_yet">No tasks yet</string>
+    <string name="no_routines_yet">No routines created yet</string>
+    <string name="no_evaluations_yet">No daily evaluations logged yet</string>
+    <string name="accessibility_service_label">Monolite Focus Shield</string>
+    <string name="accessibility_service_description">Monitors foreground app switches to keep user-selected distracting apps locked until a Pomodoro focus session or task is completed.</string>
+</resources>
