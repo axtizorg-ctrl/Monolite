@@ -20,6 +20,9 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    if (project.findProperty("arm64Only") == "true") {
+      ndk { abiFilters += "arm64-v8a" }
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
