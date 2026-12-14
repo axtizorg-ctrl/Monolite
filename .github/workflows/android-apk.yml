@@ -39,27 +39,39 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Ensure debug keystore exists for debugConfig signing
+      - name: Decode persistent debug keystore from GitHub secret
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           EXPECTED_SHA256="ddd9098c87777d746f77b5832e72ecf45fbe1df3da317821f1eec87d407bf6e7"
-          if [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
-            echo "Decoded persistent keystore from debug.keystore.base64 to debug.keystore"
-          elif [ ! -f debug.keystore ]; then
-            echo "ERROR: debug.keystore.base64 is missing from the repository root."
+          KEYSTORE_PATH="${{ github.workspace }}/debug.keystore"
+          if [ -z "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "ERROR: GitHub Actions secret DEBUG_KEYSTORE_BASE64 is missing or empty."
+            echo "Add DEBUG_KEYSTORE_BASE64 under GitHub Repository -> Settings -> Secrets and variables -> Actions."
             exit 1
           fi
-          KEYSTORE_SHA256=$(keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey \
+          if ! printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH" 2>/dev/null || [ ! -s "$KEYSTORE_PATH" ]; then
+            rm -f "$KEYSTORE_PATH"
+            echo "ERROR: DEBUG_KEYSTORE_BASE64 is invalid Base64 or decoded to an empty file."
+            exit 1
+          fi
+          if ! KEYTOOL_OUT=$(keytool -list -keystore "$KEYSTORE_PATH" -storepass android -alias androiddebugkey 2>/dev/null); then
+            rm -f "$KEYSTORE_PATH"
+            echo "ERROR: Decoded debug.keystore is invalid or does not match Gradle debugConfig (alias/password)."
+            exit 1
+          fi
+          KEYSTORE_SHA256=$(printf '%s\n' "$KEYTOOL_OUT" \
             | sed -n 's/^Certificate fingerprint (SHA-256):[[:space:]]*//p' \
             | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]:')
           if [ -z "$KEYSTORE_SHA256" ]; then
-            echo "ERROR: Could not read SHA-256 fingerprint from decoded debug.keystore."
+            rm -f "$KEYSTORE_PATH"
+            echo "ERROR: Could not extract SHA-256 fingerprint from decoded debug.keystore."
             exit 1
           fi
           echo "Decoded keystore SHA-256: $KEYSTORE_SHA256"
           if [ "$KEYSTORE_SHA256" != "$EXPECTED_SHA256" ]; then
-            echo "ERROR: Repository debug.keystore.base64 ($KEYSTORE_SHA256) does not match expected persistent keystore ($EXPECTED_SHA256)."
-            echo "Push the project's root debug.keystore.base64 to GitHub so both environments use the same signing key."
+            rm -f "$KEYSTORE_PATH"
+            echo "ERROR: Decoded DEBUG_KEYSTORE_BASE64 ($KEYSTORE_SHA256) does not match expected persistent keystore ($EXPECTED_SHA256)."
             exit 1
           fi
 
