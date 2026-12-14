@@ -41,20 +41,20 @@ jobs:
 
       - name: Ensure debug keystore exists for debugConfig signing
         run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+            echo "Decoded persistent keystore from debug.keystore.base64 to debug.keystore"
+          elif [ ! -f debug.keystore ]; then
+            echo "Persistent debug.keystore.base64 not found; generating temporary debug.keystore"
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
 
       - name: Grant execute permission for Gradle wrapper
@@ -63,9 +63,10 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug
 
-      - name: Validate APK signing, alignment, manifest, and ABIs
+      - name: Validate APK signing, fingerprint, alignment, manifest, and ABIs
         run: |
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          EXPECTED_SHA256="ddd9098c87777d746f77b5832e72ecf45fbe1df3da317821f1eec87d407bf6e7"
           ls -lh "$APK_PATH"
           SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           BUILD_TOOLS_DIR=$(ls -d "$SDK_DIR"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
@@ -74,7 +75,15 @@ jobs:
             exit 1
           fi
           "$BUILD_TOOLS_DIR/zipalign" -p -c -v 4 "$APK_PATH" | tail -n 10
-          "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$APK_PATH"
+          APKSIGNER_OUT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$APK_PATH")
+          echo "$APKSIGNER_OUT"
+          ACTUAL_SHA256=$(echo "$APKSIGNER_OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr '[:upper:]' '[:lower:]' | xargs)
+          echo "Expected SHA-256: $EXPECTED_SHA256"
+          echo "Actual SHA-256:   $ACTUAL_SHA256"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "ERROR: APK signing certificate SHA-256 mismatch!"
+            exit 1
+          fi
           BADGING=$("$BUILD_TOOLS_DIR/aapt2" dump badging "$APK_PATH")
           echo "$BADGING" | grep -E "^package:|^minSdkVersion:|^targetSdkVersion:|^native-code:"
           echo "$BADGING" | grep -q "package: name='com.aistudio.monolite.kxmzpq'"
