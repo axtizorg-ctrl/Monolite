@@ -77,7 +77,32 @@ jobs:
           "$BUILD_TOOLS_DIR/zipalign" -p -c -v 4 "$APK_PATH" | tail -n 10
           APKSIGNER_OUT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$APK_PATH")
           echo "$APKSIGNER_OUT"
-          ACTUAL_SHA256=$(echo "$APKSIGNER_OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr '[:upper:]' '[:lower:]' | xargs)
+          EXPECTED_SHA256=$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]:')
+          ACTUAL_SHA256=$(printf '%s\n' "$APKSIGNER_OUT" | awk '
+            BEGIN { want_next = 0 }
+            want_next {
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
+              if ($0 != "") {
+                print $0
+                exit
+              }
+            }
+            /certificate SHA-256 digest:/ {
+              line = $0
+              sub(/^.*certificate SHA-256 digest:[[:space:]]*/, "", line)
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+              if (line != "") {
+                print line
+                exit
+              } else {
+                want_next = 1
+              }
+            }
+          ' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]:')
+          if [ -z "$ACTUAL_SHA256" ]; then
+            echo "ERROR: Failed to extract signing certificate SHA-256 fingerprint from apksigner output."
+            exit 1
+          fi
           echo "Expected SHA-256: $EXPECTED_SHA256"
           echo "Actual SHA-256:   $ACTUAL_SHA256"
           if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
