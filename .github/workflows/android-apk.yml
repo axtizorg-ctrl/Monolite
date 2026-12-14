@@ -31,8 +31,9 @@ jobs:
 
       - name: Accept Android SDK licenses
         run: |
-          if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -n "$SDK_DIR" ] && [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           fi
 
       - name: Setup Gradle
@@ -62,8 +63,27 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug
 
-      - name: Verify APK output
-        run: ls -lh app/build/outputs/apk/debug/app-debug.apk
+      - name: Validate APK signing, alignment, manifest, and ABIs
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          ls -lh "$APK_PATH"
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS_DIR=$(ls -d "$SDK_DIR"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$BUILD_TOOLS_DIR" ]; then
+            echo "Android build-tools not found under $SDK_DIR"
+            exit 1
+          fi
+          "$BUILD_TOOLS_DIR/zipalign" -p -c -v 4 "$APK_PATH" | tail -n 10
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$APK_PATH"
+          BADGING=$("$BUILD_TOOLS_DIR/aapt2" dump badging "$APK_PATH")
+          echo "$BADGING" | grep -E "^package:|^minSdkVersion:|^targetSdkVersion:|^native-code:"
+          echo "$BADGING" | grep -q "package: name='com.aistudio.monolite.kxmzpq'"
+          echo "$BADGING" | grep -q "minSdkVersion:'24'"
+          echo "$BADGING" | grep -q "arm64-v8a"
+          if "$BUILD_TOOLS_DIR/aapt2" dump xmltree --file AndroidManifest.xml "$APK_PATH" | grep -q "testOnly"; then
+            echo "ERROR: android:testOnly is set in manifest"
+            exit 1
+          fi
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
