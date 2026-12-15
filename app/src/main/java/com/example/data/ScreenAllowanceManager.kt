@@ -78,26 +78,36 @@ class ScreenAllowanceStore(context: Context) {
         }
     }
 
-    private val _state = MutableStateFlow(readSnapshot())
+    private val _state = MutableStateFlow(readSnapshotInternal(updateState = false))
     val state: StateFlow<ScreenAllowanceSnapshot> = _state.asStateFlow()
 
     @Synchronized
-    fun readSnapshot(): ScreenAllowanceSnapshot {
+    fun readSnapshot(): ScreenAllowanceSnapshot = readSnapshotInternal(updateState = true)
+
+    @Synchronized
+    private fun readSnapshotInternal(updateState: Boolean): ScreenAllowanceSnapshot {
         val today = CycleResetHelper.currentDayKey()
         val storedDay = prefs.getString(KEY_DAY, null)
+        var dayRolledOver = false
         if (storedDay != today) {
+            val currentBanked = prefs.getLong(KEY_BANKED_VAULT, 0L).coerceAtLeast(0L)
+            val leftoverActive = if (storedDay != null) {
+                prefs.getLong(KEY_REMAINING, 0L).coerceAtLeast(0L)
+            } else 0L
             prefs.edit()
                 .putString(KEY_DAY, today)
+                .putLong(KEY_BANKED_VAULT, currentBanked + leftoverActive)
                 .putLong(KEY_REMAINING, 0L)
                 .putLong(KEY_FOCUSED_TODAY, 0L)
                 .putLong(KEY_EARNED_TODAY, 0L)
                 .apply()
+            dayRolledOver = true
         }
         val modeName = prefs.getString(KEY_MODE, ScreenExchangeMode.ONE_TO_ONE.name)
         val mode = runCatching { ScreenExchangeMode.valueOf(modeName ?: "") }
             .getOrDefault(ScreenExchangeMode.ONE_TO_ONE)
 
-        return ScreenAllowanceSnapshot(
+        val snapshot = ScreenAllowanceSnapshot(
             bankedVaultSeconds = prefs.getLong(KEY_BANKED_VAULT, 0L).coerceAtLeast(0L),
             remainingUnlockSeconds = prefs.getLong(KEY_REMAINING, 0L).coerceAtLeast(0L),
             focusedSecondsToday = prefs.getLong(KEY_FOCUSED_TODAY, 0L).coerceAtLeast(0L),
@@ -105,12 +115,23 @@ class ScreenAllowanceStore(context: Context) {
             isFocusSessionActive = prefs.getBoolean(KEY_FOCUS_ACTIVE, false),
             exchangeMode = mode
         )
+        if (updateState && dayRolledOver) {
+            _state.value = snapshot
+        }
+        return snapshot
+    }
+
+    @Synchronized
+    fun refreshState(): ScreenAllowanceSnapshot {
+        val snap = readSnapshotInternal(updateState = false)
+        _state.value = snap
+        return snap
     }
 
     @Synchronized
     fun setFocusSessionActive(active: Boolean) {
         prefs.edit().putBoolean(KEY_FOCUS_ACTIVE, active).apply()
-        _state.value = readSnapshot()
+        _state.value = readSnapshotInternal(updateState = false)
     }
 
     @Synchronized

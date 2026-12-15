@@ -244,6 +244,7 @@ fun MonoliteApp(
                 composable(MonoliteRoutes.FOCUS) {
                     FocusScreen(
                         uiState = uiState,
+                        openFocusTrigger = openFocusTrigger,
                         onSelectPreset = { preset -> viewModel.selectPomodoroPreset(preset) },
                         onCreateCustomPreset = { name, focusMins, restMins ->
                             viewModel.createCustomPomodoroPreset(name, focusMins, restMins)
@@ -257,7 +258,8 @@ fun MonoliteApp(
                         onSetExchangeMode = { mode -> viewModel.setExchangeMode(mode) },
                         onSpendStackedMinutes = { mins -> viewModel.spendStackedScreenMinutes(mins) },
                         onSpendStackedSeconds = { secs -> viewModel.spendStackedScreenSeconds(secs) },
-                        onLockBlockedAppsNow = { viewModel.lockBlockedAppsNow() }
+                        onLockBlockedAppsNow = { viewModel.lockBlockedAppsNow() },
+                        onReloadInstalledApps = { viewModel.reloadInstalledApps() }
                     )
                 }
 

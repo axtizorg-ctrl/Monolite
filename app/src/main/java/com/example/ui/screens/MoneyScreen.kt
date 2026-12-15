@@ -178,6 +178,7 @@ fun MoneyScreen(
                         onSelectSlice = { idx ->
                             selectedSliceIndex = if (selectedSliceIndex == idx) null else idx
                         },
+                        onAddEmpty = { showAddAllocationDialog = true },
                         onEditAllocation = { editingAllocation = it },
                         onDeleteAllocation = onDeleteAllocation,
                         modifier = Modifier
@@ -756,6 +757,7 @@ private fun AllocationsColumn(
     money: MoneyUiState,
     selectedIndex: Int?,
     onSelectSlice: (Int) -> Unit,
+    onAddEmpty: () -> Unit,
     onEditAllocation: (MoneyAllocationEntity) -> Unit,
     onDeleteAllocation: (Long) -> Unit,
     modifier: Modifier = Modifier
@@ -767,7 +769,7 @@ private fun AllocationsColumn(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         if (money.allocations.isEmpty()) {
-            item { EmptyAllocationCard(onAdd = {}) }
+            item { EmptyAllocationCard(onAdd = onAddEmpty) }
         } else {
             itemsIndexed(
                 items = money.allocations,

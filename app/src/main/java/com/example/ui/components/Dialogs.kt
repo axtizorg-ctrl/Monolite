@@ -269,6 +269,7 @@ fun TaskEditorDialog(
                                     val cal = java.util.Calendar.getInstance()
                                     android.app.TimePickerDialog(
                                         context,
+                                        android.R.style.Theme_Material_Dialog_Alert,
                                         { _, hourOfDay, minute ->
                                             val amPm = if (hourOfDay >= 12) "PM" else "AM"
                                             val h12 = when {

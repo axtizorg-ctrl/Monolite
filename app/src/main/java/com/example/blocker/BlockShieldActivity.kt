@@ -32,6 +32,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -41,7 +42,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.example.MainActivity
+import com.example.data.PomodoroCompletionCoordinator
 import com.example.data.ScreenAllowanceStore
 import com.example.ui.components.MonolitePillButton
 import com.example.ui.components.ObsidianAtmosphere
@@ -55,6 +58,7 @@ import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PureLumen
 import com.example.ui.theme.SilverText
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 class BlockShieldActivity : ComponentActivity() {
@@ -64,6 +68,8 @@ class BlockShieldActivity : ComponentActivity() {
         const val EXTRA_OPEN_FOCUS = "extra_open_focus"
     }
 
+    private var blockedAppNameState by mutableStateOf("This App")
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -71,11 +77,13 @@ class BlockShieldActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
 
-        val blockedAppName = intent.getStringExtra(EXTRA_BLOCKED_APP_NAME) ?: "This App"
+        blockedAppNameState = intent.getStringExtra(EXTRA_BLOCKED_APP_NAME) ?: "This App"
         val allowanceStore = ScreenAllowanceStore.getInstance(this)
+        syncPomodoroAndAllowance(allowanceStore)
 
         setContent {
             val allowance by allowanceStore.state.collectAsStateWithLifecycle()
+            val blockedAppName = blockedAppNameState
             val bankedMins = (allowance.bankedVaultSeconds / 60L).toInt()
             var selectedSpendMins by remember(bankedMins) {
                 mutableIntStateOf(if (bankedMins > 0) bankedMins.coerceAtMost(10) else 0)
@@ -292,6 +300,28 @@ class BlockShieldActivity : ComponentActivity() {
                         )
                     }
                 }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        blockedAppNameState = intent.getStringExtra(EXTRA_BLOCKED_APP_NAME) ?: "This App"
+        syncPomodoroAndAllowance(ScreenAllowanceStore.getInstance(this))
+    }
+
+    override fun onResume() {
+        super.onResume()
+        syncPomodoroAndAllowance(ScreenAllowanceStore.getInstance(this))
+    }
+
+    private fun syncPomodoroAndAllowance(allowanceStore: ScreenAllowanceStore) {
+        lifecycleScope.launch {
+            PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@BlockShieldActivity)
+            allowanceStore.refreshState()
+            if (allowanceStore.canOpenBlockedAppNow()) {
+                finish()
             }
         }
     }

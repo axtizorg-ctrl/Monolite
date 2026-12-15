@@ -1,13 +1,18 @@
 package com.example.blocker
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.accessibility.AccessibilityEvent
+import android.view.inputmethod.InputMethodManager
 import com.example.data.MonoliteDatabase
+import com.example.data.PomodoroCompletionCoordinator
+import com.example.data.PomodoroTimerStore
 import com.example.data.ScreenAllowanceStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,17 +26,27 @@ import kotlinx.coroutines.launch
 class MonoliteBlockerService : AccessibilityService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     @Volatile
     private var blockedApps: Map<String, String> = emptyMap()
+
     @Volatile
     private var currentForegroundPackage: String? = null
+
+    @Volatile
+    private var transientOverlayPackages: Set<String> = DEFAULT_TRANSIENT_PACKAGES
+
     private var monitorJob: Job? = null
     private var lastShieldLaunchAt = 0L
+    private var lastShieldPackage: String? = null
+    private var lastImeRefreshAt = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        refreshImePackagesIfNeeded(force = true)
         val dao = MonoliteDatabase.getInstance(this).monoliteDao()
         serviceScope.launch {
+            PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
             dao.observeBlockedApps().collect { list ->
                 blockedApps = list.associate { it.packageName to it.appName }
             }
@@ -44,16 +59,31 @@ class MonoliteBlockerService : AccessibilityService() {
         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
 
-        // Never intercept Monolite itself or core Android system UI
-        if (pkg == packageName || pkg == "com.android.systemui") {
+        refreshImePackagesIfNeeded()
+
+        // Keep tracking the underlying app when keyboards or transient system dialogs appear
+        if (transientOverlayPackages.contains(pkg)) {
+            return
+        }
+
+        // Never intercept Monolite itself
+        if (pkg == packageName) {
             currentForegroundPackage = pkg
             return
         }
 
         currentForegroundPackage = pkg
         if (blockedApps.containsKey(pkg)) {
+            val timerStore = PomodoroTimerStore.getInstance(this)
             val allowance = ScreenAllowanceStore.getInstance(this)
-            if (!allowance.canOpenBlockedAppNow()) {
+            if (timerStore.readSnapshot().hasExpiredJustNow) {
+                serviceScope.launch {
+                    PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
+                    if (!allowance.canOpenBlockedAppNow()) {
+                        launchShield(pkg, blockedApps[pkg] ?: pkg)
+                    }
+                }
+            } else if (!allowance.canOpenBlockedAppNow()) {
                 launchShield(pkg, blockedApps[pkg] ?: pkg)
             }
         }
@@ -69,11 +99,37 @@ class MonoliteBlockerService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun refreshImePackagesIfNeeded(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastImeRefreshAt < 60_000L) return
+        lastImeRefreshAt = now
+        runCatching {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            val imePkgs = imm?.enabledInputMethodList?.mapNotNull { it.packageName }.orEmpty()
+            transientOverlayPackages = DEFAULT_TRANSIENT_PACKAGES + imePkgs
+        }
+    }
+
+    private fun isDeviceAwakeAndUnlocked(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val isInteractive = pm?.isInteractive ?: true
+        if (!isInteractive) return false
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return km?.isKeyguardLocked != true
+    }
+
     private fun startForegroundUsageTicker() {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             while (isActive) {
                 delay(1_000L)
+
+                if (PomodoroTimerStore.getInstance(this@MonoliteBlockerService).readSnapshot().hasExpiredJustNow) {
+                    PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
+                }
+
+                if (!isDeviceAwakeAndUnlocked()) continue
+
                 val pkg = currentForegroundPackage ?: continue
                 if (!blockedApps.containsKey(pkg)) continue
 
@@ -92,8 +148,9 @@ class MonoliteBlockerService : AccessibilityService() {
 
     private fun launchShield(blockedPkg: String, blockedName: String) {
         val now = System.currentTimeMillis()
-        if (now - lastShieldLaunchAt < 1200L) return
+        if (blockedPkg == lastShieldPackage && now - lastShieldLaunchAt < 450L) return
         lastShieldLaunchAt = now
+        lastShieldPackage = blockedPkg
 
         val intent = Intent(this, BlockShieldActivity::class.java).apply {
             addFlags(
@@ -108,6 +165,15 @@ class MonoliteBlockerService : AccessibilityService() {
     }
 
     companion object {
+        private val DEFAULT_TRANSIENT_PACKAGES = setOf(
+            "com.android.systemui",
+            "android",
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller",
+            "com.android.packageinstaller",
+            "com.google.android.packageinstaller",
+            "com.transsion.permissioncontroller"
+        )
         fun isAccessibilityServiceEnabled(context: Context): Boolean {
             val expectedComponent = ComponentName(context, MonoliteBlockerService::class.java)
             val enabledServices = Settings.Secure.getString(

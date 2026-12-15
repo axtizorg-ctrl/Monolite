@@ -3,8 +3,10 @@ package com.example.ui
 import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.drawable.Drawable
 import android.net.Uri
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.blocker.MonoliteBlockerService
@@ -19,6 +21,7 @@ import com.example.data.MoneyBudgetEntity
 import com.example.data.MonoliteDatabase
 import com.example.data.MonoliteRepository
 import com.example.data.MonthEndReviewEntity
+import com.example.data.PomodoroCompletionCoordinator
 import com.example.data.PomodoroPresetEntity
 import com.example.data.PomodoroSessionEntity
 import com.example.data.PomodoroTimerStore
@@ -126,7 +129,7 @@ data class StreakUiState(
 data class InstalledAppInfo(
     val packageName: String,
     val appName: String,
-    val icon: Drawable?,
+    val iconBitmap: ImageBitmap?,
     val isBlocked: Boolean
 )
 
@@ -469,29 +472,39 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshBlockerStatus() {
         _isAccessibilityEnabled.value = MonoliteBlockerService.isAccessibilityServiceEnabled(getApplication())
-        allowanceStore.readSnapshot()
+        allowanceStore.refreshState()
         syncTimerFromStore()
-        loadInstalledApps()
+        if (_rawInstalledApps.value.isEmpty()) {
+            loadInstalledApps()
+        }
+    }
+
+    fun reloadInstalledApps() {
+        loadInstalledApps(forceSpinner = true)
     }
 
     private fun syncTimerFromStore() {
         val snap = timerStore.readSnapshot()
         if (snap.hasExpiredJustNow) {
-            finishPomodoroInterval(snap.uiState)
+            finishPomodoroInterval()
         } else {
             _pomodoroState.value = snap.uiState
+            allowanceStore.setFocusSessionActive(snap.uiState.isRunning && !snap.uiState.isBreakPhase)
             if (snap.uiState.isRunning) {
-                allowanceStore.setFocusSessionActive(!snap.uiState.isBreakPhase)
                 if (timerJob?.isActive != true) {
                     startTickerLoop()
                 }
+            } else {
+                timerJob?.cancel()
             }
         }
     }
 
-    private fun loadInstalledApps() {
+    private fun loadInstalledApps(forceSpinner: Boolean = _rawInstalledApps.value.isEmpty()) {
         viewModelScope.launch {
-            _isLoadingApps.value = true
+            if (forceSpinner) {
+                _isLoadingApps.value = true
+            }
             val apps = withContext(Dispatchers.IO) {
                 val app = getApplication<Application>()
                 val pm = app.packageManager
@@ -504,11 +517,13 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                         val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
                         if (pkg == app.packageName) return@mapNotNull null
                         val label = info.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
-                        val icon = runCatching { info.loadIcon(pm) }.getOrNull()
+                        val iconBitmap = runCatching {
+                            info.loadIcon(pm)?.toBitmap(width = 96, height = 96)?.asImageBitmap()
+                        }.getOrNull()
                         InstalledAppInfo(
                             packageName = pkg,
                             appName = label,
-                            icon = icon,
+                            iconBitmap = iconBitmap,
                             isBlocked = false
                         )
                     }
@@ -605,7 +620,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                 delay(1_000L)
                 val snap = timerStore.readSnapshot()
                 if (snap.hasExpiredJustNow) {
-                    finishPomodoroInterval(snap.uiState)
+                    finishPomodoroInterval()
                     break
                 } else if (!snap.uiState.isRunning) {
                     _pomodoroState.value = snap.uiState
@@ -654,30 +669,24 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun finishPomodoroInterval(snap: PomodoroUiState = timerStore.readSnapshot().uiState) {
+    private fun finishPomodoroInterval() {
         timerJob?.cancel()
-        allowanceStore.setFocusSessionActive(false)
-
-        if (snap.isBreakPhase) {
-            _pomodoroState.value = timerStore.resetToIdle()
-            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Rest finished • Ready to focus")
-            return
-        }
-
-        val focused = snap.elapsedSeconds.coerceAtLeast(snap.targetMinutes * 60L)
-        _pomodoroState.value = timerStore.enterBreakPhase()
         viewModelScope.launch {
-            val grantedSeconds = repository.recordPomodoroSession(
-                taskId = snap.linkedTaskId,
-                sessionTitle = snap.linkedTaskTitle ?: "${snap.presetName} (${snap.targetMinutes}m)",
-                targetSeconds = snap.targetMinutes * 60L,
-                actualFocusedSeconds = focused,
-                completeTask = snap.linkedTaskId != null
-            )
-            _xpPulse.value = XpPulseEvent(
-                xpDelta = 0,
-                label = "Focus complete • +${formatMinutesOrSeconds(grantedSeconds)} stacked in bank"
-            )
+            val result = PomodoroCompletionCoordinator.completeExpiredIfNeeded(getApplication())
+            if (result != null) {
+                _pomodoroState.value = result.nextUiState
+                _xpPulse.value = if (result.wasBreak) {
+                    XpPulseEvent(xpDelta = 0, label = "Rest finished • Ready to focus")
+                } else {
+                    XpPulseEvent(
+                        xpDelta = 0,
+                        label = "Focus complete • +${formatMinutesOrSeconds(result.grantedSeconds)} stacked in bank"
+                    )
+                }
+            } else {
+                _pomodoroState.value = timerStore.readSnapshot().uiState
+                allowanceStore.refreshState()
+            }
         }
     }
 

@@ -21,7 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,7 +51,7 @@ fun WeeklyXpSmoothCurveChart(
     val safeDays = if (days.size == 7) days else defaultWeeklyDays()
 
     val defaultSelected = safeDays.indexOfFirst { it.isToday }.takeIf { it >= 0 } ?: 0
-    var selectedIdx by remember(safeDays) { mutableIntStateOf(defaultSelected) }
+    var selectedIdx by rememberSaveable { mutableIntStateOf(defaultSelected) }
     val selectedDay = safeDays.getOrElse(selectedIdx) { safeDays.first() }
 
     val maxXp = (safeDays.maxOfOrNull { it.xpGained } ?: 0).coerceAtLeast(100)
@@ -245,7 +245,7 @@ fun WeeklyFocusHoursSmoothCurveChart(
 ) {
     val safeDays = if (days.size == 7) days else defaultWeeklyDays()
     val defaultSelected = safeDays.indexOfFirst { it.isToday }.takeIf { it >= 0 } ?: 0
-    var selectedIdx by remember(safeDays) { mutableIntStateOf(defaultSelected) }
+    var selectedIdx by rememberSaveable { mutableIntStateOf(defaultSelected) }
     val selectedDay = safeDays.getOrElse(selectedIdx) { safeDays.first() }
 
     val maxFocusSeconds = (safeDays.maxOfOrNull { it.focusSeconds } ?: 0L).coerceAtLeast(3600L)
@@ -334,7 +334,7 @@ fun WeeklyPersonalActivityChart(
 ) {
     val safeDays = if (days.size == 7) days else defaultWeeklyDays()
     val defaultSelected = safeDays.indexOfFirst { it.isToday }.takeIf { it >= 0 } ?: 0
-    var selectedIdx by remember(safeDays) { mutableIntStateOf(defaultSelected) }
+    var selectedIdx by rememberSaveable { mutableIntStateOf(defaultSelected) }
     val selectedDay = safeDays.getOrElse(selectedIdx) { safeDays.first() }
 
     val maxPersonalTasks = (safeDays.maxOfOrNull { it.personalTasksCompleted } ?: 0).coerceAtLeast(3)

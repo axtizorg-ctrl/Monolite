@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -58,6 +60,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -70,7 +73,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -81,7 +83,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import androidx.core.graphics.drawable.toBitmap
 import com.example.data.PomodoroPresetEntity
 import com.example.data.PomodoroSessionEntity
 import com.example.data.ScreenExchangeMode
@@ -112,6 +113,7 @@ private data class LinkableTaskOption(
 @Composable
 fun FocusScreen(
     uiState: MonoliteUiState,
+    openFocusTrigger: Int = 0,
     onSelectPreset: (PomodoroPresetEntity) -> Unit,
     onCreateCustomPreset: (name: String, focusMinutes: Int, restMinutes: Int) -> Unit,
     onDeleteCustomPreset: (Long) -> Unit,
@@ -124,6 +126,7 @@ fun FocusScreen(
     onSpendStackedMinutes: (Int) -> Unit,
     onSpendStackedSeconds: (Long) -> Unit,
     onLockBlockedAppsNow: () -> Unit,
+    onReloadInstalledApps: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -135,6 +138,12 @@ fun FocusScreen(
     var showCustomPresetDialog by remember { mutableStateOf(false) }
     var showSpendBankDialog by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+
+    LaunchedEffect(openFocusTrigger) {
+        if (openFocusTrigger > 0) {
+            selectedSubTab = 0
+        }
+    }
 
     // Only Daily Tasks (standalone Tasks tab, e.g. "Study Science") — never Routine tasks
     val linkableTasks = remember(uiState.normalTasks) {
@@ -148,6 +157,24 @@ fun FocusScreen(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching { context.startActivity(intent) }
+        Unit
+    }
+
+    val openAppInfoSettings = {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+        Unit
+    }
+
+    val openBatterySettings = {
+        val batteryIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(batteryIntent) }
+            .onFailure { openAppInfoSettings() }
         Unit
     }
 
@@ -383,6 +410,9 @@ fun FocusScreen(
                         searchQuery = searchQuery,
                         onSearchQueryChange = { searchQuery = it },
                         onOpenAccessibilitySettings = openAccessibilitySettings,
+                        onOpenAppInfoSettings = openAppInfoSettings,
+                        onOpenBatterySettings = openBatterySettings,
+                        onReloadApps = onReloadInstalledApps,
                         onToggleBlockedApp = onToggleBlockedApp,
                         onSetExchangeMode = onSetExchangeMode
                     )
@@ -963,6 +993,9 @@ private fun AppBlockerTabContent(
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenAppInfoSettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onReloadApps: () -> Unit,
     onToggleBlockedApp: (InstalledAppInfo, Boolean) -> Unit,
     onSetExchangeMode: (ScreenExchangeMode) -> Unit
 ) {
@@ -1005,6 +1038,14 @@ private fun AppBlockerTabContent(
                         style = MaterialTheme.typography.bodyMedium,
                         color = PureLumen
                     )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Android 13+ tip: If Monolite is greyed out (\"Restricted setting\"), open App Info → tap ⋮ (top-right) → Allow restricted settings, then enable Monolite Focus Shield. Set Battery to Unrestricted so your phone doesn't stop the blocker.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SilverText
+                        )
+                    }
                     Spacer(modifier = Modifier.height(14.dp))
                     MonolitePillButton(
                         text = "Open Accessibility Settings",
@@ -1014,6 +1055,28 @@ private fun AppBlockerTabContent(
                             .fillMaxWidth()
                             .testTag("enable_accessibility_button")
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        MonolitePillButton(
+                            text = "App Info",
+                            filled = false,
+                            onClick = onOpenAppInfoSettings,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("open_app_info_button")
+                        )
+                        MonolitePillButton(
+                            text = "Battery",
+                            filled = false,
+                            onClick = onOpenBatterySettings,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("open_battery_settings_button")
+                        )
+                    }
                 }
             }
         }
@@ -1078,32 +1141,55 @@ private fun AppBlockerTabContent(
         }
 
         item {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = onSearchQueryChange,
-                placeholder = { Text("Search installed apps to block...", color = MutedAsh) },
-                leadingIcon = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = onSearchQueryChange,
+                    placeholder = { Text("Search installed apps to block...", color = MutedAsh) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Search,
+                            contentDescription = "Search apps",
+                            tint = SilverText
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = PureLumen,
+                        unfocusedBorderColor = ObsidianBorder,
+                        focusedTextColor = PureLumen,
+                        unfocusedTextColor = PureLumen,
+                        cursorColor = PureLumen,
+                        focusedContainerColor = ObsidianCard,
+                        unfocusedContainerColor = ObsidianCard
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("search_blocked_apps_input")
+                )
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(ObsidianCard)
+                        .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
+                        .clickable(onClick = onReloadApps)
+                        .testTag("refresh_installed_apps_button"),
+                    contentAlignment = Alignment.Center
+                ) {
                     Icon(
-                        imageVector = Icons.Outlined.Search,
-                        contentDescription = "Search apps",
-                        tint = SilverText
+                        imageVector = Icons.Outlined.Refresh,
+                        contentDescription = "Refresh installed apps",
+                        tint = PureLumen,
+                        modifier = Modifier.size(20.dp)
                     )
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(16.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = PureLumen,
-                    unfocusedBorderColor = ObsidianBorder,
-                    focusedTextColor = PureLumen,
-                    unfocusedTextColor = PureLumen,
-                    cursorColor = PureLumen,
-                    focusedContainerColor = ObsidianCard,
-                    unfocusedContainerColor = ObsidianCard
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("search_blocked_apps_input")
-            )
+                }
+            }
         }
 
         if (focusState.isLoadingApps) {
@@ -1151,9 +1237,7 @@ private fun InstalledAppBlockerRow(
     app: InstalledAppInfo,
     onToggle: (Boolean) -> Unit
 ) {
-    val iconBitmap = remember(app.packageName) {
-        runCatching { app.icon?.toBitmap(width = 96, height = 96)?.asImageBitmap() }.getOrNull()
-    }
+    val iconBitmap = app.iconBitmap
 
     Row(
         modifier = Modifier

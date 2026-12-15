@@ -8,8 +8,14 @@ data class LivePomodoroSnapshot(
     val hasExpiredJustNow: Boolean
 )
 
+data class ClaimedExpiredInterval(
+    val completedSnapshot: PomodoroUiState,
+    val nextUiState: PomodoroUiState
+)
+
 class PomodoroTimerStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(
         "monolite_pomodoro_prefs",
         Context.MODE_PRIVATE
     )
@@ -95,6 +101,22 @@ class PomodoroTimerStore(context: Context) {
     }
 
     @Synchronized
+    fun claimExpiredInterval(nowMillis: Long = System.currentTimeMillis()): ClaimedExpiredInterval? {
+        val snap = readSnapshot(nowMillis)
+        if (!snap.hasExpiredJustNow) return null
+        val completed = snap.uiState
+        val next = if (completed.isBreakPhase) {
+            resetToIdle()
+        } else {
+            enterBreakPhase()
+        }
+        return ClaimedExpiredInterval(
+            completedSnapshot = completed,
+            nextUiState = next
+        )
+    }
+
+    @Synchronized
     fun selectPreset(focusMinutes: Int, restMinutes: Int, presetName: String) {
         val current = readSnapshot().uiState
         if (current.isRunning) return
@@ -109,6 +131,7 @@ class PomodoroTimerStore(context: Context) {
             .putLong(KEY_BASE_REMAINING, clampedFocus * 60L)
             .putLong(KEY_BASE_ELAPSED, 0L)
             .apply()
+        PomodoroAlarmScheduler.cancel(appContext)
     }
 
     @Synchronized
@@ -137,6 +160,7 @@ class PomodoroTimerStore(context: Context) {
             .putLong(KEY_BASE_REMAINING, remaining)
             .putLong(KEY_BASE_ELAPSED, snap.elapsedSeconds)
             .apply()
+        PomodoroAlarmScheduler.schedule(appContext, remaining)
         return readSnapshot(nowMillis).uiState
     }
 
@@ -148,6 +172,7 @@ class PomodoroTimerStore(context: Context) {
             .putLong(KEY_BASE_REMAINING, snap.remainingSeconds)
             .putLong(KEY_BASE_ELAPSED, snap.elapsedSeconds)
             .apply()
+        PomodoroAlarmScheduler.cancel(appContext)
         return readSnapshot(nowMillis).uiState
     }
 
@@ -160,6 +185,7 @@ class PomodoroTimerStore(context: Context) {
             .putLong(KEY_BASE_REMAINING, targetMinutes * 60L)
             .putLong(KEY_BASE_ELAPSED, 0L)
             .apply()
+        PomodoroAlarmScheduler.cancel(appContext)
         return readSnapshot().uiState
     }
 
@@ -175,6 +201,7 @@ class PomodoroTimerStore(context: Context) {
             .putString(KEY_LINKED_TASK_TITLE, null)
             .putString(KEY_LINKED_TASK_SOURCE, null)
             .apply()
+        PomodoroAlarmScheduler.cancel(appContext)
         return readSnapshot().uiState
     }
 
@@ -190,6 +217,7 @@ class PomodoroTimerStore(context: Context) {
             .putString(KEY_LINKED_TASK_TITLE, null)
             .putString(KEY_LINKED_TASK_SOURCE, null)
             .apply()
+        PomodoroAlarmScheduler.cancel(appContext)
         return readSnapshot().uiState
     }
 }
