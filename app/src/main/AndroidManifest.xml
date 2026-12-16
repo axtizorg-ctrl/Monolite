@@ -37,6 +37,7 @@
             android:excludeFromRecents="true"
             android:exported="false"
             android:launchMode="singleTask"
+            android:taskAffinity="com.aistudio.monolite.kxmzpq.shield"
             android:theme="@style/Theme.MyApplication" />
 
         <service

@@ -181,4 +181,22 @@ class ExampleUnitTest {
         assertEquals(0L, ScreenAllowanceMath.computeSpendableSeconds(600L, 0L))
         assertEquals(0L, ScreenAllowanceMath.computeSpendableSeconds(-60L, fiftyMinutesSeconds))
     }
+
+    @Test
+    fun whiteNoisePlayer_generatesValidSeamlessAudioBuffers() {
+        val whiteBuffer = com.example.data.WhiteNoisePlayer.buildSeamlessLoopBuffer(
+            sampleRate = 22050,
+            profile = com.example.data.WhiteNoiseProfile.SOFT_WHITE,
+            seconds = 1
+        )
+        val brownBuffer = com.example.data.WhiteNoisePlayer.buildSeamlessLoopBuffer(
+            sampleRate = 22050,
+            profile = com.example.data.WhiteNoiseProfile.DEEP_BROWN,
+            seconds = 1
+        )
+        assertEquals(22050, whiteBuffer.size)
+        assertEquals(22050, brownBuffer.size)
+        assertTrue(whiteBuffer.any { it.toInt() != 0 })
+        assertTrue(brownBuffer.any { it.toInt() != 0 })
+    }
 }

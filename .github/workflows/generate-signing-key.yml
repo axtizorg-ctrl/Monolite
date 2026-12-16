@@ -1,0 +1,155 @@
+name: Generate Monolite Signing Key
+
+on:
+  workflow_dispatch:
+    inputs:
+      organization:
+        description: "Organization name for certificate (O)"
+        required: true
+        default: "Axtiz"
+        type: string
+      common_name:
+        description: "Certificate Common Name (CN)"
+        required: true
+        default: "Monolite Release"
+        type: string
+      country:
+        description: "2-letter country code (C)"
+        required: true
+        default: "US"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  generate-signing-key:
+    name: Generate Permanent Upload Keystore
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Generate RSA 2048-bit PKCS12 keystore (alias upload)
+        env:
+          EXISTING_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          EXISTING_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          INPUT_ORG: ${{ inputs.organization }}
+          INPUT_CN: ${{ inputs.common_name }}
+          INPUT_COUNTRY: ${{ inputs.country }}
+        run: |
+          set -euo pipefail
+
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP}/monolite-keystore.XXXXXX")"
+          echo "KEYSTORE_WORK_DIR=${WORK_DIR}" >> "$GITHUB_ENV"
+
+          # Use pre-configured GitHub password secrets if present; otherwise generate
+          # a strong random alphanumeric password on the runner and mask it from logs.
+          USING_SECRET_PASSWORD="false"
+          if [ -n "$EXISTING_STORE_PASSWORD" ]; then
+            if [ "${#EXISTING_STORE_PASSWORD}" -lt 6 ]; then
+              echo "Error: RELEASE_STORE_PASSWORD must be at least 6 characters long." >&2
+              exit 1
+            fi
+            STORE_PASS="$EXISTING_STORE_PASSWORD"
+            if [ -n "$EXISTING_KEY_PASSWORD" ]; then
+              if [ "${#EXISTING_KEY_PASSWORD}" -lt 6 ]; then
+                echo "Error: RELEASE_KEY_PASSWORD must be at least 6 characters long." >&2
+                exit 1
+              fi
+              KEY_PASS="$EXISTING_KEY_PASSWORD"
+            else
+              KEY_PASS="$EXISTING_STORE_PASSWORD"
+            fi
+            USING_SECRET_PASSWORD="true"
+          else
+            STORE_PASS="$(openssl rand -base64 36 | tr -dc 'A-Za-z0-9' | head -c 24)"
+            if [ "${#STORE_PASS}" -lt 16 ]; then
+              echo "Error: Failed to generate random keystore password." >&2
+              exit 1
+            fi
+            echo "::add-mask::${STORE_PASS}"
+            KEY_PASS="$STORE_PASS"
+          fi
+
+          # Sanitize Distinguished Name fields against keytool separators
+          SAFE_CN="$(printf '%s' "$INPUT_CN" | tr -cd 'A-Za-z0-9 ._-' | sed 's/^ *//;s/ *$//')"
+          SAFE_ORG="$(printf '%s' "$INPUT_ORG" | tr -cd 'A-Za-z0-9 ._-' | sed 's/^ *//;s/ *$//')"
+          SAFE_COUNTRY="$(printf '%s' "$INPUT_COUNTRY" | tr -cd 'A-Za-z' | tr '[:lower:]' '[:upper:]' | head -c 2)"
+          SAFE_CN="${SAFE_CN:-Monolite Release}"
+          SAFE_ORG="${SAFE_ORG:-Axtiz}"
+          SAFE_COUNTRY="${SAFE_COUNTRY:-US}"
+
+          KEYSTORE_FILE="${WORK_DIR}/my-upload-key.jks"
+          BASE64_FILE="${WORK_DIR}/my-upload-key.base64.txt"
+
+          keytool -genkeypair \
+            -keystore "$KEYSTORE_FILE" \
+            -storetype PKCS12 \
+            -storepass "$STORE_PASS" \
+            -alias upload \
+            -keypass "$KEY_PASS" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=${SAFE_CN}, OU=${SAFE_ORG}, O=${SAFE_ORG}, C=${SAFE_COUNTRY}"
+
+          # Verify alias and print ONLY non-sensitive public certificate metadata
+          keytool -list \
+            -keystore "$KEYSTORE_FILE" \
+            -alias upload \
+            -storepass "$STORE_PASS" \
+            | grep -E "Alias name:|Creation date:|Entry type:|Certificate fingerprint|SHA-?256"
+
+          # Convert keystore to single-line Base64 inside the private temporary artifact
+          # so no third-party website ever touches the private key.
+          base64 -w 0 "$KEYSTORE_FILE" > "$BASE64_FILE"
+          chmod 600 "$KEYSTORE_FILE" "$BASE64_FILE"
+
+          # Verify Base64 round-trip without printing secrets
+          base64 -d "$BASE64_FILE" > "${WORK_DIR}/verify.tmp"
+          cmp -s "$KEYSTORE_FILE" "${WORK_DIR}/verify.tmp"
+          rm -f "${WORK_DIR}/verify.tmp"
+
+          README_FILE="${WORK_DIR}/SETUP_INSTRUCTIONS.txt"
+          {
+            echo "Monolite Permanent Release Signing Setup"
+            echo "========================================"
+            echo "Key Alias: upload"
+            echo "Keystore Type: PKCS12 (RSA 2048-bit, 10000 days validity)"
+            echo ""
+            echo "1) Add GitHub Repository Secrets (Settings -> Secrets and variables -> Actions):"
+            echo "   - RELEASE_KEYSTORE_BASE64 : Paste the ENTIRE contents of my-upload-key.base64.txt"
+            if [ "$USING_SECRET_PASSWORD" = "true" ]; then
+              echo "   - RELEASE_STORE_PASSWORD  : Already configured in GitHub Secrets"
+              echo "   - RELEASE_KEY_PASSWORD    : Already configured in GitHub Secrets (use same password)"
+            else
+              echo "   - RELEASE_STORE_PASSWORD  : ${STORE_PASS}"
+              echo "   - RELEASE_KEY_PASSWORD    : ${KEY_PASS}"
+            fi
+            echo ""
+            echo "2) IMPORTANT SECURITY CLEANUP:"
+            echo "   - Delete the temporary 'Monolite-Signing-Keystore-TEMP' artifact from GitHub Actions immediately after saving the secrets."
+            echo "   - Save my-upload-key.jks in a secure private backup (you need the SAME key for all future app updates)."
+            echo "   - Delete SETUP_INSTRUCTIONS.txt and my-upload-key.base64.txt after adding the GitHub Secrets."
+          } > "$README_FILE"
+          chmod 600 "$README_FILE"
+
+      - name: Upload temporary keystore artifact (1-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Monolite-Signing-Keystore-TEMP
+          path: ${{ env.KEYSTORE_WORK_DIR }}/*
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Clean up temporary keystore files from runner
+        if: always()
+        run: |
+          if [ -n "${KEYSTORE_WORK_DIR:-}" ] && [ -d "${KEYSTORE_WORK_DIR}" ]; then
+            rm -rf "${KEYSTORE_WORK_DIR}"
+          fi

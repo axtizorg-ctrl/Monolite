@@ -43,6 +43,7 @@ class MonoliteBlockerService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        activeServiceInstance = this
         refreshImePackagesIfNeeded(force = true)
         val dao = MonoliteDatabase.getInstance(this).monoliteDao()
         serviceScope.launch {
@@ -56,7 +57,12 @@ class MonoliteBlockerService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val eventType = event.eventType
+        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        ) {
+            return
+        }
         val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
 
         refreshImePackagesIfNeeded()
@@ -66,19 +72,27 @@ class MonoliteBlockerService : AccessibilityService() {
             return
         }
 
-        // Never intercept Monolite itself
+        // Never intercept Monolite itself (keep tracking if user is just passing through shield)
         if (pkg == packageName) {
-            currentForegroundPackage = pkg
+            if (currentForegroundPackage != pkg) {
+                currentForegroundPackage = pkg
+            }
             return
         }
 
         currentForegroundPackage = pkg
+        if (pkg != lastShieldPackage) {
+            lastShieldPackage = null
+        }
+
         if (blockedApps.containsKey(pkg)) {
             val timerStore = PomodoroTimerStore.getInstance(this)
             val allowance = ScreenAllowanceStore.getInstance(this)
+            allowance.refreshState()
             if (timerStore.readSnapshot().hasExpiredJustNow) {
                 serviceScope.launch {
                     PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
+                    allowance.refreshState()
                     if (!allowance.canOpenBlockedAppNow()) {
                         launchShield(pkg, blockedApps[pkg] ?: pkg)
                     }
@@ -94,6 +108,9 @@ class MonoliteBlockerService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        if (activeServiceInstance === this) {
+            activeServiceInstance = null
+        }
         monitorJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
@@ -134,6 +151,7 @@ class MonoliteBlockerService : AccessibilityService() {
                 if (!blockedApps.containsKey(pkg)) continue
 
                 val allowance = ScreenAllowanceStore.getInstance(this@MonoliteBlockerService)
+                allowance.refreshState()
                 if (!allowance.canOpenBlockedAppNow()) {
                     launchShield(pkg, blockedApps[pkg] ?: pkg)
                 } else {
@@ -148,7 +166,7 @@ class MonoliteBlockerService : AccessibilityService() {
 
     private fun launchShield(blockedPkg: String, blockedName: String) {
         val now = System.currentTimeMillis()
-        if (blockedPkg == lastShieldPackage && now - lastShieldLaunchAt < 450L) return
+        if (blockedPkg == lastShieldPackage && now - lastShieldLaunchAt < 350L) return
         lastShieldLaunchAt = now
         lastShieldPackage = blockedPkg
 
@@ -156,7 +174,8 @@ class MonoliteBlockerService : AccessibilityService() {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
             )
             putExtra(BlockShieldActivity.EXTRA_BLOCKED_APP_NAME, blockedName)
             putExtra(BlockShieldActivity.EXTRA_BLOCKED_PACKAGE, blockedPkg)
@@ -165,6 +184,17 @@ class MonoliteBlockerService : AccessibilityService() {
     }
 
     companion object {
+        @Volatile
+        private var activeServiceInstance: MonoliteBlockerService? = null
+
+        fun markAppUnlockedInForeground(packageName: String?) {
+            val service = activeServiceInstance ?: return
+            if (!packageName.isNullOrBlank()) {
+                service.currentForegroundPackage = packageName
+                service.lastShieldPackage = null
+            }
+        }
+
         private val DEFAULT_TRANSIENT_PACKAGES = setOf(
             "com.android.systemui",
             "android",

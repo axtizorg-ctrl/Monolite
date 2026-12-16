@@ -31,6 +31,9 @@ import com.example.data.ScreenAllowanceStore
 import com.example.data.ScreenExchangeMode
 import com.example.data.TaskEntity
 import com.example.data.WeeklyDayRecordEntity
+import com.example.data.WhiteNoisePlayer
+import com.example.data.WhiteNoiseProfile
+import com.example.data.WhiteNoiseUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -162,7 +165,8 @@ data class FocusBlockerUiState(
     val installedApps: List<InstalledAppInfo> = emptyList(),
     val pomodoroSessions: List<PomodoroSessionEntity> = emptyList(),
     val isAccessibilityEnabled: Boolean = false,
-    val isLoadingApps: Boolean = true
+    val isLoadingApps: Boolean = true,
+    val whiteNoise: WhiteNoiseUiState = WhiteNoiseUiState()
 )
 
 data class XpPulseEvent(
@@ -236,6 +240,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     )
     private val allowanceStore = ScreenAllowanceStore.getInstance(application)
     private val timerStore = PomodoroTimerStore.getInstance(application)
+    private val whiteNoisePlayer = WhiteNoisePlayer(application)
 
     private val _xpPulse = MutableStateFlow<XpPulseEvent?>(null)
     val xpPulse: StateFlow<XpPulseEvent?> = _xpPulse.asStateFlow()
@@ -292,7 +297,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         _rawInstalledApps,
         repository.pomodoroSessions,
         _isAccessibilityEnabled,
-        _isLoadingApps
+        _isLoadingApps,
+        whiteNoisePlayer.state
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val pom = values[0] as PomodoroUiState
@@ -307,6 +313,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         val sessions = values[5] as List<PomodoroSessionEntity>
         val a11yEnabled = values[6] as Boolean
         val loadingApps = values[7] as Boolean
+        val whiteNoise = values[8] as WhiteNoiseUiState
 
         val blockedSet = blocked.map { it.packageName }.toSet()
         val mergedApps = rawApps.map { it.copy(isBlocked = blockedSet.contains(it.packageName)) }
@@ -320,7 +327,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
             installedApps = mergedApps,
             pomodoroSessions = sessions,
             isAccessibilityEnabled = a11yEnabled,
-            isLoadingApps = loadingApps
+            isLoadingApps = loadingApps,
+            whiteNoise = whiteNoise
         )
     }
 
@@ -610,6 +618,9 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         val started = timerStore.start()
         _pomodoroState.value = started
         allowanceStore.setFocusSessionActive(!started.isBreakPhase)
+        if (!started.isBreakPhase && whiteNoisePlayer.state.value.autoPlayWithTimer) {
+            whiteNoisePlayer.start()
+        }
         startTickerLoop()
     }
 
@@ -636,11 +647,13 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         timerJob?.cancel()
         _pomodoroState.value = timerStore.pause()
         allowanceStore.setFocusSessionActive(false)
+        whiteNoisePlayer.stop()
     }
 
     fun resetPomodoro() {
         timerJob?.cancel()
         allowanceStore.setFocusSessionActive(false)
+        whiteNoisePlayer.stop()
         _pomodoroState.value = timerStore.resetToIdle()
     }
 
@@ -649,6 +662,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         val focused = snap.elapsedSeconds.coerceAtLeast(1L)
         timerJob?.cancel()
         allowanceStore.setFocusSessionActive(false)
+        whiteNoisePlayer.stop()
         _pomodoroState.value = timerStore.clearTaskAndResetToIdle()
 
         viewModelScope.launch {
@@ -671,6 +685,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     private fun finishPomodoroInterval() {
         timerJob?.cancel()
+        whiteNoisePlayer.stop()
         viewModelScope.launch {
             val result = PomodoroCompletionCoordinator.completeExpiredIfNeeded(getApplication())
             if (result != null) {
@@ -688,6 +703,27 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                 allowanceStore.refreshState()
             }
         }
+    }
+
+    fun toggleWhiteNoiseManual() {
+        whiteNoisePlayer.toggleManual()
+    }
+
+    fun setWhiteNoiseAutoPlay(enabled: Boolean) {
+        whiteNoisePlayer.setAutoPlayWithTimer(enabled)
+    }
+
+    fun setWhiteNoiseVolume(volume: Float) {
+        whiteNoisePlayer.setVolume(volume)
+    }
+
+    fun setWhiteNoiseProfile(profile: WhiteNoiseProfile) {
+        whiteNoisePlayer.setProfile(profile)
+    }
+
+    override fun onCleared() {
+        whiteNoisePlayer.release()
+        super.onCleared()
     }
 
     fun toggleBlockedApp(app: InstalledAppInfo, blocked: Boolean) {

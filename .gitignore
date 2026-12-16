@@ -16,4 +16,10 @@
 local.properties
 .env
 debug.keystore
+*.jks
+*.keystore
+*.p12
+*.pfx
+my-upload-key.*
+SETUP_INSTRUCTIONS.txt
 .android-preview/

@@ -36,6 +36,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -43,6 +45,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Refresh
@@ -87,6 +90,8 @@ import com.example.data.PomodoroPresetEntity
 import com.example.data.PomodoroSessionEntity
 import com.example.data.ScreenExchangeMode
 import com.example.data.TaskEntity
+import com.example.data.WhiteNoiseProfile
+import com.example.data.WhiteNoiseUiState
 import com.example.ui.InstalledAppInfo
 import com.example.ui.MonoliteUiState
 import com.example.ui.components.MonolitePillButton
@@ -121,6 +126,10 @@ fun FocusScreen(
     onToggleRunning: () -> Unit,
     onResetPomodoro: () -> Unit,
     onCompleteTaskViaPomodoro: () -> Unit,
+    onToggleWhiteNoise: () -> Unit = {},
+    onSetWhiteNoiseAutoPlay: (Boolean) -> Unit = {},
+    onSetWhiteNoiseVolume: (Float) -> Unit = {},
+    onSetWhiteNoiseProfile: (WhiteNoiseProfile) -> Unit = {},
     onToggleBlockedApp: (InstalledAppInfo, Boolean) -> Unit,
     onSetExchangeMode: (ScreenExchangeMode) -> Unit,
     onSpendStackedMinutes: (Int) -> Unit,
@@ -402,7 +411,11 @@ fun FocusScreen(
                         onDeleteCustomPreset = onDeleteCustomPreset,
                         onToggleRunning = onToggleRunning,
                         onResetPomodoro = onResetPomodoro,
-                        onCompleteTaskViaPomodoro = onCompleteTaskViaPomodoro
+                        onCompleteTaskViaPomodoro = onCompleteTaskViaPomodoro,
+                        onToggleWhiteNoise = onToggleWhiteNoise,
+                        onSetWhiteNoiseAutoPlay = onSetWhiteNoiseAutoPlay,
+                        onSetWhiteNoiseVolume = onSetWhiteNoiseVolume,
+                        onSetWhiteNoiseProfile = onSetWhiteNoiseProfile
                     )
                 } else {
                     AppBlockerTabContent(
@@ -505,11 +518,16 @@ private fun PomodoroTabContent(
     onDeleteCustomPreset: (Long) -> Unit,
     onToggleRunning: () -> Unit,
     onResetPomodoro: () -> Unit,
-    onCompleteTaskViaPomodoro: () -> Unit
+    onCompleteTaskViaPomodoro: () -> Unit,
+    onToggleWhiteNoise: () -> Unit,
+    onSetWhiteNoiseAutoPlay: (Boolean) -> Unit,
+    onSetWhiteNoiseVolume: (Float) -> Unit,
+    onSetWhiteNoiseProfile: (WhiteNoiseProfile) -> Unit
 ) {
     val pom = uiState.focusBlocker.pomodoro
     val presets = uiState.focusBlocker.presets
     val sessions = uiState.focusBlocker.pomodoroSessions
+    val whiteNoise = uiState.focusBlocker.whiteNoise
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -749,6 +767,16 @@ private fun PomodoroTabContent(
         }
 
         item {
+            WhiteNoisePlayerCard(
+                whiteNoise = whiteNoise,
+                onToggleManual = onToggleWhiteNoise,
+                onSetAutoPlay = onSetWhiteNoiseAutoPlay,
+                onSetVolume = onSetWhiteNoiseVolume,
+                onSetProfile = onSetWhiteNoiseProfile
+            )
+        }
+
+        item {
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = "POMODORO TIME RECORDS",
@@ -941,6 +969,211 @@ private fun PomodoroCountdownRing(
 }
 
 @Composable
+private fun WhiteNoisePlayerCard(
+    whiteNoise: WhiteNoiseUiState,
+    onToggleManual: () -> Unit,
+    onSetAutoPlay: (Boolean) -> Unit,
+    onSetVolume: (Float) -> Unit,
+    onSetProfile: (WhiteNoiseProfile) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("white_noise_card")
+            .clip(RoundedCornerShape(18.dp))
+            .background(ObsidianCard)
+            .border(
+                width = 1.dp,
+                color = if (whiteNoise.isPlaying) PureLumen.copy(alpha = 0.45f) else ObsidianBorderSubtle,
+                shape = RoundedCornerShape(18.dp)
+            )
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(if (whiteNoise.isPlaying) PureLumen else ObsidianElevated)
+                        .border(1.dp, ObsidianBorder, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (whiteNoise.isPlaying) {
+                            Icons.Outlined.GraphicEq
+                        } else {
+                            Icons.AutoMirrored.Outlined.VolumeOff
+                        },
+                        contentDescription = "White noise status",
+                        tint = if (whiteNoise.isPlaying) ObsidianVoid else PureLumen,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Column {
+                    Text(
+                        text = "AMBIENT WHITE NOISE",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MutedAsh
+                    )
+                    Text(
+                        text = if (whiteNoise.isPlaying) {
+                            "Playing • ${whiteNoise.profile.label}"
+                        } else {
+                            "Off • ${whiteNoise.profile.label}"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = PureLumen
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .testTag("white_noise_toggle_button")
+                    .clip(RoundedCornerShape(50))
+                    .background(if (whiteNoise.isPlaying) ObsidianElevated else PureLumen)
+                    .border(1.dp, PureLumen.copy(alpha = 0.45f), RoundedCornerShape(50))
+                    .clickable(onClick = onToggleManual)
+                    .padding(horizontal = 14.dp, vertical = 9.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (whiteNoise.isPlaying) {
+                            Icons.AutoMirrored.Outlined.VolumeOff
+                        } else {
+                            Icons.AutoMirrored.Outlined.VolumeUp
+                        },
+                        contentDescription = if (whiteNoise.isPlaying) "Turn white noise off" else "Turn white noise on",
+                        tint = if (whiteNoise.isPlaying) PureLumen else ObsidianVoid,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (whiteNoise.isPlaying) "Turn Off" else "Turn On",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (whiteNoise.isPlaying) PureLumen else ObsidianVoid
+                    )
+                }
+            }
+        }
+
+        // Tone profile chips
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            WhiteNoiseProfile.entries.forEach { profile ->
+                val selected = whiteNoise.profile == profile
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("white_noise_profile_${profile.name.lowercase()}")
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) PureLumen else ObsidianElevated)
+                        .border(
+                            width = 1.dp,
+                            color = if (selected) PureLumen else ObsidianBorder,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        .clickable { onSetProfile(profile) }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = profile.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (selected) ObsidianVoid else PureLumen
+                    )
+                }
+            }
+        }
+
+        // Volume slider
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Outlined.VolumeUp,
+                contentDescription = "White noise volume",
+                tint = SilverText,
+                modifier = Modifier.size(18.dp)
+            )
+            Slider(
+                value = whiteNoise.volume.coerceIn(0.05f, 1f),
+                onValueChange = onSetVolume,
+                valueRange = 0.05f..1f,
+                colors = SliderDefaults.colors(
+                    thumbColor = PureLumen,
+                    activeTrackColor = PureLumen,
+                    inactiveTrackColor = ObsidianBorder
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("white_noise_volume_slider")
+            )
+            Text(
+                text = "${(whiteNoise.volume * 100f).roundToInt()}%",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                color = SilverText
+            )
+        }
+
+        // Auto-play with Focus Timer toggle (default ON)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(ObsidianElevated)
+                .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(12.dp))
+                .clickable { onSetAutoPlay(!whiteNoise.autoPlayWithTimer) }
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Auto-play with Focus Timer",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = PureLumen
+                )
+                Text(
+                    text = "Turns on automatically when you start focusing",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SilverText
+                )
+            }
+            Switch(
+                checked = whiteNoise.autoPlayWithTimer,
+                onCheckedChange = onSetAutoPlay,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = ObsidianVoid,
+                    checkedTrackColor = PureLumen,
+                    uncheckedThumbColor = SilverText,
+                    uncheckedTrackColor = ObsidianVoid,
+                    uncheckedBorderColor = ObsidianBorder
+                ),
+                modifier = Modifier.testTag("white_noise_auto_switch")
+            )
+        }
+    }
+}
+
+@Composable
 private fun PomodoroRecordCard(session: PomodoroSessionEntity) {
     val timeFormatter = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
     Row(
@@ -1034,7 +1267,7 @@ private fun AppBlockerTabContent(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Grant Accessibility Service permission so Monolite can lock chosen apps and let you spend stacked minutes on them.",
+                        text = "Grant Accessibility Service permission so Monolite can detect when a blocked app opens and let you spend stacked minutes on it. Monolite never reads screen text, passwords, or financial data, and never sends data off-device.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = PureLumen
                     )

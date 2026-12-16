@@ -21,5 +21,5 @@
     <string name="no_routines_yet">No routines created yet</string>
     <string name="no_evaluations_yet">No daily evaluations logged yet</string>
     <string name="accessibility_service_label">Monolite Focus Shield</string>
-    <string name="accessibility_service_description">Monitors foreground app switches to keep user-selected distracting apps locked until a Pomodoro focus session or task is completed.</string>
+    <string name="accessibility_service_description">Detects only foreground app package switches for apps you choose to lock, keeping them blocked until you spend stacked focus time. Never reads screen text, passwords, or personal data, and never sends data off-device.</string>
 </resources>
