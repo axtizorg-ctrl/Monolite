@@ -1,0 +1,223 @@
+package com.example.data
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.RingtoneManager
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.blocker.BlockShieldActivity
+import kotlin.concurrent.thread
+import kotlin.math.PI
+import kotlin.math.exp
+import kotlin.math.sin
+
+object PomodoroAlertNotifier {
+    private const val CHANNEL_ID = "monolite_timer_complete_v1"
+    private const val NOTIFICATION_ID = 4109
+
+    fun ensureChannel(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Pomodoro Timer Alerts",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Sound, vibration, and alert when a focus or rest timer ends."
+            setSound(soundUri, audioAttrs)
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0L, 220L, 120L, 280L)
+            lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    fun hasNotificationPermission(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun notifyTimerCompleted(
+        context: Context,
+        isBreakFinished: Boolean,
+        completedTitle: String,
+        focusedMinutes: Int,
+        grantedSeconds: Long,
+        restMinutes: Int,
+        skippedBlockedAppsDuringRest: Boolean
+    ) {
+        val appContext = context.applicationContext
+        ensureChannel(appContext)
+        playCompletionChimeAndVibrate(appContext)
+
+        if (!hasNotificationPermission(appContext)) return
+
+        val title: String
+        val body: String
+        if (isBreakFinished) {
+            if (skippedBlockedAppsDuringRest && grantedSeconds > 0L) {
+                title = "Rest Over • +${formatAlertDuration(grantedSeconds)} Bonus Stacked"
+                body = "You skipped distracting apps during your ${restMinutes}m rest. Ready for your next focus sprint."
+            } else {
+                title = "Rest Timer Over"
+                body = "Your ${restMinutes}m rest finished. Tap to start your next focus block."
+            }
+        } else {
+            val earnedText = formatAlertDuration(grantedSeconds)
+            title = "Focus Over (${focusedMinutes}m) • +$earnedText Stacked"
+            body = "$completedTitle complete. Take your ${restMinutes}m rest (skip blocked apps to stack +${restMinutes}m) or spend stacked time."
+        }
+
+        val tapIntent = Intent(appContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(BlockShieldActivity.EXTRA_OPEN_FOCUS, true)
+        }
+        val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val pendingIntent = PendingIntent.getActivity(appContext, NOTIFICATION_ID, tapIntent, piFlags)
+
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_monolite)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setAutoCancel(true)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun playCompletionChimeAndVibrate(context: Context) {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val ringerMode = audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+
+        if (ringerMode != AudioManager.RINGER_MODE_SILENT) {
+            triggerHapticPulse(context)
+        }
+        if (ringerMode == AudioManager.RINGER_MODE_NORMAL) {
+            playSoftChimeAsync()
+        }
+    }
+
+    private fun triggerHapticPulse(context: Context) {
+        runCatching {
+            val pattern = longArrayOf(0L, 220L, 120L, 280L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator?.vibrate(VibrationEffect.createWaveform(pattern, -1))
+            } else {
+                @Suppress("DEPRECATION")
+                val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vibrator?.vibrate(VibrationEffect.createWaveform(pattern, -1))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator?.vibrate(pattern, -1)
+                }
+            }
+        }
+    }
+
+    private fun playSoftChimeAsync() {
+        thread(name = "monolite-timer-chime", isDaemon = true) {
+            runCatching {
+                val sampleRate = 22050
+                val durationMs = 680
+                val totalSamples = (sampleRate * durationMs) / 1000
+                val pcm = ShortArray(totalSamples)
+                val split = (totalSamples * 0.42).toInt()
+
+                for (i in 0 until totalSamples) {
+                    val sample = if (i < split) {
+                        val t = i.toDouble() / sampleRate
+                        val env = (1.0 - exp(-t * 45.0)) * exp(-t * 7.5)
+                        val wave = 0.72 * sin(2.0 * PI * 587.33 * t) + 0.28 * sin(2.0 * PI * 1174.66 * t)
+                        wave * env
+                    } else {
+                        val t = (i - split).toDouble() / sampleRate
+                        val env = (1.0 - exp(-t * 50.0)) * exp(-t * 5.8)
+                        val wave = 0.72 * sin(2.0 * PI * 880.0 * t) + 0.28 * sin(2.0 * PI * 1760.0 * t)
+                        wave * env
+                    }
+                    pcm[i] = (sample.coerceIn(-1.0, 1.0) * 22000.0).toInt().toShort()
+                }
+
+                val minBuffer = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(pcm.size * 2)
+
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuffer)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+
+                try {
+                    track.write(pcm, 0, pcm.size)
+                    track.play()
+                    Thread.sleep(durationMs.toLong() + 120L)
+                } finally {
+                    runCatching { track.stop() }
+                    track.release()
+                }
+            }
+        }
+    }
+
+    private fun formatAlertDuration(seconds: Long): String {
+        val mins = seconds / 60L
+        return if (mins >= 1L) "${mins}m" else "${seconds}s"
+    }
+}

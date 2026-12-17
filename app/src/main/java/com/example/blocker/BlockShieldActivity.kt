@@ -375,7 +375,7 @@ class BlockShieldActivity : ComponentActivity() {
                                     text = if (allowance.isFocusSessionActive) {
                                         "Focus session active — distracting apps stay strictly locked until your focus timer ends."
                                     } else {
-                                        "No stacked screentime left. Complete a focus sprint on the Pomodoro page to earn time (${allowance.exchangeMode.label})."
+                                        "No stacked screentime left. Complete a focus sprint on the Pomodoro page to earn time (${allowance.ratioSummaryLabel})."
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = SilverText,

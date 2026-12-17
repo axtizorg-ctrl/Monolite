@@ -253,6 +253,7 @@ fun MonoliteApp(
                         onSelectLinkedTask = { task, source -> viewModel.selectLinkedTask(task, source) },
                         onToggleRunning = { viewModel.togglePomodoroRunning() },
                         onResetPomodoro = { viewModel.resetPomodoro() },
+                        onSkipRest = { viewModel.skipRestToFocus() },
                         onCompleteTaskViaPomodoro = { viewModel.completeTaskViaPomodoro() },
                         onToggleWhiteNoise = { viewModel.toggleWhiteNoiseManual() },
                         onSetWhiteNoiseAutoPlay = { enabled -> viewModel.setWhiteNoiseAutoPlay(enabled) },
@@ -260,6 +261,9 @@ fun MonoliteApp(
                         onSetWhiteNoiseProfile = { profile -> viewModel.setWhiteNoiseProfile(profile) },
                         onToggleBlockedApp = { app, blocked -> viewModel.toggleBlockedApp(app, blocked) },
                         onSetExchangeMode = { mode -> viewModel.setExchangeMode(mode) },
+                        onSetCustomRatio = { focusUnits, appUnits ->
+                            viewModel.setCustomExchangeRatio(focusUnits, appUnits)
+                        },
                         onSpendStackedMinutes = { mins -> viewModel.spendStackedScreenMinutes(mins) },
                         onSpendStackedSeconds = { secs -> viewModel.spendStackedScreenSeconds(secs) },
                         onLockBlockedAppsNow = { viewModel.lockBlockedAppsNow() },

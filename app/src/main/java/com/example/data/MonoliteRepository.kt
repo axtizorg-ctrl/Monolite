@@ -475,6 +475,25 @@ class MonoliteRepository(
         return grantedUnlockSeconds
     }
 
+    suspend fun recordRestDisciplineBonus(restSeconds: Long): Long {
+        if (restSeconds <= 0L) return 0L
+        val allowance = ScreenAllowanceStore.getInstance(context)
+        val granted = allowance.grantRestDisciplineBonus(restSeconds)
+        if (granted > 0L) {
+            dao.insertPomodoroSession(
+                PomodoroSessionEntity(
+                    taskId = null,
+                    taskTitle = "Rest Bonus • Skipped Distractions",
+                    targetSeconds = restSeconds,
+                    actualFocusedSeconds = restSeconds,
+                    unlockSecondsEarned = granted,
+                    completedTask = false
+                )
+            )
+        }
+        return granted
+    }
+
     // --- Money Management CRUD ---
 
     suspend fun saveMoneyBudget(totalAmount: Double, currencySymbol: String) {

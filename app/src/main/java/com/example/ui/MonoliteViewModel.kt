@@ -21,6 +21,7 @@ import com.example.data.MoneyBudgetEntity
 import com.example.data.MonoliteDatabase
 import com.example.data.MonoliteRepository
 import com.example.data.MonthEndReviewEntity
+import com.example.data.PomodoroAlertNotifier
 import com.example.data.PomodoroCompletionCoordinator
 import com.example.data.PomodoroPresetEntity
 import com.example.data.PomodoroSessionEntity
@@ -144,6 +145,7 @@ data class PomodoroUiState(
     val elapsedSeconds: Long = 0L,
     val isRunning: Boolean = false,
     val isBreakPhase: Boolean = false,
+    val usedBlockedAppDuringBreak: Boolean = false,
     val linkedTaskId: Long? = null,
     val linkedTaskTitle: String? = null,
     val linkedTaskSource: String? = null
@@ -463,6 +465,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     )
 
     init {
+        PomodoroAlertNotifier.ensureChannel(application)
         viewModelScope.launch {
             repository.seedStarterDataIfNeeded()
             repository.ensureDefaultPomodoroPresetsIfNeeded()
@@ -683,6 +686,13 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun skipRestToFocus() {
+        timerJob?.cancel()
+        allowanceStore.setFocusSessionActive(false)
+        whiteNoisePlayer.stop()
+        _pomodoroState.value = timerStore.resetToIdle()
+    }
+
     private fun finishPomodoroInterval() {
         timerJob?.cancel()
         whiteNoisePlayer.stop()
@@ -691,7 +701,14 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
             if (result != null) {
                 _pomodoroState.value = result.nextUiState
                 _xpPulse.value = if (result.wasBreak) {
-                    XpPulseEvent(xpDelta = 0, label = "Rest finished • Ready to focus")
+                    if (result.skippedBlockedAppsDuringRest && result.grantedSeconds > 0L) {
+                        XpPulseEvent(
+                            xpDelta = 0,
+                            label = "Rest complete • +${formatMinutesOrSeconds(result.grantedSeconds)} stacked for skipping apps!"
+                        )
+                    } else {
+                        XpPulseEvent(xpDelta = 0, label = "Rest finished • Ready to focus")
+                    }
                 } else {
                     XpPulseEvent(
                         xpDelta = 0,
@@ -734,6 +751,15 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     fun setExchangeMode(mode: ScreenExchangeMode) {
         allowanceStore.setExchangeMode(mode)
+    }
+
+    fun setCustomExchangeRatio(focusUnits: Int, appUnits: Int) {
+        allowanceStore.setCustomRatio(focusUnits, appUnits)
+        val snap = allowanceStore.readSnapshot()
+        _xpPulse.value = XpPulseEvent(
+            xpDelta = 0,
+            label = "Ratio set to ${snap.ratioSummaryLabel}"
+        )
     }
 
     fun spendStackedScreenMinutes(minutes: Int) {

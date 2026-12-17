@@ -155,6 +155,11 @@ class MonoliteBlockerService : AccessibilityService() {
                 if (!allowance.canOpenBlockedAppNow()) {
                     launchShield(pkg, blockedApps[pkg] ?: pkg)
                 } else {
+                    val timerStore = PomodoroTimerStore.getInstance(this@MonoliteBlockerService)
+                    val timerUi = timerStore.readSnapshot().uiState
+                    if (timerUi.isBreakPhase && timerUi.isRunning) {
+                        timerStore.markBlockedAppUsedDuringBreak()
+                    }
                     val remainingAfterTick = allowance.consumeBlockedScreenSeconds(1L)
                     if (remainingAfterTick <= 0L) {
                         launchShield(pkg, blockedApps[pkg] ?: pkg)

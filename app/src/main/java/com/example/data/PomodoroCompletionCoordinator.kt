@@ -18,7 +18,8 @@ import kotlinx.coroutines.sync.withLock
 data class PomodoroCompletionResult(
     val wasBreak: Boolean,
     val nextUiState: PomodoroUiState,
-    val grantedSeconds: Long
+    val grantedSeconds: Long,
+    val skippedBlockedAppsDuringRest: Boolean = true
 )
 
 object PomodoroCompletionCoordinator {
@@ -44,33 +45,65 @@ object PomodoroCompletionCoordinator {
             allowanceStore.setFocusSessionActive(false)
             PomodoroAlarmScheduler.cancel(appContext)
 
-            if (claimed.completedSnapshot.isBreakPhase) {
-                return@withLock PomodoroCompletionResult(
-                    wasBreak = true,
-                    nextUiState = claimed.nextUiState,
-                    grantedSeconds = 0L
-                )
-            }
-
-            val completed = claimed.completedSnapshot
-            val focusedSeconds = completed.elapsedSeconds.coerceAtLeast(completed.targetMinutes * 60L)
             val repo = MonoliteRepository(
                 context = appContext,
                 dao = MonoliteDatabase.getInstance(appContext).monoliteDao()
             )
+            val completed = claimed.completedSnapshot
+
+            if (completed.isBreakPhase) {
+                val skippedApps = !completed.usedBlockedAppDuringBreak
+                val restSeconds = completed.restMinutes * 60L
+                val restBonusSeconds = if (skippedApps) {
+                    repo.recordRestDisciplineBonus(restSeconds)
+                } else {
+                    0L
+                }
+
+                PomodoroAlertNotifier.notifyTimerCompleted(
+                    context = appContext,
+                    isBreakFinished = true,
+                    completedTitle = "${completed.restMinutes}m Rest",
+                    focusedMinutes = 0,
+                    grantedSeconds = restBonusSeconds,
+                    restMinutes = completed.restMinutes,
+                    skippedBlockedAppsDuringRest = skippedApps
+                )
+
+                return@withLock PomodoroCompletionResult(
+                    wasBreak = true,
+                    nextUiState = claimed.nextUiState,
+                    grantedSeconds = restBonusSeconds,
+                    skippedBlockedAppsDuringRest = skippedApps
+                )
+            }
+
+            val focusedSeconds = completed.elapsedSeconds.coerceAtLeast(completed.targetMinutes * 60L)
+            val sessionTitle = completed.linkedTaskTitle
+                ?: "${completed.presetName} (${completed.targetMinutes}m)"
             val grantedSeconds = repo.recordPomodoroSession(
                 taskId = completed.linkedTaskId,
-                sessionTitle = completed.linkedTaskTitle
-                    ?: "${completed.presetName} (${completed.targetMinutes}m)",
+                sessionTitle = sessionTitle,
                 targetSeconds = completed.targetMinutes * 60L,
                 actualFocusedSeconds = focusedSeconds,
                 completeTask = completed.linkedTaskId != null
             )
 
+            PomodoroAlertNotifier.notifyTimerCompleted(
+                context = appContext,
+                isBreakFinished = false,
+                completedTitle = completed.linkedTaskTitle ?: completed.presetName,
+                focusedMinutes = completed.targetMinutes,
+                grantedSeconds = grantedSeconds,
+                restMinutes = completed.restMinutes,
+                skippedBlockedAppsDuringRest = true
+            )
+
             PomodoroCompletionResult(
                 wasBreak = false,
                 nextUiState = claimed.nextUiState,
-                grantedSeconds = grantedSeconds
+                grantedSeconds = grantedSeconds,
+                skippedBlockedAppsDuringRest = true
             )
         }
 }

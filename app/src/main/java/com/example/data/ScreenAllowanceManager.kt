@@ -6,16 +6,24 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Enforces strict focus-to-screen accounting with Screentime Stacking:
- * - 1:1 Ratio: 60 mins of focus earns 60 mins of distracting app time (never inflated like 10m -> 30m).
- * - 2:1 Strict: 60 mins of focus earns 30 mins of distracting app time.
+ * Enforces customizable focus-to-screen accounting with Screentime Stacking:
+ * - Preset ratios (1:1, 2:1, 3:1, 5:1) or any custom Focus:App ratio (e.g. 50:10).
  * - Earned screen time stacks into `bankedVaultSeconds` instead of forcing immediate spend.
- * - Users choose how much stacked time to activate (`spendFromBank`), keeping the rest stacked.
+ * - Rest discipline bonus: skipping distracting apps during a Pomodoro rest timer stacks
+ *   the full rest interval into the Screentime Bank.
  * - While a Pomodoro focus session is actively running, blocked apps stay locked.
  */
-enum class ScreenExchangeMode(val label: String, val divisor: Int) {
-    ONE_TO_ONE("1:1 Ratio (60m focus = 60m app time)", 1),
-    TWO_TO_ONE("2:1 Strict (60m focus = 30m app time)", 2)
+enum class ScreenExchangeMode(
+    val label: String,
+    val divisor: Int,
+    val defaultFocusUnits: Int = divisor,
+    val defaultAppUnits: Int = 1
+) {
+    ONE_TO_ONE("1:1 Ratio (60m focus = 60m app time)", 1, 1, 1),
+    TWO_TO_ONE("2:1 Strict (60m focus = 30m app time)", 2, 2, 1),
+    THREE_TO_ONE("3:1 Strict (60m focus = 20m app time)", 3, 3, 1),
+    FIVE_TO_ONE("5:1 (50m focus = 10m app time)", 5, 5, 1),
+    CUSTOM("Custom Ratio", 1, 1, 1)
 }
 
 data class ScreenAllowanceSnapshot(
@@ -24,21 +32,53 @@ data class ScreenAllowanceSnapshot(
     val focusedSecondsToday: Long = 0L,
     val earnedUnlockSecondsToday: Long = 0L,
     val isFocusSessionActive: Boolean = false,
-    val exchangeMode: ScreenExchangeMode = ScreenExchangeMode.ONE_TO_ONE
-)
+    val exchangeMode: ScreenExchangeMode = ScreenExchangeMode.ONE_TO_ONE,
+    val ratioFocusUnits: Int = 1,
+    val ratioAppUnits: Int = 1
+) {
+    val ratioShortLabel: String
+        get() = "$ratioFocusUnits:$ratioAppUnits"
+
+    val ratioSummaryLabel: String
+        get() = when (exchangeMode) {
+            ScreenExchangeMode.ONE_TO_ONE -> "1:1 (60m → 60m)"
+            ScreenExchangeMode.TWO_TO_ONE -> "2:1 (60m → 30m)"
+            ScreenExchangeMode.THREE_TO_ONE -> "3:1 (60m → 20m)"
+            ScreenExchangeMode.FIVE_TO_ONE -> "5:1 (50m → 10m)"
+            ScreenExchangeMode.CUSTOM -> "$ratioFocusUnits:$ratioAppUnits (${ratioFocusUnits}m → ${ratioAppUnits}m)"
+        }
+}
 
 object ScreenAllowanceMath {
     /**
-     * Computes exact unlock seconds granted for actual focused seconds.
-     * Strictly capped so unlockSeconds <= focusedSeconds (never 3x like 10m -> 30m).
+     * Computes exact unlock seconds granted for actual focused seconds using a preset mode.
+     * Strictly capped so unlockSeconds <= focusedSeconds.
      */
     fun computeGrantedUnlockSeconds(
         actualFocusedSeconds: Long,
         mode: ScreenExchangeMode
     ): Long {
-        if (actualFocusedSeconds <= 0L) return 0L
-        val safeDivisor = mode.divisor.coerceAtLeast(1)
-        return (actualFocusedSeconds / safeDivisor).coerceAtMost(actualFocusedSeconds)
+        return computeGrantedUnlockSeconds(
+            actualFocusedSeconds = actualFocusedSeconds,
+            focusUnits = mode.defaultFocusUnits,
+            appUnits = mode.defaultAppUnits
+        )
+    }
+
+    /**
+     * Computes exact unlock seconds granted for actual focused seconds using custom Focus:App ratio.
+     * Example: focusUnits=50, appUnits=10 -> 50m focus (3000s) earns 10m (600s).
+     */
+    fun computeGrantedUnlockSeconds(
+        actualFocusedSeconds: Long,
+        focusUnits: Int,
+        appUnits: Int
+    ): Long {
+        if (actualFocusedSeconds <= 0L || focusUnits <= 0 || appUnits <= 0) return 0L
+        val safeFocus = focusUnits.coerceIn(1, 180)
+        val safeApp = appUnits.coerceIn(1, safeFocus)
+        return ((actualFocusedSeconds * safeApp.toLong()) / safeFocus.toLong())
+            .coerceAtMost(actualFocusedSeconds)
     }
 
     /**
@@ -54,7 +94,8 @@ object ScreenAllowanceMath {
 }
 
 class ScreenAllowanceStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(
         "monolite_allowance_prefs",
         Context.MODE_PRIVATE
     )
@@ -66,6 +107,8 @@ class ScreenAllowanceStore(context: Context) {
         private const val KEY_EARNED_TODAY = "earned_unlock_seconds_today"
         private const val KEY_FOCUS_ACTIVE = "is_focus_session_active"
         private const val KEY_MODE = "exchange_mode"
+        private const val KEY_RATIO_FOCUS_UNITS = "ratio_focus_units"
+        private const val KEY_RATIO_APP_UNITS = "ratio_app_units"
         private const val KEY_DAY = "allowance_day_key"
 
         @Volatile
@@ -107,13 +150,26 @@ class ScreenAllowanceStore(context: Context) {
         val mode = runCatching { ScreenExchangeMode.valueOf(modeName ?: "") }
             .getOrDefault(ScreenExchangeMode.ONE_TO_ONE)
 
+        val focusUnits = if (mode == ScreenExchangeMode.CUSTOM) {
+            prefs.getInt(KEY_RATIO_FOCUS_UNITS, 1).coerceIn(1, 180)
+        } else {
+            mode.defaultFocusUnits
+        }
+        val appUnits = if (mode == ScreenExchangeMode.CUSTOM) {
+            prefs.getInt(KEY_RATIO_APP_UNITS, 1).coerceIn(1, focusUnits)
+        } else {
+            mode.defaultAppUnits
+        }
+
         val snapshot = ScreenAllowanceSnapshot(
             bankedVaultSeconds = prefs.getLong(KEY_BANKED_VAULT, 0L).coerceAtLeast(0L),
             remainingUnlockSeconds = prefs.getLong(KEY_REMAINING, 0L).coerceAtLeast(0L),
             focusedSecondsToday = prefs.getLong(KEY_FOCUSED_TODAY, 0L).coerceAtLeast(0L),
             earnedUnlockSecondsToday = prefs.getLong(KEY_EARNED_TODAY, 0L).coerceAtLeast(0L),
             isFocusSessionActive = prefs.getBoolean(KEY_FOCUS_ACTIVE, false),
-            exchangeMode = mode
+            exchangeMode = mode,
+            ratioFocusUnits = focusUnits,
+            ratioAppUnits = appUnits
         )
         if (updateState && dayRolledOver) {
             _state.value = snapshot
@@ -136,7 +192,34 @@ class ScreenAllowanceStore(context: Context) {
 
     @Synchronized
     fun setExchangeMode(mode: ScreenExchangeMode) {
-        prefs.edit().putString(KEY_MODE, mode.name).apply()
+        prefs.edit()
+            .putString(KEY_MODE, mode.name)
+            .apply {
+                if (mode != ScreenExchangeMode.CUSTOM) {
+                    putInt(KEY_RATIO_FOCUS_UNITS, mode.defaultFocusUnits)
+                    putInt(KEY_RATIO_APP_UNITS, mode.defaultAppUnits)
+                }
+            }
+            .apply()
+        _state.value = readSnapshot()
+    }
+
+    @Synchronized
+    fun setCustomRatio(focusUnits: Int, appUnits: Int) {
+        val safeFocus = focusUnits.coerceIn(1, 180)
+        val safeApp = appUnits.coerceIn(1, safeFocus)
+        val matchedPreset = when {
+            safeFocus == 1 && safeApp == 1 -> ScreenExchangeMode.ONE_TO_ONE
+            safeFocus == 2 && safeApp == 1 -> ScreenExchangeMode.TWO_TO_ONE
+            safeFocus == 3 && safeApp == 1 -> ScreenExchangeMode.THREE_TO_ONE
+            safeFocus == 5 && safeApp == 1 -> ScreenExchangeMode.FIVE_TO_ONE
+            else -> ScreenExchangeMode.CUSTOM
+        }
+        prefs.edit()
+            .putString(KEY_MODE, matchedPreset.name)
+            .putInt(KEY_RATIO_FOCUS_UNITS, safeFocus)
+            .putInt(KEY_RATIO_APP_UNITS, safeApp)
+            .apply()
         _state.value = readSnapshot()
     }
 
@@ -149,7 +232,8 @@ class ScreenAllowanceStore(context: Context) {
         val current = readSnapshot()
         val granted = ScreenAllowanceMath.computeGrantedUnlockSeconds(
             actualFocusedSeconds = actualFocusedSeconds,
-            mode = current.exchangeMode
+            focusUnits = current.ratioFocusUnits,
+            appUnits = current.ratioAppUnits
         )
         prefs.edit()
             .putLong(KEY_BANKED_VAULT, current.bankedVaultSeconds + granted)
@@ -158,6 +242,21 @@ class ScreenAllowanceStore(context: Context) {
             .apply()
         _state.value = readSnapshot()
         return granted
+    }
+
+    /**
+     * Stacks the full Pomodoro rest interval when the user skipped blocked apps and actually rested.
+     */
+    @Synchronized
+    fun grantRestDisciplineBonus(restSeconds: Long): Long {
+        if (restSeconds <= 0L) return 0L
+        val current = readSnapshot()
+        prefs.edit()
+            .putLong(KEY_BANKED_VAULT, current.bankedVaultSeconds + restSeconds)
+            .putLong(KEY_EARNED_TODAY, current.earnedUnlockSecondsToday + restSeconds)
+            .apply()
+        _state.value = readSnapshot()
+        return restSeconds
     }
 
     /**
@@ -178,6 +277,13 @@ class ScreenAllowanceStore(context: Context) {
             .putLong(KEY_BANKED_VAULT, (current.bankedVaultSeconds - spend).coerceAtLeast(0L))
             .putLong(KEY_REMAINING, current.remainingUnlockSeconds + spend)
             .apply()
+
+        val timerStore = PomodoroTimerStore.getInstance(appContext)
+        val timerUi = timerStore.readSnapshot().uiState
+        if (timerUi.isBreakPhase && timerUi.isRunning) {
+            timerStore.markBlockedAppUsedDuringBreak()
+        }
+
         _state.value = readSnapshot()
         return spend
     }

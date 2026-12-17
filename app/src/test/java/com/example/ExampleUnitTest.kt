@@ -199,4 +199,34 @@ class ExampleUnitTest {
         assertTrue(whiteBuffer.any { it.toInt() != 0 })
         assertTrue(brownBuffer.any { it.toInt() != 0 })
     }
+
+    @Test
+    fun screenAllowanceMath_customRatiosComputeExactRewards() {
+        val fiftyMinutesSeconds = 50L * 60L
+        // Custom 50:10 ratio -> 50m focus earns 10m (600s)
+        assertEquals(
+            10L * 60L,
+            ScreenAllowanceMath.computeGrantedUnlockSeconds(
+                actualFocusedSeconds = fiftyMinutesSeconds,
+                focusUnits = 50,
+                appUnits = 10
+            )
+        )
+        // 5:1 preset -> 50m focus earns 10m (600s)
+        assertEquals(
+            10L * 60L,
+            ScreenAllowanceMath.computeGrantedUnlockSeconds(
+                actualFocusedSeconds = fiftyMinutesSeconds,
+                mode = ScreenExchangeMode.FIVE_TO_ONE
+            )
+        )
+        // 3:1 preset -> 60m focus earns 20m (1200s)
+        assertEquals(
+            20L * 60L,
+            ScreenAllowanceMath.computeGrantedUnlockSeconds(
+                actualFocusedSeconds = 60L * 60L,
+                mode = ScreenExchangeMode.THREE_TO_ONE
+            )
+        )
+    }
 }

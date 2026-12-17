@@ -29,6 +29,7 @@ class PomodoroTimerStore(context: Context) {
         private const val KEY_RUNNING_STARTED_AT = "running_started_at"
         private const val KEY_BASE_REMAINING = "base_remaining_seconds"
         private const val KEY_BASE_ELAPSED = "base_elapsed_seconds"
+        private const val KEY_USED_BLOCKED_DURING_BREAK = "used_blocked_during_break"
         private const val KEY_LINKED_TASK_ID = "linked_task_id"
         private const val KEY_LINKED_TASK_TITLE = "linked_task_title"
         private const val KEY_LINKED_TASK_SOURCE = "linked_task_source"
@@ -54,6 +55,7 @@ class PomodoroTimerStore(context: Context) {
         val baseRemaining = prefs.getLong(KEY_BASE_REMAINING, defaultRemaining).coerceAtLeast(0L)
         val baseElapsed = prefs.getLong(KEY_BASE_ELAPSED, 0L).coerceAtLeast(0L)
         val startedAt = prefs.getLong(KEY_RUNNING_STARTED_AT, nowMillis)
+        val usedBlockedDuringBreak = prefs.getBoolean(KEY_USED_BLOCKED_DURING_BREAK, false)
 
         val linkedIdRaw = prefs.getLong(KEY_LINKED_TASK_ID, -1L)
         val linkedTaskId = if (linkedIdRaw > 0L) linkedIdRaw else null
@@ -63,8 +65,8 @@ class PomodoroTimerStore(context: Context) {
         return if (isRunning) {
             val deltaSeconds = ((nowMillis - startedAt) / 1000L).coerceAtLeast(0L)
             val remaining = (baseRemaining - deltaSeconds).coerceAtLeast(0L)
-            val addedFocus = deltaSeconds.coerceAtMost(baseRemaining)
-            val elapsed = if (isBreak) baseElapsed else (baseElapsed + addedFocus)
+            val addedSeconds = deltaSeconds.coerceAtMost(baseRemaining)
+            val elapsed = baseElapsed + addedSeconds
             val expired = baseRemaining - deltaSeconds <= 0L
             LivePomodoroSnapshot(
                 uiState = PomodoroUiState(
@@ -75,6 +77,7 @@ class PomodoroTimerStore(context: Context) {
                     elapsedSeconds = elapsed,
                     isRunning = !expired,
                     isBreakPhase = isBreak,
+                    usedBlockedAppDuringBreak = usedBlockedDuringBreak,
                     linkedTaskId = linkedTaskId,
                     linkedTaskTitle = linkedTaskTitle,
                     linkedTaskSource = linkedTaskSource
@@ -91,6 +94,7 @@ class PomodoroTimerStore(context: Context) {
                     elapsedSeconds = baseElapsed,
                     isRunning = false,
                     isBreakPhase = isBreak,
+                    usedBlockedAppDuringBreak = usedBlockedDuringBreak,
                     linkedTaskId = linkedTaskId,
                     linkedTaskTitle = linkedTaskTitle,
                     linkedTaskSource = linkedTaskSource
@@ -128,6 +132,7 @@ class PomodoroTimerStore(context: Context) {
             .putString(KEY_PRESET_NAME, presetName.ifBlank { "${clampedFocus}/${clampedRest}" })
             .putBoolean(KEY_IS_BREAK, false)
             .putBoolean(KEY_IS_RUNNING, false)
+            .putBoolean(KEY_USED_BLOCKED_DURING_BREAK, false)
             .putLong(KEY_BASE_REMAINING, clampedFocus * 60L)
             .putLong(KEY_BASE_ELAPSED, 0L)
             .apply()
@@ -150,6 +155,14 @@ class PomodoroTimerStore(context: Context) {
     }
 
     @Synchronized
+    fun markBlockedAppUsedDuringBreak() {
+        val snap = readSnapshot().uiState
+        if (snap.isBreakPhase && snap.isRunning && !snap.usedBlockedAppDuringBreak) {
+            prefs.edit().putBoolean(KEY_USED_BLOCKED_DURING_BREAK, true).apply()
+        }
+    }
+
+    @Synchronized
     fun start(nowMillis: Long = System.currentTimeMillis()): PomodoroUiState {
         val snap = readSnapshot(nowMillis).uiState
         if (snap.isRunning) return snap
@@ -159,6 +172,11 @@ class PomodoroTimerStore(context: Context) {
             .putLong(KEY_RUNNING_STARTED_AT, nowMillis)
             .putLong(KEY_BASE_REMAINING, remaining)
             .putLong(KEY_BASE_ELAPSED, snap.elapsedSeconds)
+            .apply {
+                if (snap.isBreakPhase && snap.elapsedSeconds == 0L) {
+                    putBoolean(KEY_USED_BLOCKED_DURING_BREAK, false)
+                }
+            }
             .apply()
         PomodoroAlarmScheduler.schedule(appContext, remaining)
         return readSnapshot(nowMillis).uiState
@@ -182,6 +200,7 @@ class PomodoroTimerStore(context: Context) {
         prefs.edit()
             .putBoolean(KEY_IS_RUNNING, false)
             .putBoolean(KEY_IS_BREAK, false)
+            .putBoolean(KEY_USED_BLOCKED_DURING_BREAK, false)
             .putLong(KEY_BASE_REMAINING, targetMinutes * 60L)
             .putLong(KEY_BASE_ELAPSED, 0L)
             .apply()
@@ -195,6 +214,7 @@ class PomodoroTimerStore(context: Context) {
         prefs.edit()
             .putBoolean(KEY_IS_RUNNING, false)
             .putBoolean(KEY_IS_BREAK, false)
+            .putBoolean(KEY_USED_BLOCKED_DURING_BREAK, false)
             .putLong(KEY_BASE_REMAINING, targetMinutes * 60L)
             .putLong(KEY_BASE_ELAPSED, 0L)
             .putLong(KEY_LINKED_TASK_ID, -1L)
@@ -211,6 +231,7 @@ class PomodoroTimerStore(context: Context) {
         prefs.edit()
             .putBoolean(KEY_IS_RUNNING, false)
             .putBoolean(KEY_IS_BREAK, true)
+            .putBoolean(KEY_USED_BLOCKED_DURING_BREAK, false)
             .putLong(KEY_BASE_REMAINING, restMinutes * 60L)
             .putLong(KEY_BASE_ELAPSED, 0L)
             .putLong(KEY_LINKED_TASK_ID, -1L)

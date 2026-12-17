@@ -1,9 +1,12 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -48,10 +51,12 @@ import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -63,6 +68,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -86,8 +92,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.data.PomodoroAlertNotifier
 import com.example.data.PomodoroPresetEntity
 import com.example.data.PomodoroSessionEntity
+import com.example.data.ScreenAllowanceSnapshot
 import com.example.data.ScreenExchangeMode
 import com.example.data.TaskEntity
 import com.example.data.WhiteNoiseProfile
@@ -125,6 +136,7 @@ fun FocusScreen(
     onSelectLinkedTask: (TaskEntity?, String?) -> Unit,
     onToggleRunning: () -> Unit,
     onResetPomodoro: () -> Unit,
+    onSkipRest: () -> Unit = {},
     onCompleteTaskViaPomodoro: () -> Unit,
     onToggleWhiteNoise: () -> Unit = {},
     onSetWhiteNoiseAutoPlay: (Boolean) -> Unit = {},
@@ -132,6 +144,7 @@ fun FocusScreen(
     onSetWhiteNoiseProfile: (WhiteNoiseProfile) -> Unit = {},
     onToggleBlockedApp: (InstalledAppInfo, Boolean) -> Unit,
     onSetExchangeMode: (ScreenExchangeMode) -> Unit,
+    onSetCustomRatio: (focusUnits: Int, appUnits: Int) -> Unit = { _, _ -> },
     onSpendStackedMinutes: (Int) -> Unit,
     onSpendStackedSeconds: (Long) -> Unit,
     onLockBlockedAppsNow: () -> Unit,
@@ -139,14 +152,36 @@ fun FocusScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val focusState = uiState.focusBlocker
     val allowance = focusState.allowance
 
     var selectedSubTab by remember { mutableIntStateOf(0) } // 0 = Pomodoro, 1 = App Blocker
     var showTaskPicker by remember { mutableStateOf(false) }
     var showCustomPresetDialog by remember { mutableStateOf(false) }
+    var showCustomRatioDialog by remember { mutableStateOf(false) }
     var showSpendBankDialog by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var hasNotificationPermission by remember {
+        mutableStateOf(PomodoroAlertNotifier.hasNotificationPermission(context))
+    }
+    var promptedNotifOnce by remember { mutableStateOf(false) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotificationPermission = granted || PomodoroAlertNotifier.hasNotificationPermission(context)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationPermission = PomodoroAlertNotifier.hasNotificationPermission(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(openFocusTrigger) {
         if (openFocusTrigger > 0) {
@@ -309,9 +344,9 @@ fun FocusScreen(
                             )
                             Text(
                                 text = if (allowance.remainingUnlockSeconds > 0L) {
-                                    "Banked reserve: ${formatCompactDuration(allowance.bankedVaultSeconds)} • ${focusState.blockedApps.size} blocked"
+                                    "Banked: ${formatCompactDuration(allowance.bankedVaultSeconds)} • Ratio ${allowance.ratioShortLabel}"
                                 } else {
-                                    "${focusState.blockedApps.size} blocked • ${allowance.exchangeMode.label}"
+                                    "${focusState.blockedApps.size} blocked • Ratio ${allowance.ratioSummaryLabel}"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = SilverText,
@@ -405,12 +440,32 @@ fun FocusScreen(
                 if (tab == 0) {
                     PomodoroTabContent(
                         uiState = uiState,
+                        hasNotificationPermission = hasNotificationPermission,
+                        onRequestNotificationPermission = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        },
+                        onOpenAppNotificationSettings = openAppInfoSettings,
                         onOpenTaskPicker = { showTaskPicker = true },
                         onOpenCustomPreset = { showCustomPresetDialog = true },
+                        onOpenCustomRatio = { showCustomRatioDialog = true },
+                        onSelectExchangeMode = onSetExchangeMode,
                         onSelectPreset = onSelectPreset,
                         onDeleteCustomPreset = onDeleteCustomPreset,
-                        onToggleRunning = onToggleRunning,
+                        onToggleRunning = {
+                            if (!focusState.pomodoro.isRunning &&
+                                !hasNotificationPermission &&
+                                !promptedNotifOnce &&
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                            ) {
+                                promptedNotifOnce = true
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                            onToggleRunning()
+                        },
                         onResetPomodoro = onResetPomodoro,
+                        onSkipRest = onSkipRest,
                         onCompleteTaskViaPomodoro = onCompleteTaskViaPomodoro,
                         onToggleWhiteNoise = onToggleWhiteNoise,
                         onSetWhiteNoiseAutoPlay = onSetWhiteNoiseAutoPlay,
@@ -427,7 +482,8 @@ fun FocusScreen(
                         onOpenBatterySettings = openBatterySettings,
                         onReloadApps = onReloadInstalledApps,
                         onToggleBlockedApp = onToggleBlockedApp,
-                        onSetExchangeMode = onSetExchangeMode
+                        onSetExchangeMode = onSetExchangeMode,
+                        onOpenCustomRatio = { showCustomRatioDialog = true }
                     )
                 }
             }
@@ -454,6 +510,18 @@ fun FocusScreen(
             onConfirm = { name, focusMins, restMins ->
                 onCreateCustomPreset(name, focusMins, restMins)
                 showCustomPresetDialog = false
+            }
+        )
+    }
+
+    if (showCustomRatioDialog) {
+        CustomRatioDialog(
+            initialFocusUnits = allowance.ratioFocusUnits,
+            initialAppUnits = allowance.ratioAppUnits,
+            onDismiss = { showCustomRatioDialog = false },
+            onConfirm = { focusUnits, appUnits ->
+                onSetCustomRatio(focusUnits, appUnits)
+                showCustomRatioDialog = false
             }
         )
     }
@@ -512,12 +580,18 @@ private fun FocusSubTabButton(
 @Composable
 private fun PomodoroTabContent(
     uiState: MonoliteUiState,
+    hasNotificationPermission: Boolean,
+    onRequestNotificationPermission: () -> Unit,
+    onOpenAppNotificationSettings: () -> Unit,
     onOpenTaskPicker: () -> Unit,
     onOpenCustomPreset: () -> Unit,
+    onOpenCustomRatio: () -> Unit,
+    onSelectExchangeMode: (ScreenExchangeMode) -> Unit,
     onSelectPreset: (PomodoroPresetEntity) -> Unit,
     onDeleteCustomPreset: (Long) -> Unit,
     onToggleRunning: () -> Unit,
     onResetPomodoro: () -> Unit,
+    onSkipRest: () -> Unit,
     onCompleteTaskViaPomodoro: () -> Unit,
     onToggleWhiteNoise: () -> Unit,
     onSetWhiteNoiseAutoPlay: (Boolean) -> Unit,
@@ -528,12 +602,67 @@ private fun PomodoroTabContent(
     val presets = uiState.focusBlocker.presets
     val sessions = uiState.focusBlocker.pomodoroSessions
     val whiteNoise = uiState.focusBlocker.whiteNoise
+    val allowance = uiState.focusBlocker.allowance
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        if (!hasNotificationPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("enable_timer_notifications_banner")
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(ObsidianElevated)
+                        .border(1.dp, PureLumen.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                        .clickable { onRequestNotificationPermission() }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.NotificationsActive,
+                            contentDescription = "Enable timer alerts",
+                            tint = PureLumen,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "Allow Timer Completion Alerts",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = PureLumen
+                            )
+                            Text(
+                                text = "Tap to allow notifications when focus or rest ends",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SilverText
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(PureLumen)
+                            .clickable(onClick = onOpenAppNotificationSettings)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "Enable",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ObsidianVoid
+                        )
+                    }
+                }
+            }
+        }
         item {
             // Daily Task Link Selector Pill (Strictly Daily Tasks like "Study Science")
             Row(
@@ -697,35 +826,77 @@ private fun PomodoroTabContent(
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .testTag("pomodoro_reset_button")
-                        .height(52.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(ObsidianCard)
-                        .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
-                        .clickable(onClick = onResetPomodoro)
-                        .padding(horizontal = 20.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Box(
+                        modifier = Modifier
+                            .testTag("pomodoro_reset_button")
+                            .height(52.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(ObsidianCard)
+                            .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
+                            .clickable(onClick = if (pom.isBreakPhase && !pom.isRunning) onSkipRest else onResetPomodoro)
+                            .padding(horizontal = 20.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Refresh,
-                            contentDescription = "Reset timer",
-                            tint = PureLumen,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "Reset",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = PureLumen
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Refresh,
+                                contentDescription = if (pom.isBreakPhase && !pom.isRunning) "Skip Rest" else "Reset timer",
+                                tint = PureLumen,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = if (pom.isBreakPhase && !pom.isRunning) "Skip Rest" else "Reset",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = PureLumen
+                            )
+                        }
                     }
                 }
             }
+
+        if (pom.isBreakPhase) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("rest_discipline_card")
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(ObsidianElevated)
+                        .border(1.dp, PureLumen.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = if (pom.usedBlockedAppDuringBreak) {
+                            "REST PHASE • BLOCKED APP USED"
+                        } else {
+                            "REST DISCIPLINE BONUS (+${pom.restMinutes}M)"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PureLumen
+                    )
+                    Text(
+                        text = if (pom.usedBlockedAppDuringBreak) {
+                            "You watched a blocked app during this rest timer, so no rest bonus will stack this cycle. Your earned bank time stays available."
+                        } else {
+                            "Skip YouTube & blocked apps while this ${pom.restMinutes}m rest timer runs to stack +${pom.restMinutes}m bonus — or tap Spend above / open a blocked app to watch now."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SilverText
+                    )
+                }
+            }
+        }
+
+        item {
+            FocusRatioSelectorCard(
+                allowance = allowance,
+                onSelectMode = onSelectExchangeMode,
+                onOpenCustomRatio = onOpenCustomRatio
+            )
         }
 
         if (pom.elapsedSeconds > 0L && !pom.isBreakPhase) {
@@ -1230,7 +1401,8 @@ private fun AppBlockerTabContent(
     onOpenBatterySettings: () -> Unit,
     onReloadApps: () -> Unit,
     onToggleBlockedApp: (InstalledAppInfo, Boolean) -> Unit,
-    onSetExchangeMode: (ScreenExchangeMode) -> Unit
+    onSetExchangeMode: (ScreenExchangeMode) -> Unit,
+    onOpenCustomRatio: () -> Unit
 ) {
     val focusState = uiState.focusBlocker
     val allowance = focusState.allowance
@@ -1315,62 +1487,11 @@ private fun AppBlockerTabContent(
         }
 
         item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(ObsidianCard)
-                    .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(18.dp))
-                    .padding(16.dp)
-            ) {
-                Text(
-                    text = "FOCUS-TO-APP STACKING RATIO",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MutedAsh
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "1:1 Ratio means 60 mins of study earns 60 mins in your Screentime Bank. Unused time stacks across sessions so you can choose how much to spend later.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SilverText
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    ScreenExchangeMode.entries.forEach { mode ->
-                        val selected = allowance.exchangeMode == mode
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("exchange_mode_${mode.name.lowercase()}")
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (selected) PureLumen else ObsidianElevated)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (selected) PureLumen else ObsidianBorder,
-                                    shape = RoundedCornerShape(14.dp)
-                                )
-                                .clickable { onSetExchangeMode(mode) }
-                                .padding(horizontal = 10.dp, vertical = 10.dp)
-                        ) {
-                            Column {
-                                Text(
-                                    text = if (mode == ScreenExchangeMode.ONE_TO_ONE) "1:1 Ratio" else "2:1 Strict",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (selected) ObsidianVoid else PureLumen
-                                )
-                                Text(
-                                    text = if (mode == ScreenExchangeMode.ONE_TO_ONE) "60m focus → 60m" else "60m focus → 30m",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (selected) ObsidianVoid.copy(alpha = 0.8f) else SilverText
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            FocusRatioSelectorCard(
+                allowance = allowance,
+                onSelectMode = onSetExchangeMode,
+                onOpenCustomRatio = onOpenCustomRatio
+            )
         }
 
         item {
@@ -1925,4 +2046,232 @@ private fun formatMmSs(totalSeconds: Long): String {
     val mins = safe / 60L
     val secs = safe % 60L
     return String.format(Locale.US, "%02d:%02d", mins, secs)
+}
+
+@Composable
+private fun FocusRatioSelectorCard(
+    allowance: ScreenAllowanceSnapshot,
+    onSelectMode: (ScreenExchangeMode) -> Unit,
+    onOpenCustomRatio: () -> Unit
+) {
+    val presetModes = listOf(
+        ScreenExchangeMode.ONE_TO_ONE to "1:1",
+        ScreenExchangeMode.TWO_TO_ONE to "2:1",
+        ScreenExchangeMode.THREE_TO_ONE to "3:1",
+        ScreenExchangeMode.FIVE_TO_ONE to "5:1"
+    )
+    val isCustomActive = allowance.exchangeMode == ScreenExchangeMode.CUSTOM
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("focus_ratio_card")
+            .clip(RoundedCornerShape(18.dp))
+            .background(ObsidianCard)
+            .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(18.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "FOCUS-TO-APP RATIO",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedAsh
+                )
+                Text(
+                    text = allowance.ratioSummaryLabel,
+                    style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
+                    color = PureLumen
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .testTag("custom_ratio_button")
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(if (isCustomActive) PureLumen else ObsidianElevated)
+                    .border(
+                        width = 1.dp,
+                        color = if (isCustomActive) PureLumen else ObsidianBorder,
+                        shape = RoundedCornerShape(50)
+                    )
+                    .clickable(onClick = onOpenCustomRatio)
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Tune,
+                    contentDescription = "Set custom ratio",
+                    tint = if (isCustomActive) ObsidianVoid else PureLumen,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = if (isCustomActive) "Custom (${allowance.ratioShortLabel})" else "Custom",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isCustomActive) ObsidianVoid else PureLumen
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            presetModes.forEach { (mode, shortTitle) ->
+                val selected = allowance.exchangeMode == mode
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("exchange_mode_${mode.name.lowercase()}")
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) PureLumen else ObsidianElevated)
+                        .border(
+                            width = 1.dp,
+                            color = if (selected) PureLumen else ObsidianBorder,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        .clickable { onSelectMode(mode) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = shortTitle,
+                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
+                        color = if (selected) ObsidianVoid else PureLumen
+                    )
+                }
+            }
+        }
+
+        Text(
+            text = "Earn ${allowance.ratioAppUnits}m app time per ${allowance.ratioFocusUnits}m focus. Plus skip blocked apps during rest to stack the full rest time!",
+            style = MaterialTheme.typography.labelSmall,
+            color = SilverText
+        )
+    }
+}
+
+@Composable
+private fun CustomRatioDialog(
+    initialFocusUnits: Int,
+    initialAppUnits: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (focusUnits: Int, appUnits: Int) -> Unit
+) {
+    var focusText by remember { mutableStateOf(initialFocusUnits.coerceIn(1, 180).toString()) }
+    var appText by remember { mutableStateOf(initialAppUnits.coerceIn(1, initialFocusUnits.coerceAtLeast(1)).toString()) }
+
+    val parsedFocus = focusText.toIntOrNull()?.coerceIn(1, 180)
+    val parsedApp = appText.toIntOrNull()?.let { raw ->
+        if (parsedFocus != null) raw.coerceIn(1, parsedFocus) else raw.coerceIn(1, 180)
+    }
+    val isValid = parsedFocus != null && parsedApp != null && parsedApp <= parsedFocus
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = PureLumen,
+        unfocusedBorderColor = ObsidianBorder,
+        focusedTextColor = PureLumen,
+        unfocusedTextColor = PureLumen,
+        cursorColor = PureLumen
+    )
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(ObsidianElevated)
+                .border(1.dp, ObsidianBorder, RoundedCornerShape(24.dp))
+                .padding(22.dp)
+        ) {
+            Text(
+                text = "Custom Focus : App Ratio",
+                style = MaterialTheme.typography.titleLarge,
+                color = PureLumen
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Choose how many focus minutes earn how many distracting-app minutes (e.g. 50 focus : 10 app).",
+                style = MaterialTheme.typography.bodySmall,
+                color = SilverText
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = focusText,
+                    onValueChange = { input -> focusText = input.filter { it.isDigit() }.take(3) },
+                    label = { Text("Focus (min)", color = SilverText) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = fieldColors,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("custom_ratio_focus_input")
+                )
+                Text(
+                    text = ":",
+                    style = MaterialTheme.typography.headlineSmall.copy(fontFamily = MonoFontFamily),
+                    color = PureLumen
+                )
+                OutlinedTextField(
+                    value = appText,
+                    onValueChange = { input -> appText = input.filter { it.isDigit() }.take(3) },
+                    label = { Text("App (min)", color = SilverText) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = fieldColors,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("custom_ratio_app_input")
+                )
+            }
+
+            if (parsedFocus != null && parsedApp != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Preview: ${parsedFocus}m focus → ${parsedApp}m stacked app time",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                    color = PureLumen
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                MonolitePillButton(
+                    text = "Cancel",
+                    filled = false,
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f)
+                )
+                MonolitePillButton(
+                    text = "Apply Ratio",
+                    filled = isValid,
+                    onClick = {
+                        if (parsedFocus != null && parsedApp != null) {
+                            onConfirm(parsedFocus, parsedApp)
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("confirm_custom_ratio_button")
+                )
+            }
+        }
+    }
 }
