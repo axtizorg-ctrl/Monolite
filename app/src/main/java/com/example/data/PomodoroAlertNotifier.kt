@@ -11,7 +11,6 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
-import android.media.RingtoneManager
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -28,7 +27,7 @@ import kotlin.math.exp
 import kotlin.math.sin
 
 object PomodoroAlertNotifier {
-    private const val CHANNEL_ID = "monolite_timer_complete_v1"
+    internal const val CHANNEL_ID = "monolite_timer_complete_v2"
     private const val NOTIFICATION_ID = 4109
 
     fun ensureChannel(context: Context) {
@@ -36,21 +35,16 @@ object PomodoroAlertNotifier {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         if (nm.getNotificationChannel(CHANNEL_ID) != null) return
 
-        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-        val audioAttrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-
+        // Channel itself is silent because Monolite plays a single synthesized chime + haptic waveform,
+        // preventing simultaneous system ringtone + custom chime overlap.
         val channel = NotificationChannel(
             CHANNEL_ID,
             "Pomodoro Timer Alerts",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "Sound, vibration, and alert when a focus or rest timer ends."
-            setSound(soundUri, audioAttrs)
-            enableVibration(true)
-            vibrationPattern = longArrayOf(0L, 220L, 120L, 280L)
+            description = "Visual heads-up alert paired with Monolite chime & vibration when a timer ends."
+            setSound(null, null)
+            enableVibration(false)
             lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
         }
         nm.createNotificationChannel(channel)
@@ -116,7 +110,7 @@ object PomodoroAlertNotifier {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setAutoCancel(true)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setSilent(true)
             .setContentIntent(pendingIntent)
             .build()
 
@@ -205,12 +199,14 @@ object PomodoroAlertNotifier {
                     .build()
 
                 try {
-                    track.write(pcm, 0, pcm.size)
-                    track.play()
-                    Thread.sleep(durationMs.toLong() + 120L)
+                    if (track.state == AudioTrack.STATE_INITIALIZED) {
+                        track.write(pcm, 0, pcm.size)
+                        track.play()
+                        Thread.sleep(durationMs.toLong() + 120L)
+                    }
                 } finally {
                     runCatching { track.stop() }
-                    track.release()
+                    runCatching { track.release() }
                 }
             }
         }

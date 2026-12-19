@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -243,25 +244,10 @@ fun TaskChecklistCard(
                         color = PureLumen
                     )
                 }
-                if (task.excludeFromFocusCharts) {
-                    Text(
-                        text = "•",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MutedAsh
-                    )
-                    Text(
-                        text = "Activity Chart",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MutedAsh
-                    )
-                }
             }
         }
 
-        IconButton(
-            onClick = onEdit,
-            modifier = Modifier.size(40.dp)
-        ) {
+        IconButton(onClick = onEdit) {
             Icon(
                 imageVector = Icons.Outlined.Edit,
                 contentDescription = "Edit task",
@@ -269,10 +255,7 @@ fun TaskChecklistCard(
                 modifier = Modifier.size(18.dp)
             )
         }
-        IconButton(
-            onClick = onDelete,
-            modifier = Modifier.size(40.dp)
-        ) {
+        IconButton(onClick = onDelete) {
             Icon(
                 imageVector = Icons.Outlined.DeleteOutline,
                 contentDescription = "Delete task",
@@ -288,25 +271,42 @@ fun MonolitePillButton(
     text: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    filled: Boolean = false
+    filled: Boolean = false,
+    enabled: Boolean = true
 ) {
+    val containerColor = when {
+        !enabled -> ObsidianCard.copy(alpha = 0.6f)
+        filled -> PureLumen
+        else -> ObsidianCard
+    }
+    val borderColor = when {
+        !enabled -> ObsidianBorderSubtle
+        filled -> PureLumen
+        else -> ObsidianBorder
+    }
+    val contentColor = when {
+        !enabled -> MutedAsh
+        filled -> ObsidianVoid
+        else -> PureLumen
+    }
     Box(
         modifier = modifier
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(50))
-            .background(if (filled) PureLumen else ObsidianCard)
+            .background(containerColor)
             .border(
                 width = 1.dp,
-                color = if (filled) PureLumen else ObsidianBorder,
+                color = borderColor,
                 shape = RoundedCornerShape(50)
             )
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelLarge,
-            color = if (filled) ObsidianVoid else PureLumen
+            color = contentColor
         )
     }
 }

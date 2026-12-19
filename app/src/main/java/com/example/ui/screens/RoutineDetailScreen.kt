@@ -18,17 +18,23 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -101,8 +107,8 @@ fun RoutineDetailScreen(
     onRemovePhoto: (RoutineEntity) -> Unit,
     onUpdateRoutine: (RoutineEntity, String, String) -> Unit,
     onDeleteRoutine: (RoutineEntity) -> Unit,
-    onAddTask: (Long, String, Int, String, Boolean) -> Unit,
-    onUpdateTask: (TaskEntity, String, Int, String, Boolean) -> Unit,
+    onAddTask: (Long, String, Int, String) -> Unit,
+    onUpdateTask: (TaskEntity, String, Int, String) -> Unit,
     onToggleTask: (TaskEntity) -> Unit,
     onDeleteTask: (Long) -> Unit,
     modifier: Modifier = Modifier
@@ -208,32 +214,34 @@ fun RoutineDetailScreen(
         ) { tab ->
             when (tab) {
                 RoutineDetailTab.RING -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 24.dp, vertical = 12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        LuminousProgressRing(
-                            tasks = routineProgress.tasks,
-                            earnedXp = routineProgress.earnedXp,
-                            totalXp = routineProgress.totalXp,
-                            completedTasksCount = routineProgress.completedCount,
-                            totalTasksCount = routineProgress.tasks.size,
-                            ringSize = 290.dp,
-                            ringStrokeWidth = 16.dp,
-                            showPhoto = true,
-                            photoPath = routine.photoPath,
-                            defaultArtKey = routine.defaultArtKey,
-                            onPhotoClick = {
-                                photoPickerLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
-                            },
-                            animationTriggerKey = tab
-                        )
+                    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                        val adaptiveRingSize = minOf(maxWidth - 48.dp, 290.dp).coerceAtLeast(180.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 24.dp, vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            LuminousProgressRing(
+                                tasks = routineProgress.tasks,
+                                earnedXp = routineProgress.earnedXp,
+                                totalXp = routineProgress.totalXp,
+                                completedTasksCount = routineProgress.completedCount,
+                                totalTasksCount = routineProgress.tasks.size,
+                                ringSize = adaptiveRingSize,
+                                ringStrokeWidth = 15.dp,
+                                showPhoto = true,
+                                photoPath = routine.photoPath,
+                                defaultArtKey = routine.defaultArtKey,
+                                onPhotoClick = {
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                },
+                                animationTriggerKey = tab
+                            )
 
                         if (routine.photoPath != null) {
                             Spacer(modifier = Modifier.height(6.dp))
@@ -280,6 +288,7 @@ fun RoutineDetailScreen(
                             onClick = { activeTab = RoutineDetailTab.TASKS },
                             modifier = Modifier.testTag("switch_to_tasks_pill")
                         )
+                    }
                     }
                 }
 
@@ -389,6 +398,7 @@ fun RoutineDetailScreen(
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
                                 .padding(end = 20.dp, bottom = 16.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("add_routine_task_button")
                                 .clip(RoundedCornerShape(50))
                                 .background(PureLumen)
@@ -420,7 +430,11 @@ fun RoutineDetailScreen(
                 .fillMaxWidth()
                 .background(ObsidianSurface.copy(alpha = 0.96f))
                 .border(1.dp, ObsidianBorderSubtle)
-                .windowInsetsPadding(WindowInsets.navigationBars)
+                .windowInsetsPadding(
+                    WindowInsets.navigationBars.union(
+                        WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)
+                    )
+                )
                 .padding(horizontal = 20.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center
         ) {
@@ -460,8 +474,8 @@ fun RoutineDetailScreen(
         TaskEditorDialog(
             showScheduledTime = true,
             onDismiss = { showAddTaskDialog = false },
-            onConfirm = { title, xp, scheduledTime, excludeFromFocus ->
-                onAddTask(routine.id, title, xp, scheduledTime, excludeFromFocus)
+            onConfirm = { title, xp, scheduledTime ->
+                onAddTask(routine.id, title, xp, scheduledTime)
                 showAddTaskDialog = false
             }
         )
@@ -472,8 +486,8 @@ fun RoutineDetailScreen(
             existingTask = task,
             showScheduledTime = true,
             onDismiss = { editingTask = null },
-            onConfirm = { title, xp, scheduledTime, excludeFromFocus ->
-                onUpdateTask(task, title, xp, scheduledTime, excludeFromFocus)
+            onConfirm = { title, xp, scheduledTime ->
+                onUpdateTask(task, title, xp, scheduledTime)
                 editingTask = null
             }
         )
@@ -545,10 +559,11 @@ private fun RoutineSwitcherItem(
 ) {
     Row(
         modifier = modifier
-            .height(44.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(50))
             .background(if (selected) PureLumen else ObsidianCard)
-            .clickable(onClick = onClick),
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {

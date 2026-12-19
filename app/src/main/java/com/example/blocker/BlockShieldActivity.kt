@@ -16,13 +16,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -73,10 +79,12 @@ class BlockShieldActivity : ComponentActivity() {
         const val EXTRA_BLOCKED_APP_NAME = "extra_blocked_app_name"
         const val EXTRA_BLOCKED_PACKAGE = "extra_blocked_package"
         const val EXTRA_OPEN_FOCUS = "extra_open_focus"
+        const val EXTRA_IS_WEBSITE = "extra_is_website"
     }
 
     private var blockedAppNameState by mutableStateOf("This App")
     private var blockedPackageState by mutableStateOf<String?>(null)
+    private var isWebsiteState by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,6 +95,7 @@ class BlockShieldActivity : ComponentActivity() {
 
         blockedAppNameState = intent.getStringExtra(EXTRA_BLOCKED_APP_NAME) ?: "This App"
         blockedPackageState = intent.getStringExtra(EXTRA_BLOCKED_PACKAGE)
+        isWebsiteState = intent.getBooleanExtra(EXTRA_IS_WEBSITE, false)
         val allowanceStore = ScreenAllowanceStore.getInstance(this)
         allowanceStore.refreshState()
         syncPomodoroAndAllowance(allowanceStore)
@@ -96,25 +105,24 @@ class BlockShieldActivity : ComponentActivity() {
             val blockedAppName = blockedAppNameState
             val bankedSeconds = allowance.bankedVaultSeconds.coerceAtLeast(0L)
             val bankedMins = (bankedSeconds / 60L).toInt()
+            val hasRemainderSeconds = (bankedSeconds % 60L) > 0L
 
-            var selectedSpendMins by remember(bankedMins) {
-                mutableIntStateOf(if (bankedMins > 0) bankedMins.coerceAtMost(5) else 0)
-            }
             var selectedSpendSecs by remember(bankedSeconds) {
-                mutableLongStateOf(if (bankedMins == 0 && bankedSeconds > 0L) bankedSeconds else 0L)
-            }
-
-            LaunchedEffect(bankedMins) {
-                selectedSpendMins = if (bankedMins > 0) {
-                    selectedSpendMins.takeIf { it in 1..bankedMins } ?: bankedMins.coerceAtMost(5)
-                } else {
-                    0
-                }
+                mutableLongStateOf(
+                    when {
+                        bankedSeconds <= 0L -> 0L
+                        bankedMins > 0 -> (bankedMins.coerceAtMost(5) * 60L).coerceAtMost(bankedSeconds)
+                        else -> bankedSeconds
+                    }
+                )
             }
 
             LaunchedEffect(bankedSeconds) {
-                if (bankedMins == 0 && bankedSeconds > 0L) {
-                    selectedSpendSecs = selectedSpendSecs.takeIf { it in 1L..bankedSeconds } ?: bankedSeconds
+                selectedSpendSecs = when {
+                    bankedSeconds <= 0L -> 0L
+                    selectedSpendSecs in 1L..bankedSeconds -> selectedSpendSecs
+                    bankedMins > 0 -> (bankedMins.coerceAtMost(5) * 60L).coerceAtMost(bankedSeconds)
+                    else -> bankedSeconds
                 }
             }
 
@@ -133,7 +141,8 @@ class BlockShieldActivity : ComponentActivity() {
                         modifier = Modifier
                             .fillMaxWidth()
                             .widthIn(max = 460.dp)
-                            .systemBarsPadding()
+                            .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
+                            .imePadding()
                             .verticalScroll(rememberScrollState())
                             .padding(horizontal = 24.dp, vertical = 20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -158,7 +167,7 @@ class BlockShieldActivity : ComponentActivity() {
                         Spacer(modifier = Modifier.height(18.dp))
 
                         Text(
-                            text = "ASCENT GATE SHIELD",
+                            text = if (isWebsiteState) "WEBSITE SHIELD" else "ASCENT GATE SHIELD",
                             style = MaterialTheme.typography.labelSmall,
                             color = MutedAsh
                         )
@@ -209,26 +218,40 @@ class BlockShieldActivity : ComponentActivity() {
                                         color = SilverText
                                     )
 
-                                    val quickOptions = remember(bankedMins) {
-                                        if (bankedMins <= 4) {
-                                            (1..bankedMins).toList()
+                                    val quickOptionsSecs = remember(bankedSeconds) {
+                                        val presets = if (bankedMins <= 4 && !hasRemainderSeconds) {
+                                            (1..bankedMins).map { it * 60L }
                                         } else {
-                                            (listOf(1, 5, 10, 15, 30)
-                                                .filter { it < bankedMins }
-                                                .takeLast(3) + bankedMins).distinct()
+                                            listOf(1, 5, 10, 15, 30)
+                                                .map { it * 60L }
+                                                .filter { it < bankedSeconds }
+                                                .takeLast(3) + bankedSeconds
                                         }
+                                        presets.distinct()
                                     }
 
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        quickOptions.forEach { mins ->
-                                            val sel = selectedSpendMins == mins
+                                        quickOptionsSecs.forEach { optionSecs ->
+                                            val sel = selectedSpendSecs == optionSecs
+                                            val isAll = optionSecs == bankedSeconds
+                                            val chipLabel = when {
+                                                isAll && hasRemainderSeconds -> "All (${formatCompactDuration(bankedSeconds)})"
+                                                isAll && bankedMins > 4 -> "All (${bankedMins}m)"
+                                                else -> "${(optionSecs / 60L).toInt()}m"
+                                            }
+                                            val chipTag = if (isAll && hasRemainderSeconds) {
+                                                "shield_quick_all"
+                                            } else {
+                                                "shield_quick_min_${(optionSecs / 60L).toInt()}"
+                                            }
                                             Box(
                                                 modifier = Modifier
                                                     .weight(1f)
-                                                    .testTag("shield_quick_min_$mins")
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag(chipTag)
                                                     .clip(RoundedCornerShape(12.dp))
                                                     .background(if (sel) PureLumen else ObsidianCard)
                                                     .border(
@@ -236,23 +259,27 @@ class BlockShieldActivity : ComponentActivity() {
                                                         color = if (sel) PureLumen else ObsidianBorder,
                                                         shape = RoundedCornerShape(12.dp)
                                                     )
-                                                    .clickable { selectedSpendMins = mins }
-                                                    .padding(vertical = 10.dp),
+                                                    .clickable { selectedSpendSecs = optionSecs }
+                                                    .padding(horizontal = 6.dp, vertical = 10.dp),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Text(
-                                                    text = if (mins == bankedMins && bankedMins > 4) "All (${mins}m)" else "${mins}m",
+                                                    text = chipLabel,
                                                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
-                                                    color = if (sel) ObsidianVoid else PureLumen
+                                                    color = if (sel) ObsidianVoid else PureLumen,
+                                                    maxLines = 1
                                                 )
                                             }
                                         }
                                     }
 
                                     if (bankedMins > 1) {
+                                        val sliderMinutes = (selectedSpendSecs / 60L).toInt().coerceIn(1, bankedMins)
                                         Slider(
-                                            value = selectedSpendMins.coerceIn(1, bankedMins).toFloat(),
-                                            onValueChange = { selectedSpendMins = it.roundToInt().coerceIn(1, bankedMins) },
+                                            value = sliderMinutes.toFloat(),
+                                            onValueChange = {
+                                                selectedSpendSecs = (it.roundToInt().coerceIn(1, bankedMins)) * 60L
+                                            },
                                             valueRange = 1f..bankedMins.toFloat(),
                                             colors = SliderDefaults.colors(
                                                 thumbColor = PureLumen,
@@ -263,26 +290,27 @@ class BlockShieldActivity : ComponentActivity() {
                                         )
                                     }
 
-                                    val activeChoiceMins = selectedSpendMins.coerceIn(1, bankedMins)
-                                    val remainingAfter = (bankedMins - activeChoiceMins).coerceAtLeast(0)
+                                    val safeSpendSecs = selectedSpendSecs.coerceIn(1L, bankedSeconds)
+                                    val remainingAfterSecs = (bankedSeconds - safeSpendSecs).coerceAtLeast(0L)
                                     Text(
-                                        text = "Spending ${activeChoiceMins}m • ${remainingAfter}m stays stacked",
+                                        text = "Spending ${formatCompactDuration(safeSpendSecs)} • ${formatCompactDuration(remainingAfterSecs)} stays stacked",
                                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                                         color = MutedAsh
                                     )
 
                                     MonolitePillButton(
-                                        text = "Spend ${activeChoiceMins}m on $blockedAppName",
+                                        text = "Spend ${formatCompactDuration(safeSpendSecs)} on $blockedAppName",
                                         filled = true,
                                         onClick = {
-                                            val secsToSpend = if (activeChoiceMins >= bankedMins) {
-                                                bankedSeconds
-                                            } else {
-                                                activeChoiceMins * 60L
-                                            }
-                                            val spent = allowanceStore.spendFromBank(secsToSpend)
+                                            val spent = allowanceStore.spendFromBank(safeSpendSecs)
                                             if (spent > 0L) {
-                                                MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
+                                                if (isWebsiteState) {
+                                                    blockedPackageState?.let { allowanceStore.recordBlockedWebsiteAccess(it) }
+                                                    MonoliteBlockerService.clearShieldCooldown()
+                                                    MonoliteDnsVpnService.refreshRulesIfRunning(this@BlockShieldActivity)
+                                                } else {
+                                                    MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
+                                                }
                                             }
                                             finish()
                                         },
@@ -311,6 +339,7 @@ class BlockShieldActivity : ComponentActivity() {
                                                 Box(
                                                     modifier = Modifier
                                                         .weight(1f)
+                                                        .heightIn(min = 48.dp)
                                                         .clip(RoundedCornerShape(12.dp))
                                                         .background(if (sel) PureLumen else ObsidianCard)
                                                         .border(
@@ -319,7 +348,7 @@ class BlockShieldActivity : ComponentActivity() {
                                                             shape = RoundedCornerShape(12.dp)
                                                         )
                                                         .clickable { selectedSpendSecs = secs }
-                                                        .padding(vertical = 10.dp),
+                                                        .padding(horizontal = 6.dp, vertical = 10.dp),
                                                     contentAlignment = Alignment.Center
                                                 ) {
                                                     Text(
@@ -352,7 +381,13 @@ class BlockShieldActivity : ComponentActivity() {
                                         onClick = {
                                             val spent = allowanceStore.spendFromBank(chosenSecs)
                                             if (spent > 0L) {
-                                                MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
+                                                if (isWebsiteState) {
+                                                    blockedPackageState?.let { allowanceStore.recordBlockedWebsiteAccess(it) }
+                                                    MonoliteBlockerService.clearShieldCooldown()
+                                                    MonoliteDnsVpnService.refreshRulesIfRunning(this@BlockShieldActivity)
+                                                } else {
+                                                    MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
+                                                }
                                             }
                                             finish()
                                         },
@@ -423,6 +458,7 @@ class BlockShieldActivity : ComponentActivity() {
         setIntent(intent)
         blockedAppNameState = intent.getStringExtra(EXTRA_BLOCKED_APP_NAME) ?: "This App"
         blockedPackageState = intent.getStringExtra(EXTRA_BLOCKED_PACKAGE)
+        isWebsiteState = intent.getBooleanExtra(EXTRA_IS_WEBSITE, false)
         val store = ScreenAllowanceStore.getInstance(this)
         store.refreshState()
         syncPomodoroAndAllowance(store)
@@ -447,7 +483,12 @@ class BlockShieldActivity : ComponentActivity() {
             PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@BlockShieldActivity)
             allowanceStore.refreshState()
             if (allowanceStore.canOpenBlockedAppNow()) {
-                MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
+                if (isWebsiteState) {
+                    blockedPackageState?.let { allowanceStore.recordBlockedWebsiteAccess(it) }
+                    MonoliteBlockerService.clearShieldCooldown()
+                } else {
+                    MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
+                }
                 finish()
             }
         }

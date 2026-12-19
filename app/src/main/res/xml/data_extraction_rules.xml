@@ -1,19 +1,21 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
--->
+<?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <include domain="database" path="." />
+        <include domain="file" path="routine_photos" />
+        <include domain="sharedpref" path="monolite_prefs.xml" />
+        <include domain="sharedpref" path="monolite_allowance_prefs.xml" />
+        <include domain="sharedpref" path="monolite_noise_prefs.xml" />
+        <exclude domain="sharedpref" path="monolite_pomodoro_prefs.xml" />
+        <exclude domain="sharedpref" path="monolite_habit_timer_prefs.xml" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <include domain="database" path="." />
+        <include domain="file" path="routine_photos" />
+        <include domain="sharedpref" path="monolite_prefs.xml" />
+        <include domain="sharedpref" path="monolite_allowance_prefs.xml" />
+        <include domain="sharedpref" path="monolite_noise_prefs.xml" />
+        <exclude domain="sharedpref" path="monolite_pomodoro_prefs.xml" />
+        <exclude domain="sharedpref" path="monolite_habit_timer_prefs.xml" />
     </device-transfer>
-    -->
 </data-extraction-rules>

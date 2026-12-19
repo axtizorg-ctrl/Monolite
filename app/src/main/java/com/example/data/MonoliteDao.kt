@@ -182,5 +182,117 @@ interface MonoliteDao {
 
     @Query("DELETE FROM pomodoro_presets WHERE id = :id AND isDefault = 0")
     suspend fun deleteCustomPomodoroPreset(id: Long)
+
+    // --- Task Archives & Full Historical Queries ---
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTaskArchives(items: List<TaskArchiveEntity>)
+
+    @Query("SELECT * FROM task_archives WHERE weekKey = :weekKey ORDER BY archivedAt DESC")
+    fun observeTaskArchives(weekKey: String): Flow<List<TaskArchiveEntity>>
+
+    @Query("SELECT * FROM task_archives WHERE dateKey = :dateKey ORDER BY archivedAt DESC")
+    suspend fun getTaskArchivesByDate(dateKey: String): List<TaskArchiveEntity>
+
+    @Query("SELECT * FROM weekly_day_records ORDER BY dateKey ASC")
+    suspend fun getAllWeeklyRecordsOnce(): List<WeeklyDayRecordEntity>
+
+    @Query("SELECT * FROM weekly_day_records ORDER BY dateKey ASC")
+    fun observeAllWeeklyRecords(): Flow<List<WeeklyDayRecordEntity>>
+
+    @Query("SELECT * FROM daily_evaluations ORDER BY dateKey ASC")
+    suspend fun getAllEvaluationsOnce(): List<DailyEvaluationEntity>
+
+    // --- Dedicated Habits System ---
+
+    @Query("SELECT * FROM habits WHERE isDeleted = 0 ORDER BY isArchived ASC, isPaused ASC, createdAt ASC")
+    fun observeAllNonDeletedHabits(): Flow<List<HabitEntity>>
+
+    @Query("SELECT * FROM habits ORDER BY createdAt ASC")
+    fun observeAllHabitsIncludingDeleted(): Flow<List<HabitEntity>>
+
+    @Query("SELECT * FROM habits WHERE isDeleted = 0")
+    suspend fun getNonDeletedHabitsOnce(): List<HabitEntity>
+
+    @Query("SELECT * FROM habits WHERE id = :habitId LIMIT 1")
+    suspend fun getHabitById(habitId: Long): HabitEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertHabit(habit: HabitEntity): Long
+
+    @Update
+    suspend fun updateHabit(habit: HabitEntity)
+
+    @Query("SELECT * FROM habit_occurrences ORDER BY dateKey ASC")
+    fun observeAllHabitOccurrences(): Flow<List<HabitOccurrenceEntity>>
+
+    @Query("SELECT * FROM habit_occurrences WHERE habitId = :habitId ORDER BY dateKey ASC")
+    fun observeHabitOccurrencesForHabit(habitId: Long): Flow<List<HabitOccurrenceEntity>>
+
+    @Query("SELECT * FROM habit_occurrences WHERE habitId = :habitId AND dateKey = :dateKey LIMIT 1")
+    suspend fun getHabitOccurrence(habitId: Long, dateKey: String): HabitOccurrenceEntity?
+
+    @Query("SELECT * FROM habit_occurrences WHERE habitId = :habitId ORDER BY dateKey ASC")
+    suspend fun getHabitOccurrencesOnce(habitId: Long): List<HabitOccurrenceEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertHabitOccurrence(occurrence: HabitOccurrenceEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertHabitProgressEntry(entry: HabitProgressEntryEntity): Long
+
+    @Query("SELECT COALESCE(SUM(deltaValue), 0.0) FROM habit_progress_entries WHERE habitId = :habitId AND dateKey = :dateKey")
+    suspend fun sumHabitProgressEntriesForDate(habitId: Long, dateKey: String): Double
+
+    @Query("DELETE FROM habit_progress_entries WHERE habitId = :habitId AND dateKey = :dateKey")
+    suspend fun deleteHabitProgressEntriesForDate(habitId: Long, dateKey: String)
+
+    @Query("SELECT * FROM habit_progress_entries WHERE habitId = :habitId ORDER BY loggedAt DESC LIMIT 100")
+    fun observeHabitProgressEntries(habitId: Long): Flow<List<HabitProgressEntryEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertHabitTimeSession(session: HabitTimeSessionEntity): Long
+
+    @Query("SELECT COALESCE(SUM(durationSeconds), 0) FROM habit_time_sessions WHERE habitId = :habitId AND dateKey = :dateKey")
+    suspend fun sumHabitTimeSessionsForDate(habitId: Long, dateKey: String): Long
+
+    @Query("SELECT * FROM habit_time_sessions WHERE habitId = :habitId ORDER BY endedAt DESC LIMIT 100")
+    fun observeHabitTimeSessions(habitId: Long): Flow<List<HabitTimeSessionEntity>>
+
+    @Query("SELECT COUNT(*) FROM habit_occurrences WHERE habitId = :habitId AND (actualValue > 0.0 OR earnedXp > 0 OR isCompleted = 1)")
+    suspend fun countLoggedHabitDays(habitId: Long): Int
+
+    // --- Website Blocker Domains ---
+
+    @Query("SELECT * FROM blocked_domains ORDER BY addedAt DESC")
+    fun observeBlockedDomains(): Flow<List<BlockedDomainEntity>>
+
+    @Query("SELECT * FROM blocked_domains WHERE isEnabled = 1")
+    suspend fun getEnabledBlockedDomainsOnce(): List<BlockedDomainEntity>
+
+    @Query("SELECT * FROM blocked_domains WHERE domain = :domain LIMIT 1")
+    suspend fun getBlockedDomainByName(domain: String): BlockedDomainEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertBlockedDomain(domain: BlockedDomainEntity)
+
+    @Query("DELETE FROM blocked_domains WHERE domain = :domain")
+    suspend fun deleteBlockedDomain(domain: String)
+
+    // --- Habit Pause Intervals ---
+
+    @Query("SELECT * FROM habit_pause_intervals ORDER BY habitId ASC, pausedStartDateKey ASC, id ASC")
+    fun observeAllHabitPauseIntervals(): Flow<List<HabitPauseIntervalEntity>>
+
+    @Query("SELECT * FROM habit_pause_intervals WHERE habitId = :habitId ORDER BY pausedStartDateKey ASC, id ASC")
+    suspend fun getHabitPauseIntervalsOnce(habitId: Long): List<HabitPauseIntervalEntity>
+
+    @Query("SELECT * FROM habit_pause_intervals WHERE habitId = :habitId AND resumedDateKey IS NULL ORDER BY id DESC LIMIT 1")
+    suspend fun getOpenPauseIntervalForHabit(habitId: Long): HabitPauseIntervalEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertHabitPauseInterval(interval: HabitPauseIntervalEntity): Long
 }
+
+
 

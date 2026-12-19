@@ -2,6 +2,7 @@
     <string name="app_name">Monolite</string>
     <string name="nav_routines">Routines</string>
     <string name="nav_tasks">Tasks</string>
+    <string name="nav_habits">Habits</string>
     <string name="nav_focus">Focus</string>
     <string name="nav_money">Money</string>
     <string name="nav_bottle">Bottle</string>

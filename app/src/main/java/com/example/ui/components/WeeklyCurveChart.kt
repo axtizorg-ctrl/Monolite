@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -51,8 +52,10 @@ fun WeeklyXpSmoothCurveChart(
     val safeDays = if (days.size == 7) days else defaultWeeklyDays()
 
     val defaultSelected = safeDays.indexOfFirst { it.isToday }.takeIf { it >= 0 } ?: 0
-    var selectedIdx by rememberSaveable { mutableIntStateOf(defaultSelected) }
-    val selectedDay = safeDays.getOrElse(selectedIdx) { safeDays.first() }
+    val dayRolloverKey = safeDays.indexOfFirst { it.isToday }
+    var selectedIdx by rememberSaveable(dayRolloverKey) { mutableIntStateOf(defaultSelected) }
+    val safeSelectedIdx = selectedIdx.coerceIn(0, safeDays.lastIndex)
+    val selectedDay = safeDays[safeSelectedIdx]
 
     val maxXp = (safeDays.maxOfOrNull { it.xpGained } ?: 0).coerceAtLeast(100)
     val animProgress by animateFloatAsState(
@@ -182,7 +185,7 @@ fun WeeklyXpSmoothCurveChart(
 
             // Day data nodes along curve
             points.forEachIndexed { idx, pt ->
-                val isSelected = idx == selectedIdx
+                val isSelected = idx == safeSelectedIdx
                 val isToday = safeDays[idx].isToday
                 if (isSelected) {
                     drawCircle(
@@ -207,15 +210,16 @@ fun WeeklyXpSmoothCurveChart(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Interactive Day Selector Row (Sun .. Sat)
+        // Interactive Day Selector Row (Mon .. Sun)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             safeDays.forEachIndexed { idx, day ->
-                val isSelected = idx == selectedIdx
+                val isSelected = idx == safeSelectedIdx
                 Column(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(10.dp))
                         .background(if (isSelected) PureLumen else Color.Transparent)
                         .clickable { selectedIdx = idx }
@@ -245,8 +249,10 @@ fun WeeklyFocusHoursSmoothCurveChart(
 ) {
     val safeDays = if (days.size == 7) days else defaultWeeklyDays()
     val defaultSelected = safeDays.indexOfFirst { it.isToday }.takeIf { it >= 0 } ?: 0
-    var selectedIdx by rememberSaveable { mutableIntStateOf(defaultSelected) }
-    val selectedDay = safeDays.getOrElse(selectedIdx) { safeDays.first() }
+    val dayRolloverKey = safeDays.indexOfFirst { it.isToday }
+    var selectedIdx by rememberSaveable(dayRolloverKey) { mutableIntStateOf(defaultSelected) }
+    val safeSelectedIdx = selectedIdx.coerceIn(0, safeDays.lastIndex)
+    val selectedDay = safeDays[safeSelectedIdx]
 
     val maxFocusSeconds = (safeDays.maxOfOrNull { it.focusSeconds } ?: 0L).coerceAtLeast(3600L)
     val animProgress by animateFloatAsState(
@@ -291,7 +297,7 @@ fun WeeklyFocusHoursSmoothCurveChart(
         SmoothCurveCanvas(
             values = safeDays.map { it.focusSeconds.toFloat() / maxFocusSeconds.toFloat() },
             todayFlags = safeDays.map { it.isToday },
-            selectedIdx = selectedIdx,
+            selectedIdx = safeSelectedIdx,
             animProgress = animProgress
         )
 
@@ -302,9 +308,10 @@ fun WeeklyFocusHoursSmoothCurveChart(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             safeDays.forEachIndexed { idx, day ->
-                val isSelected = idx == selectedIdx
+                val isSelected = idx == safeSelectedIdx
                 Column(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(10.dp))
                         .background(if (isSelected) PureLumen else Color.Transparent)
                         .clickable { selectedIdx = idx }
@@ -327,21 +334,222 @@ fun WeeklyFocusHoursSmoothCurveChart(
     }
 }
 
+data class HabitAnalyticsPoint(
+    val label: String,
+    val actualValue: Double,
+    val expectedValue: Double,
+    val earnedXp: Int,
+    val maxXp: Int,
+    val isCurrent: Boolean = false
+)
+
 @Composable
-fun WeeklyPersonalActivityChart(
-    days: List<WeeklyDayUi>,
+fun HabitExpectedVsActualChart(
+    points: List<HabitAnalyticsPoint>,
+    isTimeHabit: Boolean,
+    unitLabel: String,
     modifier: Modifier = Modifier
 ) {
-    val safeDays = if (days.size == 7) days else defaultWeeklyDays()
-    val defaultSelected = safeDays.indexOfFirst { it.isToday }.takeIf { it >= 0 } ?: 0
-    var selectedIdx by rememberSaveable { mutableIntStateOf(defaultSelected) }
-    val selectedDay = safeDays.getOrElse(selectedIdx) { safeDays.first() }
-
-    val maxPersonalTasks = (safeDays.maxOfOrNull { it.personalTasksCompleted } ?: 0).coerceAtLeast(3)
+    val safePoints = if (points.isNotEmpty()) points else listOf(
+        HabitAnalyticsPoint("Today", 0.0, 1.0, 0, 10, true)
+    )
+    var selectedIdx by rememberSaveable(safePoints.size) {
+        mutableIntStateOf((safePoints.indexOfFirst { it.isCurrent }.takeIf { it >= 0 } ?: safePoints.lastIndex).coerceAtLeast(0))
+    }
+    val safeIdx = selectedIdx.coerceIn(0, safePoints.lastIndex)
+    val selected = safePoints[safeIdx]
+    val maxVal = safePoints.maxOf { maxOf(it.actualValue, it.expectedValue) }.coerceAtLeast(1.0)
     val animProgress by animateFloatAsState(
         targetValue = 1f,
-        animationSpec = tween(durationMillis = 850, easing = FastOutSlowInEasing),
-        label = "personal_activity_curve_reveal"
+        animationSpec = tween(durationMillis = 750, easing = FastOutSlowInEasing),
+        label = "habit_expected_actual_reveal"
+    )
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(ObsidianVoid)
+                .border(1.dp, ObsidianBorder, RoundedCornerShape(14.dp))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (selected.isCurrent) "${selected.label.uppercase()} • CURRENT" else selected.label.uppercase(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedAsh
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                val actualTxt = formatHabitMetricValue(selected.actualValue, isTimeHabit, unitLabel)
+                val targetTxt = formatHabitMetricValue(selected.expectedValue, isTimeHabit, unitLabel)
+                Text(
+                    text = "Actual: $actualTxt  •  Target: $targetTxt",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = SilverText
+                )
+            }
+            val pct = if (selected.expectedValue > 0.0) {
+                ((selected.actualValue / selected.expectedValue) * 100.0).toInt().coerceIn(0, 999)
+            } else 0
+            Text(
+                text = "$pct%",
+                style = MaterialTheme.typography.titleLarge.copy(fontFamily = MonoFontFamily),
+                color = PureLumen
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(156.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+            val padX = 16.dp.toPx()
+            val padTop = 16.dp.toPx()
+            val padBottom = 16.dp.toPx()
+            val usableW = (w - padX * 2f).coerceAtLeast(1f)
+            val usableH = (h - padTop - padBottom).coerceAtLeast(1f)
+            val count = safePoints.size
+
+            val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
+            listOf(0.25f, 0.5f, 0.75f, 1f).forEach { frac ->
+                val y = padTop + usableH * (1f - frac)
+                drawLine(
+                    color = Color(0xFF23232E),
+                    start = Offset(padX, y),
+                    end = Offset(w - padX, y),
+                    strokeWidth = 1.dp.toPx(),
+                    pathEffect = if (frac < 1f) dash else null
+                )
+            }
+
+            fun xFor(idx: Int): Float {
+                return if (count <= 1) padX + usableW / 2f else padX + usableW * (idx.toFloat() / (count - 1).toFloat())
+            }
+
+            val expectedPts = safePoints.mapIndexed { idx, p ->
+                val norm = (p.expectedValue / maxVal).toFloat().coerceIn(0f, 1f)
+                Offset(xFor(idx), padTop + usableH * (1f - norm))
+            }
+            val actualPts = safePoints.mapIndexed { idx, p ->
+                val norm = (p.actualValue / maxVal).toFloat().coerceIn(0f, 1f) * animProgress
+                Offset(xFor(idx), padTop + usableH * (1f - norm))
+            }
+
+            if (expectedPts.size >= 2) {
+                val expectedPath = Path().apply {
+                    moveTo(expectedPts.first().x, expectedPts.first().y)
+                    for (i in 1 until expectedPts.size) {
+                        lineTo(expectedPts[i].x, expectedPts[i].y)
+                    }
+                }
+                drawPath(
+                    path = expectedPath,
+                    color = SilverText.copy(alpha = 0.45f),
+                    style = Stroke(width = 1.6.dp.toPx(), pathEffect = dash, cap = StrokeCap.Round)
+                )
+            }
+
+            if (actualPts.size >= 2) {
+                val curvePath = Path().apply {
+                    moveTo(actualPts[0].x, actualPts[0].y)
+                    for (i in 0 until actualPts.lastIndex) {
+                        val p0 = actualPts[i]
+                        val p1 = actualPts[i + 1]
+                        val midX = (p0.x + p1.x) / 2f
+                        cubicTo(midX, p0.y, midX, p1.y, p1.x, p1.y)
+                    }
+                }
+                val fillPath = Path().apply {
+                    addPath(curvePath)
+                    lineTo(actualPts.last().x, padTop + usableH)
+                    lineTo(actualPts.first().x, padTop + usableH)
+                    close()
+                }
+                drawPath(
+                    path = fillPath,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(PureLumen.copy(alpha = 0.24f), PureLumen.copy(alpha = 0.05f), Color.Transparent),
+                        startY = padTop,
+                        endY = padTop + usableH
+                    )
+                )
+                drawPath(
+                    path = curvePath,
+                    color = PureLumen,
+                    style = Stroke(width = 2.5.dp.toPx(), cap = StrokeCap.Round)
+                )
+            }
+
+            actualPts.forEachIndexed { idx, pt ->
+                val isSel = idx == safeIdx
+                if (isSel) {
+                    drawCircle(color = PureLumen.copy(alpha = 0.22f), radius = 10.dp.toPx(), center = pt)
+                }
+                drawCircle(color = ObsidianCard, radius = if (isSel) 5.dp.toPx() else 3.5.dp.toPx(), center = pt)
+                drawCircle(
+                    color = PureLumen,
+                    radius = if (isSel) 5.dp.toPx() else 3.5.dp.toPx(),
+                    center = pt,
+                    style = Stroke(width = if (isSel) 2.4.dp.toPx() else 1.5.dp.toPx())
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            safePoints.forEachIndexed { idx, pt ->
+                val isSel = idx == safeIdx
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isSel) PureLumen else Color.Transparent)
+                        .clickable { selectedIdx = idx }
+                        .padding(horizontal = 2.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = pt.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isSel) ObsidianVoid else if (pt.isCurrent) PureLumen else MutedAsh,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun HabitXpTrendChart(
+    points: List<HabitAnalyticsPoint>,
+    modifier: Modifier = Modifier
+) {
+    val safePoints = if (points.isNotEmpty()) points else listOf(
+        HabitAnalyticsPoint("Today", 0.0, 1.0, 0, 10, true)
+    )
+    var selectedIdx by rememberSaveable(safePoints.size) {
+        mutableIntStateOf((safePoints.indexOfFirst { it.isCurrent }.takeIf { it >= 0 } ?: safePoints.lastIndex).coerceAtLeast(0))
+    }
+    val safeIdx = selectedIdx.coerceIn(0, safePoints.lastIndex)
+    val selected = safePoints[safeIdx]
+    val maxXp = safePoints.maxOf { maxOf(it.earnedXp, it.maxXp) }.coerceAtLeast(10)
+    val animProgress by animateFloatAsState(
+        targetValue = 1f,
+        animationSpec = tween(durationMillis = 750, easing = FastOutSlowInEasing),
+        label = "habit_xp_curve_reveal"
     )
 
     Column(modifier = modifier.fillMaxWidth()) {
@@ -357,30 +565,36 @@ fun WeeklyPersonalActivityChart(
         ) {
             Column {
                 Text(
-                    text = if (selectedDay.isToday) "${selectedDay.shortLabel.uppercase()} • TODAY" else selectedDay.shortLabel.uppercase(),
+                    text = if (selected.isCurrent) "${selected.label.uppercase()} • HABIT XP" else "${selected.label.uppercase()} • HABIT XP",
                     style = MaterialTheme.typography.labelSmall,
                     color = MutedAsh
                 )
-                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "${selectedDay.personalTasksCompleted} standalone activities",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "Separate from XP Bottle",
+                    style = MaterialTheme.typography.bodySmall,
                     color = SilverText
                 )
             }
             Text(
-                text = "+${selectedDay.personalXpGained} XP",
+                text = "+${selected.earnedXp} H-XP",
                 style = MaterialTheme.typography.titleLarge.copy(fontFamily = MonoFontFamily),
                 color = PureLumen
             )
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
+
+        val paddedValues = if (safePoints.size == 7) {
+            safePoints.map { it.earnedXp.toFloat() / maxXp.toFloat() }
+        } else {
+            val resampled = safePoints.map { it.earnedXp.toFloat() / maxXp.toFloat() }
+            if (resampled.size < 2) listOf(0f, resampled.firstOrNull() ?: 0f) else resampled
+        }
 
         SmoothCurveCanvas(
-            values = safeDays.map { it.personalTasksCompleted.toFloat() / maxPersonalTasks.toFloat() },
-            todayFlags = safeDays.map { it.isToday },
-            selectedIdx = selectedIdx,
+            values = paddedValues,
+            todayFlags = safePoints.map { it.isCurrent },
+            selectedIdx = safeIdx.coerceIn(0, paddedValues.lastIndex),
             animProgress = animProgress
         )
 
@@ -390,29 +604,45 @@ fun WeeklyPersonalActivityChart(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            safeDays.forEachIndexed { idx, day ->
-                val isSelected = idx == selectedIdx
+            safePoints.forEachIndexed { idx, pt ->
+                val isSel = idx == safeIdx
                 Column(
                     modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (isSelected) PureLumen else Color.Transparent)
+                        .background(if (isSel) PureLumen else Color.Transparent)
                         .clickable { selectedIdx = idx }
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 2.dp, vertical = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        text = day.shortLabel,
+                        text = pt.label,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (isSelected) ObsidianVoid else if (day.isToday) PureLumen else MutedAsh
+                        color = if (isSel) ObsidianVoid else if (pt.isCurrent) PureLumen else MutedAsh,
+                        maxLines = 1
                     )
                     Text(
-                        text = "${day.personalTasksCompleted}",
+                        text = "${pt.earnedXp}",
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
-                        color = if (isSelected) ObsidianVoid else SilverText
+                        color = if (isSel) ObsidianVoid else SilverText
                     )
                 }
             }
         }
+    }
+}
+
+private fun formatHabitMetricValue(value: Double, isTimeHabit: Boolean, unitLabel: String): String {
+    return if (isTimeHabit) {
+        formatCompactDuration(value.toLong().coerceAtLeast(0L))
+    } else {
+        val num = if (kotlin.math.abs(value - value.toLong()) < 1e-4) {
+            value.toLong().toString()
+        } else {
+            String.format(java.util.Locale.US, "%.1f", value)
+        }
+        if (unitLabel.isBlank()) num else "$num $unitLabel"
     }
 }
 
@@ -449,7 +679,8 @@ private fun SmoothCurveCanvas(
         }
 
         val points = values.mapIndexed { idx, rawNorm ->
-            val x = padX + (usableW * (idx / 6f))
+            val xFraction = computeNormalizedChartXFraction(idx, values.size)
+            val x = padX + (usableW * xFraction)
             val normY = rawNorm.coerceIn(0f, 1f) * animProgress
             val y = padTop + usableH * (1f - normY)
             Offset(x, y)
@@ -523,13 +754,13 @@ private fun SmoothCurveCanvas(
 }
 
 private fun defaultWeeklyDays() = listOf(
-    WeeklyDayUi(0, "Sun", 0, 0, 0L, 0, 0, false),
-    WeeklyDayUi(1, "Mon", 0, 0, 0L, 0, 0, false),
-    WeeklyDayUi(2, "Tue", 0, 0, 0L, 0, 0, false),
-    WeeklyDayUi(3, "Wed", 0, 0, 0L, 0, 0, false),
-    WeeklyDayUi(4, "Thu", 0, 0, 0L, 0, 0, false),
-    WeeklyDayUi(5, "Fri", 0, 0, 0L, 0, 0, false),
-    WeeklyDayUi(6, "Sat", 0, 0, 0L, 0, 0, false)
+    WeeklyDayUi(0, "Mon", 0, 0, 0L, false),
+    WeeklyDayUi(1, "Tue", 0, 0, 0L, false),
+    WeeklyDayUi(2, "Wed", 0, 0, 0L, false),
+    WeeklyDayUi(3, "Thu", 0, 0, 0L, false),
+    WeeklyDayUi(4, "Fri", 0, 0, 0L, false),
+    WeeklyDayUi(5, "Sat", 0, 0, 0L, false),
+    WeeklyDayUi(6, "Sun", 0, 0, 0L, false)
 )
 
 fun formatFocusHoursLabel(seconds: Long): String {
@@ -544,5 +775,10 @@ private fun formatShortHoursChip(seconds: Long): String {
         safe >= 60L -> "${safe / 60L}m"
         else -> "0m"
     }
+}
+
+internal fun computeNormalizedChartXFraction(index: Int, count: Int): Float {
+    if (count <= 1) return 0.5f
+    return (index.toFloat() / (count - 1).toFloat()).coerceIn(0f, 1f)
 }
 

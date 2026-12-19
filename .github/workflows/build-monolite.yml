@@ -12,9 +12,9 @@ on:
           - release
           - debug
       arm64_only:
-        description: "Optimize build for ARM64-v8a devices like Infinix Hot 40i (-Parm64Only=true)"
+        description: "Optional: filter native binaries to ARM64-v8a only (-Parm64Only=true); leave false for universal multi-ABI distribution"
         required: true
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -176,7 +176,7 @@ jobs:
         env:
           STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-          ARM64_ONLY: ${{ inputs.arm64_only != false && inputs.arm64_only != 'false' }}
+          ARM64_ONLY: ${{ inputs.arm64_only == true || inputs.arm64_only == 'true' }}
         run: |
           set -euo pipefail
           GRADLE_ARGS=(--no-daemon --stacktrace "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8")
@@ -188,7 +188,7 @@ jobs:
       - name: Build Debug APK
         if: ${{ inputs.variant == 'debug' }}
         env:
-          ARM64_ONLY: ${{ inputs.arm64_only != false }}
+          ARM64_ONLY: ${{ inputs.arm64_only == true || inputs.arm64_only == 'true' }}
         run: |
           set -euo pipefail
           GRADLE_ARGS=(--no-daemon --stacktrace "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8")

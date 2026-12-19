@@ -1,8 +1,9 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
-import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,6 +22,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -28,6 +30,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,9 +39,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
@@ -48,7 +54,10 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.NotificationsActive
@@ -57,8 +66,11 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.VpnLock
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -67,11 +79,13 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -81,6 +95,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
@@ -92,9 +107,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.data.BlockedDomainEntity
+import com.example.data.DomainMatcher
+import com.example.data.OemCompatibilityHelper
 import com.example.data.PomodoroAlertNotifier
 import com.example.data.PomodoroPresetEntity
 import com.example.data.PomodoroSessionEntity
@@ -149,6 +168,14 @@ fun FocusScreen(
     onSpendStackedSeconds: (Long) -> Unit,
     onLockBlockedAppsNow: () -> Unit,
     onReloadInstalledApps: () -> Unit = {},
+    onResolveAppIcon: suspend (String) -> ImageBitmap? = { null },
+    onTogglePredefinedDomain: (domain: String, displayName: String, enabled: Boolean) -> Unit = { _, _, _ -> },
+    onAddCustomDomain: (rawInput: String, includeSubdomains: Boolean) -> Boolean = { _, _ -> false },
+    onSetDomainEnabled: (BlockedDomainEntity, Boolean) -> Unit = { _, _ -> },
+    onSetDomainIncludeSubdomains: (BlockedDomainEntity, Boolean) -> Unit = { _, _ -> },
+    onRemoveBlockedDomain: (String) -> Unit = {},
+    onVpnConsentResult: (Boolean) -> Unit = {},
+    onStopWebsiteVpn: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -156,7 +183,8 @@ fun FocusScreen(
     val focusState = uiState.focusBlocker
     val allowance = focusState.allowance
 
-    var selectedSubTab by remember { mutableIntStateOf(0) } // 0 = Pomodoro, 1 = App Blocker
+    var selectedSubTab by remember { mutableIntStateOf(0) } // 0 = Pomodoro, 1 = Blocker
+    var blockerModeTab by remember { mutableIntStateOf(0) } // 0 = Apps, 1 = Websites
     var showTaskPicker by remember { mutableStateOf(false) }
     var showCustomPresetDialog by remember { mutableStateOf(false) }
     var showCustomRatioDialog by remember { mutableStateOf(false) }
@@ -171,6 +199,12 @@ fun FocusScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasNotificationPermission = granted || PomodoroAlertNotifier.hasNotificationPermission(context)
+    }
+
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        onVpnConsentResult(result.resultCode == Activity.RESULT_OK)
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -192,34 +226,47 @@ fun FocusScreen(
     // Only Daily Tasks (standalone Tasks tab, e.g. "Study Science") — never Routine tasks
     val linkableTasks = remember(uiState.normalTasks) {
         uiState.normalTasks
-            .filter { !it.isCompleted && !it.excludeFromFocusCharts }
+            .filter { !it.isCompleted }
             .map { task -> LinkableTaskOption(task = task, sourceLabel = "Daily Task") }
     }
 
     val openAccessibilitySettings = {
-        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { context.startActivity(intent) }
-        Unit
+        OemCompatibilityHelper.openAccessibilitySettingsSafely(context)
     }
 
     val openAppInfoSettings = {
-        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-            data = Uri.fromParts("package", context.packageName, null)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { context.startActivity(intent) }
-        Unit
+        OemCompatibilityHelper.openAppInfoSettingsSafely(context)
     }
 
     val openBatterySettings = {
-        val batteryIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+        OemCompatibilityHelper.openBatterySettingsSafely(context)
+    }
+
+    val openPrivateDnsSettings = {
+        val intent = Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(batteryIntent) }
-            .onFailure { openAppInfoSettings() }
+        runCatching { context.startActivity(intent) }.onFailure {
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }
         Unit
+    }
+
+    val toggleWebsiteVpn = {
+        if (focusState.vpnStatus.isRunning) {
+            onStopWebsiteVpn()
+        } else {
+            val consentIntent = VpnService.prepare(context)
+            if (consentIntent != null) {
+                vpnPermissionLauncher.launch(consentIntent)
+            } else {
+                onVpnConsentResult(true)
+            }
+        }
     }
 
     Box(
@@ -256,6 +303,7 @@ fun FocusScreen(
 
                 Box(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .testTag("accessibility_status_pill")
                         .clip(RoundedCornerShape(50))
                         .background(
@@ -267,7 +315,7 @@ fun FocusScreen(
                             shape = RoundedCornerShape(50)
                         )
                         .clickable { openAccessibilitySettings() }
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -346,7 +394,8 @@ fun FocusScreen(
                                 text = if (allowance.remainingUnlockSeconds > 0L) {
                                     "Banked: ${formatCompactDuration(allowance.bankedVaultSeconds)} • Ratio ${allowance.ratioShortLabel}"
                                 } else {
-                                    "${focusState.blockedApps.size} blocked • Ratio ${allowance.ratioSummaryLabel}"
+                                    val enabledSitesCount = focusState.blockedDomains.count { it.isEnabled }
+                                    "${focusState.blockedApps.size} apps • $enabledSitesCount sites • Ratio ${allowance.ratioSummaryLabel}"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = SilverText,
@@ -360,11 +409,12 @@ fun FocusScreen(
                         if (!allowance.isFocusSessionActive && allowance.bankedVaultSeconds > 0L) {
                             Box(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .testTag("open_spend_bank_dialog")
                                     .clip(RoundedCornerShape(50))
                                     .background(PureLumen)
                                     .clickable { showSpendBankDialog = true }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                                    .padding(horizontal = 12.dp, vertical = 9.dp)
                             ) {
                                 Text(
                                     text = "Spend",
@@ -377,12 +427,13 @@ fun FocusScreen(
                         if (isUnlockedNow) {
                             Box(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .testTag("lock_apps_now_button")
                                     .clip(RoundedCornerShape(50))
                                     .background(ObsidianElevated)
                                     .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
                                     .clickable(onClick = onLockBlockedAppsNow)
-                                    .padding(horizontal = 11.dp, vertical = 7.dp)
+                                    .padding(horizontal = 11.dp, vertical = 9.dp)
                             ) {
                                 Text(
                                     text = "Re-Bank",
@@ -417,7 +468,7 @@ fun FocusScreen(
                         .testTag("subtab_pomodoro")
                 )
                 FocusSubTabButton(
-                    label = "App Blocker (${focusState.blockedApps.size})",
+                    label = "Blocker (${focusState.blockedApps.size + focusState.blockedDomains.count { it.isEnabled }})",
                     icon = Icons.Outlined.Apps,
                     selected = selectedSubTab == 1,
                     onClick = { selectedSubTab = 1 },
@@ -475,15 +526,31 @@ fun FocusScreen(
                 } else {
                     AppBlockerTabContent(
                         uiState = uiState,
+                        blockerModeTab = blockerModeTab,
+                        onSelectBlockerMode = { blockerModeTab = it },
+                        hasNotificationPermission = hasNotificationPermission,
+                        onRequestNotificationPermission = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        },
                         searchQuery = searchQuery,
                         onSearchQueryChange = { searchQuery = it },
                         onOpenAccessibilitySettings = openAccessibilitySettings,
                         onOpenAppInfoSettings = openAppInfoSettings,
                         onOpenBatterySettings = openBatterySettings,
+                        onOpenPrivateDnsSettings = openPrivateDnsSettings,
                         onReloadApps = onReloadInstalledApps,
                         onToggleBlockedApp = onToggleBlockedApp,
+                        onToggleWebsiteVpn = toggleWebsiteVpn,
+                        onTogglePredefinedDomain = onTogglePredefinedDomain,
+                        onAddCustomDomain = onAddCustomDomain,
+                        onSetDomainEnabled = onSetDomainEnabled,
+                        onSetDomainIncludeSubdomains = onSetDomainIncludeSubdomains,
+                        onRemoveBlockedDomain = onRemoveBlockedDomain,
                         onSetExchangeMode = onSetExchangeMode,
-                        onOpenCustomRatio = { showCustomRatioDialog = true }
+                        onOpenCustomRatio = { showCustomRatioDialog = true },
+                        onResolveAppIcon = onResolveAppIcon
                     )
                 }
             }
@@ -552,11 +619,11 @@ private fun FocusSubTabButton(
 ) {
     Row(
         modifier = modifier
-            .height(44.dp)
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(50))
             .background(if (selected) PureLumen else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
     ) {
@@ -649,10 +716,11 @@ private fun PomodoroTabContent(
                     }
                     Box(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(50))
                             .background(PureLumen)
-                            .clickable(onClick = onOpenAppNotificationSettings)
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .clickable(onClick = onRequestNotificationPermission)
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = "Enable",
@@ -742,12 +810,12 @@ private fun PomodoroTabContent(
                 item {
                     Row(
                         modifier = Modifier
-                            .height(50.dp)
+                            .heightIn(min = 50.dp)
                             .clip(RoundedCornerShape(16.dp))
                             .background(ObsidianElevated)
                             .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
                             .clickable(enabled = !pom.isRunning, onClick = onOpenCustomPreset)
-                            .padding(horizontal = 14.dp)
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
                             .testTag("create_custom_pomo_button"),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -910,11 +978,12 @@ private fun PomodoroTabContent(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("complete_task_pomodoro_button")
-                        .height(50.dp)
+                        .heightIn(min = 50.dp)
                         .clip(RoundedCornerShape(50))
                         .background(ObsidianElevated)
                         .border(1.dp, PureLumen.copy(alpha = 0.7f), RoundedCornerShape(50))
-                        .clickable(onClick = onCompleteTaskViaPomodoro),
+                        .clickable(onClick = onCompleteTaskViaPomodoro)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
@@ -992,7 +1061,7 @@ private fun PomodoroPresetChip(
 ) {
     Row(
         modifier = modifier
-            .height(50.dp)
+            .heightIn(min = 50.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(if (selected) PureLumen else ObsidianCard)
             .border(
@@ -1001,7 +1070,7 @@ private fun PomodoroPresetChip(
                 shape = RoundedCornerShape(16.dp)
             )
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 13.dp),
+            .padding(horizontal = 13.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -1029,14 +1098,21 @@ private fun PomodoroPresetChip(
             )
         }
         if (onDelete != null) {
-            Icon(
-                imageVector = Icons.Filled.Close,
-                contentDescription = "Delete custom preset",
-                tint = if (selected) ObsidianVoid.copy(alpha = 0.75f) else MutedAsh,
+            Box(
                 modifier = Modifier
-                    .size(15.dp)
+                    .minimumInteractiveComponentSize()
+                    .clip(CircleShape)
                     .clickable(onClick = onDelete)
-            )
+                    .padding(6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "Delete custom preset",
+                    tint = if (selected) ObsidianVoid.copy(alpha = 0.75f) else MutedAsh,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
         }
     }
 }
@@ -1054,12 +1130,17 @@ private fun PomodoroCountdownRing(
         label = "pomodoro_ring_progress"
     )
 
-    Box(
-        modifier = Modifier
-            .size(236.dp)
-            .padding(6.dp),
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxWidth(),
         contentAlignment = Alignment.Center
     ) {
+        val adaptiveSize = minOf(maxWidth * 0.72f, 236.dp).coerceAtLeast(168.dp)
+        Box(
+            modifier = Modifier
+                .size(adaptiveSize)
+                .padding(6.dp),
+            contentAlignment = Alignment.Center
+        ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val strokePx = 15.dp.toPx()
             val diameter = size.minDimension - strokePx * 1.4f
@@ -1136,6 +1217,7 @@ private fun PomodoroCountdownRing(
                 color = SilverText
             )
         }
+        }
     }
 }
 
@@ -1211,12 +1293,13 @@ private fun WhiteNoisePlayerCard(
 
             Box(
                 modifier = Modifier
+                    .minimumInteractiveComponentSize()
                     .testTag("white_noise_toggle_button")
                     .clip(RoundedCornerShape(50))
                     .background(if (whiteNoise.isPlaying) ObsidianElevated else PureLumen)
                     .border(1.dp, PureLumen.copy(alpha = 0.45f), RoundedCornerShape(50))
                     .clickable(onClick = onToggleManual)
-                    .padding(horizontal = 14.dp, vertical = 9.dp)
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1251,6 +1334,7 @@ private fun WhiteNoisePlayerCard(
                 Box(
                     modifier = Modifier
                         .weight(1f)
+                        .minimumInteractiveComponentSize()
                         .testTag("white_noise_profile_${profile.name.lowercase()}")
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (selected) PureLumen else ObsidianElevated)
@@ -1260,7 +1344,7 @@ private fun WhiteNoisePlayerCard(
                             shape = RoundedCornerShape(12.dp)
                         )
                         .clickable { onSetProfile(profile) }
-                        .padding(vertical = 8.dp),
+                        .padding(vertical = 10.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -1394,18 +1478,32 @@ private fun PomodoroRecordCard(session: PomodoroSessionEntity) {
 @Composable
 private fun AppBlockerTabContent(
     uiState: MonoliteUiState,
+    blockerModeTab: Int,
+    onSelectBlockerMode: (Int) -> Unit,
+    hasNotificationPermission: Boolean,
+    onRequestNotificationPermission: () -> Unit,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
+    onOpenPrivateDnsSettings: () -> Unit,
     onReloadApps: () -> Unit,
     onToggleBlockedApp: (InstalledAppInfo, Boolean) -> Unit,
+    onToggleWebsiteVpn: () -> Unit,
+    onTogglePredefinedDomain: (String, String, Boolean) -> Unit,
+    onAddCustomDomain: (String, Boolean) -> Boolean,
+    onSetDomainEnabled: (BlockedDomainEntity, Boolean) -> Unit,
+    onSetDomainIncludeSubdomains: (BlockedDomainEntity, Boolean) -> Unit,
+    onRemoveBlockedDomain: (String) -> Unit,
     onSetExchangeMode: (ScreenExchangeMode) -> Unit,
-    onOpenCustomRatio: () -> Unit
+    onOpenCustomRatio: () -> Unit,
+    onResolveAppIcon: suspend (String) -> ImageBitmap?
 ) {
     val focusState = uiState.focusBlocker
     val allowance = focusState.allowance
+    val guidance = focusState.oemGuidance
+    val enabledSitesCount = focusState.blockedDomains.count { it.isEnabled }
     val filteredApps = remember(focusState.installedApps, searchQuery) {
         val q = searchQuery.trim().lowercase()
         if (q.isEmpty()) {
@@ -1417,171 +1515,747 @@ private fun AppBlockerTabContent(
         }
     }
 
+    var customDomainInput by remember { mutableStateOf("") }
+    var customIncludeSubdomains by remember { mutableStateOf(true) }
+    var customDomainError by remember { mutableStateOf<String?>(null) }
+
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
         contentPadding = PaddingValues(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        if (!focusState.isAccessibilityEnabled) {
-            item {
-                Column(
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(50))
+                    .background(ObsidianCard)
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                FocusSubTabButton(
+                    label = "Apps (${focusState.blockedApps.size})",
+                    icon = Icons.Outlined.Apps,
+                    selected = blockerModeTab == 0,
+                    onClick = { onSelectBlockerMode(0) },
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(ObsidianElevated)
-                        .border(1.dp, PureLumen.copy(alpha = 0.55f), RoundedCornerShape(20.dp))
-                        .padding(18.dp)
-                ) {
-                    Text(
-                        text = "ENABLE MONOLITE FOCUS SHIELD",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MutedAsh
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Grant Accessibility Service permission so Monolite can detect when a blocked app opens and let you spend stacked minutes on it. Monolite never reads screen text, passwords, or financial data, and never sends data off-device.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = PureLumen
-                    )
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        Spacer(modifier = Modifier.height(8.dp))
+                        .weight(1f)
+                        .testTag("blocker_mode_apps")
+                )
+                FocusSubTabButton(
+                    label = "Websites ($enabledSitesCount)",
+                    icon = Icons.Outlined.Language,
+                    selected = blockerModeTab == 1,
+                    onClick = { onSelectBlockerMode(1) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("blocker_mode_websites")
+                )
+            }
+        }
+
+        if (blockerModeTab == 0) {
+            if (!focusState.isAccessibilityEnabled || guidance.steps.isNotEmpty()) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("oem_compatibility_setup_card")
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(ObsidianElevated)
+                            .border(1.dp, PureLumen.copy(alpha = 0.55f), RoundedCornerShape(20.dp))
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Text(
-                            text = "Android 13+ tip: If Monolite is greyed out (\"Restricted setting\"), open App Info → tap ⋮ (top-right) → Allow restricted settings, then enable Monolite Focus Shield. Set Battery to Unrestricted so your phone doesn't stop the blocker.",
-                            style = MaterialTheme.typography.bodySmall,
+                            text = if (!focusState.isAccessibilityEnabled) {
+                                "ENABLE MONOLITE FOCUS SHIELD"
+                            } else {
+                                guidance.title.uppercase(Locale.US)
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedAsh
+                        )
+                        Text(
+                            text = if (!focusState.isAccessibilityEnabled) {
+                                guidance.summary.ifBlank {
+                                    "Grant Accessibility Service permission so Monolite can detect when a blocked app opens and let you spend stacked minutes on it."
+                                }
+                            } else {
+                                guidance.summary
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PureLumen
+                        )
+                        if (!focusState.isAccessibilityEnabled) {
+                            Text(
+                                text = "Monolite only checks foreground app packages and never reads screen text, passwords, or financial data.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SilverText
+                            )
+                        }
+                        guidance.steps.forEachIndexed { idx, step ->
+                            Text(
+                                text = "${idx + 1}. $step",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SilverText
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        if (!focusState.isAccessibilityEnabled) {
+                            MonolitePillButton(
+                                text = "Open Accessibility Settings",
+                                filled = true,
+                                onClick = onOpenAccessibilitySettings,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("enable_accessibility_button")
+                            )
+                        } else if (!hasNotificationPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            MonolitePillButton(
+                                text = "Allow Timer Notifications",
+                                filled = true,
+                                onClick = onRequestNotificationPermission,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("enable_notifications_oem_button")
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            MonolitePillButton(
+                                text = "App Info",
+                                filled = false,
+                                onClick = onOpenAppInfoSettings,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("open_app_info_button")
+                            )
+                            MonolitePillButton(
+                                text = "Battery",
+                                filled = false,
+                                onClick = onOpenBatterySettings,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("open_battery_settings_button")
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                FocusRatioSelectorCard(
+                    allowance = allowance,
+                    onSelectMode = onSetExchangeMode,
+                    onOpenCustomRatio = onOpenCustomRatio
+                )
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = onSearchQueryChange,
+                        placeholder = { Text("Search installed apps to block...", color = MutedAsh) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.Search,
+                                contentDescription = "Search apps",
+                                tint = SilverText
+                            )
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = PureLumen,
+                            unfocusedBorderColor = ObsidianBorder,
+                            focusedTextColor = PureLumen,
+                            unfocusedTextColor = PureLumen,
+                            cursorColor = PureLumen,
+                            focusedContainerColor = ObsidianCard,
+                            unfocusedContainerColor = ObsidianCard
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("search_blocked_apps_input")
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(ObsidianCard)
+                            .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
+                            .clickable(onClick = onReloadApps)
+                            .testTag("refresh_installed_apps_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = "Refresh installed apps",
+                            tint = PureLumen,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            if (focusState.isLoadingApps) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = PureLumen, strokeWidth = 2.dp)
+                    }
+                }
+            } else if (filteredApps.isEmpty()) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(ObsidianCard)
+                            .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(18.dp))
+                            .padding(20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "No matching launcher apps found.",
+                            style = MaterialTheme.typography.bodyMedium,
                             color = SilverText
                         )
                     }
-                    Spacer(modifier = Modifier.height(14.dp))
-                    MonolitePillButton(
-                        text = "Open Accessibility Settings",
-                        filled = true,
-                        onClick = onOpenAccessibilitySettings,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("enable_accessibility_button")
+                }
+            } else {
+                items(filteredApps, key = { it.packageName }) { app ->
+                    InstalledAppBlockerRow(
+                        app = app,
+                        onResolveAppIcon = onResolveAppIcon,
+                        onToggle = { checked -> onToggleBlockedApp(app, checked) }
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
+                }
+            }
+        } else {
+            // WEBSITES BLOCKER TAB (Shared Screentime Bank + Local On-Device DNS VPN)
+            item {
+                val vpnStatus = focusState.vpnStatus
+                val isBypassedByPrivateDns = vpnStatus.isRunning && vpnStatus.isPrivateDnsActive
+                val isA11yDisabled = !focusState.isAccessibilityEnabled
+                val statusHeadline = when {
+                    !vpnStatus.isRunning -> "Paused • Tap Enable to filter websites"
+                    isBypassedByPrivateDns -> "Bypassed • Private DNS overrides local filtering"
+                    isA11yDisabled -> "DNS Only • Enable Accessibility for timed tracking"
+                    else -> "Active • ${vpnStatus.blockedAttemptsToday} blocked today"
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("website_vpn_toggle_card")
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(if (vpnStatus.isRunning) ObsidianElevated else ObsidianCard)
+                        .border(
+                            width = 1.dp,
+                            color = if (vpnStatus.isRunning && !isBypassedByPrivateDns) {
+                                PureLumen.copy(alpha = 0.55f)
+                            } else {
+                                ObsidianBorder
+                            },
+                            shape = RoundedCornerShape(20.dp)
+                        )
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        MonolitePillButton(
-                            text = "App Info",
-                            filled = false,
-                            onClick = onOpenAppInfoSettings,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(if (vpnStatus.isRunning && !isBypassedByPrivateDns) PureLumen else ObsidianElevated)
+                                    .border(1.dp, ObsidianBorder, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.VpnLock,
+                                    contentDescription = "Local website blocker VPN",
+                                    tint = if (vpnStatus.isRunning && !isBypassedByPrivateDns) ObsidianVoid else PureLumen,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Column {
+                                Text(
+                                    text = "LOCAL DNS WEBSITE SHIELD",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MutedAsh
+                                )
+                                Text(
+                                    text = statusHeadline,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = PureLumen
+                                )
+                            }
+                        }
+
+                        Box(
                             modifier = Modifier
-                                .weight(1f)
-                                .testTag("open_app_info_button")
-                        )
-                        MonolitePillButton(
-                            text = "Battery",
-                            filled = false,
-                            onClick = onOpenBatterySettings,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("open_battery_settings_button")
+                                .minimumInteractiveComponentSize()
+                                .testTag("website_vpn_toggle_button")
+                                .clip(RoundedCornerShape(50))
+                                .background(if (vpnStatus.isRunning) ObsidianCard else PureLumen)
+                                .border(1.dp, PureLumen.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                .clickable(onClick = onToggleWebsiteVpn)
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = if (vpnStatus.isRunning) "Pause VPN" else "Enable VPN",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (vpnStatus.isRunning) PureLumen else ObsidianVoid
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = if (isBypassedByPrivateDns) {
+                            "Local DNS filtering is currently bypassed by Android Private DNS. Turn Private DNS Off to restore website blocking."
+                        } else {
+                            "Runs 100% locally on-device to block distracting domains without sending browsing history to any remote server."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SilverText
+                    )
+
+                    if (vpnStatus.wasRevokedBySystem) {
+                        Text(
+                            text = "VPN was paused because Android activated another VPN or revoked tunnel consent. Tap Enable VPN to restore protection.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PureLumen
                         )
                     }
                 }
             }
-        }
 
-        item {
-            FocusRatioSelectorCard(
-                allowance = allowance,
-                onSelectMode = onSetExchangeMode,
-                onOpenCustomRatio = onOpenCustomRatio
-            )
-        }
-
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = onSearchQueryChange,
-                    placeholder = { Text("Search installed apps to block...", color = MutedAsh) },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Outlined.Search,
-                            contentDescription = "Search apps",
-                            tint = SilverText
+            if (!focusState.isAccessibilityEnabled) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("website_a11y_warning_card")
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(ObsidianElevated)
+                            .border(1.dp, PureLumen.copy(alpha = 0.55f), RoundedCornerShape(18.dp))
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.WarningAmber,
+                                contentDescription = "Accessibility required for timed website tracking",
+                                tint = PureLumen,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "ACCESSIBILITY REQUIRED FOR TIMED TRACKING",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PureLumen
+                            )
+                        }
+                        Text(
+                            text = "Without Accessibility Service, Monolite cannot detect when you stay inside a browser, display the Website Shield overlay, or count down timed website unlock passes accurately.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SilverText
                         )
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = PureLumen,
-                        unfocusedBorderColor = ObsidianBorder,
-                        focusedTextColor = PureLumen,
-                        unfocusedTextColor = PureLumen,
-                        cursorColor = PureLumen,
-                        focusedContainerColor = ObsidianCard,
-                        unfocusedContainerColor = ObsidianCard
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("search_blocked_apps_input")
-                )
-                Box(
-                    modifier = Modifier
-                        .size(52.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(ObsidianCard)
-                        .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
-                        .clickable(onClick = onReloadApps)
-                        .testTag("refresh_installed_apps_button"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Refresh,
-                        contentDescription = "Refresh installed apps",
-                        tint = PureLumen,
-                        modifier = Modifier.size(20.dp)
-                    )
+                        MonolitePillButton(
+                            text = "Open Accessibility Settings",
+                            filled = true,
+                            onClick = onOpenAccessibilitySettings,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("website_enable_accessibility_button")
+                        )
+                    }
                 }
             }
-        }
 
-        if (focusState.isLoadingApps) {
-            item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 32.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator(color = PureLumen, strokeWidth = 2.dp)
+            if (focusState.vpnStatus.isPrivateDnsActive) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("private_dns_warning_card")
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(ObsidianElevated)
+                            .border(1.dp, PureLumen.copy(alpha = 0.6f), RoundedCornerShape(18.dp))
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.WarningAmber,
+                                contentDescription = "Private DNS active warning",
+                                tint = PureLumen,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "PRIVATE DNS (DoT) DETECTED",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PureLumen
+                            )
+                        }
+                        Text(
+                            text = "Android Private DNS (${focusState.vpnStatus.privateDnsServerName ?: "Auto/Encrypted"}) encrypts DNS outside local VPN tunnels, so browsers can bypass domain blocking while Private DNS is active. Set Private DNS to Off in Network Settings for reliable enforcement.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SilverText
+                        )
+                        MonolitePillButton(
+                            text = "Open Network & Private DNS Settings",
+                            filled = true,
+                            onClick = onOpenPrivateDnsSettings,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             }
-        } else if (filteredApps.isEmpty()) {
+
             item {
-                Box(
+                FocusRatioSelectorCard(
+                    allowance = allowance,
+                    onSelectMode = onSetExchangeMode,
+                    onOpenCustomRatio = onOpenCustomRatio
+                )
+            }
+
+            item {
+                Text(
+                    text = "POPULAR DISTRACTING WEBSITES",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedAsh
+                )
+            }
+
+            item {
+                val rulesByDomain = remember(focusState.blockedDomains) {
+                    focusState.blockedDomains.associateBy { it.domain }
+                }
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(18.dp))
                         .background(ObsidianCard)
                         .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(18.dp))
-                        .padding(20.dp),
-                    contentAlignment = Alignment.Center
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    DomainMatcher.PREDEFINED_WEBSITES.forEach { preset ->
+                        val existingRule = rulesByDomain[preset.domain]
+                        val enabled = existingRule?.isEnabled == true
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    onTogglePredefinedDomain(preset.domain, preset.displayName, !enabled)
+                                }
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = preset.displayName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = PureLumen
+                                )
+                                Text(
+                                    text = "${preset.domain} • ${preset.categoryHint}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MutedAsh
+                                )
+                            }
+                            Switch(
+                                checked = enabled,
+                                onCheckedChange = { checked ->
+                                    onTogglePredefinedDomain(preset.domain, preset.displayName, checked)
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = ObsidianVoid,
+                                    checkedTrackColor = PureLumen,
+                                    uncheckedThumbColor = SilverText,
+                                    uncheckedTrackColor = ObsidianVoid,
+                                    uncheckedBorderColor = ObsidianBorder
+                                ),
+                                modifier = Modifier.testTag("website_preset_${preset.domain}")
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(ObsidianCard)
+                        .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(18.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "No matching launcher apps found.",
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = "ADD CUSTOM WEBSITE DOMAIN",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MutedAsh
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = customDomainInput,
+                            onValueChange = {
+                                customDomainInput = it
+                                customDomainError = null
+                            },
+                            placeholder = { Text("e.g. news.ycombinator.com", color = MutedAsh) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = PureLumen,
+                                unfocusedBorderColor = ObsidianBorder,
+                                focusedTextColor = PureLumen,
+                                unfocusedTextColor = PureLumen,
+                                cursorColor = PureLumen
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("custom_domain_input")
+                        )
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .heightIn(min = 52.dp)
+                                .testTag("add_custom_domain_button")
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(PureLumen)
+                                .clickable {
+                                    val added = onAddCustomDomain(customDomainInput, customIncludeSubdomains)
+                                    if (added) {
+                                        customDomainInput = ""
+                                        customDomainError = null
+                                    } else {
+                                        customDomainError = "Enter a valid domain like example.com (not an IP)."
+                                    }
+                                }
+                                .padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Add",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ObsidianVoid
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { customIncludeSubdomains = !customIncludeSubdomains },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Also block subdomains (e.g. m., www.)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SilverText,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = customIncludeSubdomains,
+                            onCheckedChange = { customIncludeSubdomains = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = ObsidianVoid,
+                                checkedTrackColor = PureLumen,
+                                uncheckedThumbColor = SilverText,
+                                uncheckedTrackColor = ObsidianVoid,
+                                uncheckedBorderColor = ObsidianBorder
+                            )
+                        )
+                    }
+
+                    if (customDomainError != null) {
+                        Text(
+                            text = customDomainError!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PureLumen
+                        )
+                    }
+                }
+            }
+
+            if (focusState.blockedDomains.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "CONFIGURED DOMAIN RULES (${focusState.blockedDomains.size})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MutedAsh
+                    )
+                }
+                items(focusState.blockedDomains, key = { it.domain }) { rule ->
+                    BlockedDomainRuleRow(
+                        rule = rule,
+                        onToggleEnabled = { checked -> onSetDomainEnabled(rule, checked) },
+                        onToggleSubdomains = { checked -> onSetDomainIncludeSubdomains(rule, checked) },
+                        onRemove = { onRemoveBlockedDomain(rule.domain) }
+                    )
+                }
+            }
+
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("website_blocker_limitations_card")
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(ObsidianCard)
+                        .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(18.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Info,
+                            contentDescription = "Technical limitations notice",
+                            tint = PureLumen,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "DNS BLOCKER TECHNICAL LIMITATIONS",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PureLumen
+                        )
+                    }
+                    Text(
+                        text = "• Private DNS / Browser DoH: Android Private DNS (DoT) and Chrome \"Use Secure DNS\" bypass local VPN DNS filtering unless set to Off.\n" +
+                            "• Foreground browser detection: Timed website unlock tracking and Website Shield overlay require Accessibility Service and a standard browser app; in-app WebViews or browsers without standard browser intents cannot be tracked as browsers.\n" +
+                            "• Domain-level only: DNS blocks hostnames (e.g. youtube.com), not specific URL paths like youtube.com/shorts while allowing youtube.com.\n" +
+                            "• Unlock expiry & media buffers: Monolite clamps watched DNS TTLs to 1s and resets the DNS tunnel when your Screentime Bank pass hits 0s, but already-buffered video or open WebSockets may keep playing briefly until the next request or connection.\n" +
+                            "• Single VPN slot & direct IPs: Android allows one active VPN at a time, and direct IP connections skip DNS.",
+                        style = MaterialTheme.typography.bodySmall,
                         color = SilverText
                     )
                 }
             }
-        } else {
-            items(filteredApps, key = { it.packageName }) { app ->
-                InstalledAppBlockerRow(
-                    app = app,
-                    onToggle = { checked -> onToggleBlockedApp(app, checked) }
+        }
+    }
+}
+
+@Composable
+private fun BlockedDomainRuleRow(
+    rule: BlockedDomainEntity,
+    onToggleEnabled: (Boolean) -> Unit,
+    onToggleSubdomains: (Boolean) -> Unit,
+    onRemove: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("website_rule_${rule.domain}")
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (rule.isEnabled) ObsidianElevated else ObsidianCard)
+            .border(
+                width = 1.dp,
+                color = if (rule.isEnabled) PureLumen.copy(alpha = 0.35f) else ObsidianBorderSubtle,
+                shape = RoundedCornerShape(16.dp)
+            )
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = rule.displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = PureLumen,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (rule.includeSubdomains) "${rule.domain} (+subdomains)" else "${rule.domain} (exact only)",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                    color = MutedAsh,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onRemove) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = "Remove domain rule",
+                        tint = MutedAsh
+                    )
+                }
+                Switch(
+                    checked = rule.isEnabled,
+                    onCheckedChange = onToggleEnabled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = ObsidianVoid,
+                        checkedTrackColor = PureLumen,
+                        uncheckedThumbColor = SilverText,
+                        uncheckedTrackColor = ObsidianVoid,
+                        uncheckedBorderColor = ObsidianBorder
+                    )
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(50))
+                .background(ObsidianCard)
+                .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(50))
+                .clickable { onToggleSubdomains(!rule.includeSubdomains) }
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Text(
+                text = if (rule.includeSubdomains) "Subdomains: Included" else "Subdomains: Excluded",
+                style = MaterialTheme.typography.labelSmall,
+                color = SilverText
+            )
         }
     }
 }
@@ -1589,9 +2263,16 @@ private fun AppBlockerTabContent(
 @Composable
 private fun InstalledAppBlockerRow(
     app: InstalledAppInfo,
+    onResolveAppIcon: suspend (String) -> ImageBitmap?,
     onToggle: (Boolean) -> Unit
 ) {
-    val iconBitmap = app.iconBitmap
+    var resolvedIcon by remember(app.packageName, app.iconBitmap) { mutableStateOf(app.iconBitmap) }
+    LaunchedEffect(app.packageName, app.iconBitmap) {
+        if (resolvedIcon == null) {
+            resolvedIcon = onResolveAppIcon(app.packageName)
+        }
+    }
+    val iconBitmap = resolvedIcon
 
     Row(
         modifier = Modifier
@@ -1678,6 +2359,8 @@ private fun LinkTaskPickerDialog(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 560.dp)
+                .imePadding()
                 .clip(RoundedCornerShape(24.dp))
                 .background(ObsidianElevated)
                 .border(1.dp, ObsidianBorder, RoundedCornerShape(24.dp))
@@ -1699,7 +2382,7 @@ private fun LinkTaskPickerDialog(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(260.dp),
+                    .heightIn(min = 100.dp, max = 260.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item {
@@ -1802,9 +2485,16 @@ private fun CustomPomodoroDialog(
     var focusText by remember { mutableStateOf(initialFocus.toString()) }
     var restText by remember { mutableStateOf(initialRest.toString()) }
 
-    val parsedFocus = focusText.toIntOrNull()?.coerceIn(1, 180)
-    val parsedRest = restText.toIntOrNull()?.coerceIn(1, 60)
+    val rawFocus = focusText.toIntOrNull()
+    val rawRest = restText.toIntOrNull()
+    val parsedFocus = rawFocus?.takeIf { it in 1..180 }
+    val parsedRest = rawRest?.takeIf { it in 1..60 }
     val isValid = parsedFocus != null && parsedRest != null
+    val validationMessage = when {
+        focusText.isNotEmpty() && parsedFocus == null -> "Focus must be between 1 and 180 minutes."
+        restText.isNotEmpty() && parsedRest == null -> "Rest must be between 1 and 60 minutes."
+        else -> null
+    }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = PureLumen,
@@ -1814,10 +2504,16 @@ private fun CustomPomodoroDialog(
         cursorColor = PureLumen
     )
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
         Column(
             modifier = Modifier
+                .padding(horizontal = 24.dp)
                 .fillMaxWidth()
+                .widthIn(max = 460.dp)
+                .verticalScroll(rememberScrollState())
                 .clip(RoundedCornerShape(24.dp))
                 .background(ObsidianElevated)
                 .border(1.dp, ObsidianBorder, RoundedCornerShape(24.dp))
@@ -1830,7 +2526,7 @@ private fun CustomPomodoroDialog(
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Set your own Focus and Rest lengths (e.g., 30 mins focus and 10 mins rest).",
+                text = "Set your own Focus (1–180m) and Rest (1–60m) lengths.",
                 style = MaterialTheme.typography.bodySmall,
                 color = SilverText
             )
@@ -1858,6 +2554,7 @@ private fun CustomPomodoroDialog(
                     value = focusText,
                     onValueChange = { input -> focusText = input.filter { it.isDigit() }.take(3) },
                     label = { Text("Focus (min)", color = SilverText) },
+                    isError = focusText.isNotEmpty() && parsedFocus == null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
@@ -1870,6 +2567,7 @@ private fun CustomPomodoroDialog(
                     value = restText,
                     onValueChange = { input -> restText = input.filter { it.isDigit() }.take(2) },
                     label = { Text("Rest (min)", color = SilverText) },
+                    isError = restText.isNotEmpty() && parsedRest == null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
@@ -1877,6 +2575,15 @@ private fun CustomPomodoroDialog(
                     modifier = Modifier
                         .weight(1f)
                         .testTag("custom_pomo_rest_input")
+                )
+            }
+
+            if (validationMessage != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = validationMessage,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = PureLumen
                 )
             }
 
@@ -1894,6 +2601,7 @@ private fun CustomPomodoroDialog(
                 MonolitePillButton(
                     text = "Save Pomo",
                     filled = isValid,
+                    enabled = isValid,
                     onClick = {
                         if (parsedFocus != null && parsedRest != null) {
                             onConfirm(name.trim(), parsedFocus, parsedRest)
@@ -1915,15 +2623,29 @@ private fun SpendStackedTimeDialog(
     onSpendMinutes: (Int) -> Unit,
     onSpendExactSeconds: (Long) -> Unit
 ) {
-    val bankedMins = (bankedSeconds / 60L).toInt()
-    var selectedMins by remember(bankedMins) {
-        mutableIntStateOf(if (bankedMins > 0) bankedMins.coerceAtMost(10) else 0)
+    val safeBanked = bankedSeconds.coerceAtLeast(0L)
+    val bankedMins = (safeBanked / 60L).toInt()
+    val hasRemainder = (safeBanked % 60L) > 0L
+    var selectedSecs by remember(safeBanked) {
+        mutableLongStateOf(
+            when {
+                safeBanked <= 0L -> 0L
+                bankedMins > 0 -> (bankedMins.coerceAtMost(10) * 60L).coerceAtMost(safeBanked)
+                else -> safeBanked
+            }
+        )
     }
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
         Column(
             modifier = Modifier
+                .padding(horizontal = 24.dp)
                 .fillMaxWidth()
+                .widthIn(max = 460.dp)
+                .verticalScroll(rememberScrollState())
                 .clip(RoundedCornerShape(24.dp))
                 .background(ObsidianElevated)
                 .border(1.dp, ObsidianBorder, RoundedCornerShape(24.dp))
@@ -1941,7 +2663,7 @@ private fun SpendStackedTimeDialog(
                     color = PureLumen
                 )
                 Text(
-                    text = formatCompactDuration(bankedSeconds),
+                    text = formatCompactDuration(safeBanked),
                     style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
                     color = PureLumen
                 )
@@ -1954,17 +2676,30 @@ private fun SpendStackedTimeDialog(
             )
 
             if (bankedMins >= 1) {
-                val quickChoices = listOf(5, 10, 15, 30, 60).filter { it <= bankedMins }
-                if (quickChoices.isNotEmpty()) {
+                val quickChoicesSecs = remember(safeBanked) {
+                    (listOf(5, 10, 15, 30, 60)
+                        .map { it * 60L }
+                        .filter { it < safeBanked }
+                        .takeLast(3) + safeBanked)
+                        .distinct()
+                }
+                if (quickChoicesSecs.isNotEmpty()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        quickChoices.forEach { mins ->
-                            val selected = selectedMins == mins
+                        quickChoicesSecs.forEach { optionSecs ->
+                            val selected = selectedSecs == optionSecs
+                            val isAll = optionSecs == safeBanked
+                            val label = when {
+                                isAll && hasRemainder -> "All (${formatCompactDuration(safeBanked)})"
+                                isAll -> "All (${bankedMins}m)"
+                                else -> "${(optionSecs / 60L).toInt()}m"
+                            }
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
+                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(if (selected) PureLumen else ObsidianCard)
                                     .border(
@@ -1972,14 +2707,15 @@ private fun SpendStackedTimeDialog(
                                         color = if (selected) PureLumen else ObsidianBorder,
                                         shape = RoundedCornerShape(12.dp)
                                     )
-                                    .clickable { selectedMins = mins }
-                                    .padding(vertical = 8.dp),
+                                    .clickable { selectedSecs = optionSecs }
+                                    .padding(horizontal = 4.dp, vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = "${mins}m",
+                                    text = label,
                                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
-                                    color = if (selected) ObsidianVoid else PureLumen
+                                    color = if (selected) ObsidianVoid else PureLumen,
+                                    maxLines = 1
                                 )
                             }
                         }
@@ -1987,9 +2723,12 @@ private fun SpendStackedTimeDialog(
                 }
 
                 if (bankedMins > 1) {
+                    val sliderMins = (selectedSecs / 60L).toInt().coerceIn(1, bankedMins)
                     Slider(
-                        value = selectedMins.coerceIn(1, bankedMins).toFloat(),
-                        onValueChange = { selectedMins = it.roundToInt().coerceIn(1, bankedMins) },
+                        value = sliderMins.toFloat(),
+                        onValueChange = {
+                            selectedSecs = (it.roundToInt().coerceIn(1, bankedMins)) * 60L
+                        },
                         valueRange = 1f..bankedMins.toFloat(),
                         colors = SliderDefaults.colors(
                             thumbColor = PureLumen,
@@ -1998,6 +2737,14 @@ private fun SpendStackedTimeDialog(
                         )
                     )
                 }
+
+                val safeChosen = selectedSecs.coerceIn(1L, safeBanked)
+                val remaining = (safeBanked - safeChosen).coerceAtLeast(0L)
+                Text(
+                    text = "Spending ${formatCompactDuration(safeChosen)} • ${formatCompactDuration(remaining)} stays stacked",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                    color = MutedAsh
+                )
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2010,9 +2757,15 @@ private fun SpendStackedTimeDialog(
                         modifier = Modifier.weight(1f)
                     )
                     MonolitePillButton(
-                        text = "Unlock ${selectedMins.coerceAtLeast(1)}m",
+                        text = "Unlock ${formatCompactDuration(safeChosen)}",
                         filled = true,
-                        onClick = { onSpendMinutes(selectedMins.coerceAtLeast(1)) },
+                        onClick = {
+                            if (safeChosen % 60L == 0L) {
+                                onSpendMinutes((safeChosen / 60L).toInt())
+                            } else {
+                                onSpendExactSeconds(safeChosen)
+                            }
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("confirm_spend_bank_button")
@@ -2030,9 +2783,9 @@ private fun SpendStackedTimeDialog(
                         modifier = Modifier.weight(1f)
                     )
                     MonolitePillButton(
-                        text = "Unlock ${bankedSeconds}s",
+                        text = "Unlock ${safeBanked}s",
                         filled = true,
-                        onClick = { onSpendExactSeconds(bankedSeconds) },
+                        onClick = { onSpendExactSeconds(safeBanked) },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -2167,11 +2920,18 @@ private fun CustomRatioDialog(
     var focusText by remember { mutableStateOf(initialFocusUnits.coerceIn(1, 180).toString()) }
     var appText by remember { mutableStateOf(initialAppUnits.coerceIn(1, initialFocusUnits.coerceAtLeast(1)).toString()) }
 
-    val parsedFocus = focusText.toIntOrNull()?.coerceIn(1, 180)
-    val parsedApp = appText.toIntOrNull()?.let { raw ->
-        if (parsedFocus != null) raw.coerceIn(1, parsedFocus) else raw.coerceIn(1, 180)
+    val rawFocus = focusText.toIntOrNull()
+    val rawApp = appText.toIntOrNull()
+    val parsedFocus = rawFocus?.takeIf { it in 1..180 }
+    val parsedApp = rawApp?.takeIf { parsedFocus != null && it in 1..parsedFocus }
+    val isValid = parsedFocus != null && parsedApp != null
+    val validationError = when {
+        focusText.isNotEmpty() && parsedFocus == null -> "Focus units must be between 1 and 180."
+        appText.isNotEmpty() && parsedFocus != null && parsedApp == null ->
+            "App units must be between 1 and $parsedFocus (≤ Focus)."
+        appText.isNotEmpty() && parsedApp == null -> "App units must be at least 1."
+        else -> null
     }
-    val isValid = parsedFocus != null && parsedApp != null && parsedApp <= parsedFocus
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = PureLumen,
@@ -2181,10 +2941,16 @@ private fun CustomRatioDialog(
         cursorColor = PureLumen
     )
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
         Column(
             modifier = Modifier
+                .padding(horizontal = 24.dp)
                 .fillMaxWidth()
+                .widthIn(max = 460.dp)
+                .verticalScroll(rememberScrollState())
                 .clip(RoundedCornerShape(24.dp))
                 .background(ObsidianElevated)
                 .border(1.dp, ObsidianBorder, RoundedCornerShape(24.dp))
@@ -2212,6 +2978,7 @@ private fun CustomRatioDialog(
                     value = focusText,
                     onValueChange = { input -> focusText = input.filter { it.isDigit() }.take(3) },
                     label = { Text("Focus (min)", color = SilverText) },
+                    isError = focusText.isNotEmpty() && parsedFocus == null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
@@ -2229,6 +2996,7 @@ private fun CustomRatioDialog(
                     value = appText,
                     onValueChange = { input -> appText = input.filter { it.isDigit() }.take(3) },
                     label = { Text("App (min)", color = SilverText) },
+                    isError = appText.isNotEmpty() && parsedApp == null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
@@ -2239,7 +3007,14 @@ private fun CustomRatioDialog(
                 )
             }
 
-            if (parsedFocus != null && parsedApp != null) {
+            if (validationError != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = validationError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = PureLumen
+                )
+            } else if (parsedFocus != null && parsedApp != null) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
                     text = "Preview: ${parsedFocus}m focus → ${parsedApp}m stacked app time",
@@ -2262,6 +3037,7 @@ private fun CustomRatioDialog(
                 MonolitePillButton(
                     text = "Apply Ratio",
                     filled = isValid,
+                    enabled = isValid,
                     onClick = {
                         if (parsedFocus != null && parsedApp != null) {
                             onConfirm(parsedFocus, parsedApp)

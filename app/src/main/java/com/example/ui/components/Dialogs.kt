@@ -10,18 +10,27 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.TimePickerDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,6 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.RoutineEntity
 import com.example.data.TaskEntity
 import com.example.ui.XpBottleState
@@ -44,6 +54,8 @@ import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PureLumen
 import com.example.ui.theme.SilverText
+import java.util.Calendar
+import java.util.Locale
 
 @Composable
 private fun monoliteFieldColors() = OutlinedTextFieldDefaults.colors(
@@ -70,6 +82,10 @@ fun RoutineEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .padding(horizontal = 24.dp)
+            .widthIn(max = 460.dp),
         containerColor = ObsidianCard,
         titleContentColor = PureLumen,
         textContentColor = SilverText,
@@ -81,7 +97,12 @@ fun RoutineEditorDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
@@ -119,11 +140,12 @@ fun RoutineEditorDialog(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
+                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(if (selected) PureLumen else ObsidianElevated)
                                     .border(1.dp, if (selected) PureLumen else ObsidianBorder, RoundedCornerShape(12.dp))
                                     .clickable { artKey = key }
-                                    .padding(vertical = 10.dp),
+                                    .padding(vertical = 10.dp, horizontal = 6.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
@@ -157,23 +179,27 @@ fun RoutineEditorDialog(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TaskEditorDialog(
     existingTask: TaskEntity? = null,
     showScheduledTime: Boolean = false,
     onDismiss: () -> Unit,
-    onConfirm: (title: String, xp: Int, scheduledTime: String, excludeFromFocusCharts: Boolean) -> Unit
+    onConfirm: (title: String, xp: Int, scheduledTime: String) -> Unit
 ) {
     var title by remember { mutableStateOf(existingTask?.title ?: "") }
     var xpText by remember { mutableStateOf((existingTask?.xp ?: 25).toString()) }
     var scheduledTime by remember { mutableStateOf(existingTask?.scheduledTime ?: "") }
-    var excludeFromFocusCharts by remember { mutableStateOf(existingTask?.excludeFromFocusCharts ?: false) }
+    var showTimePickerDialog by remember { mutableStateOf(false) }
     val parsedXp = xpText.toIntOrNull() ?: 0
     val isValid = title.isNotBlank() && parsedXp > 0
-    val context = androidx.compose.ui.platform.LocalContext.current
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .padding(horizontal = 24.dp)
+            .widthIn(max = 460.dp),
         containerColor = ObsidianCard,
         titleContentColor = PureLumen,
         textContentColor = SilverText,
@@ -185,7 +211,12 @@ fun TaskEditorDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
@@ -227,6 +258,7 @@ fun TaskEditorDialog(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (selected) PureLumen else ObsidianElevated)
                                 .border(1.dp, if (selected) PureLumen else ObsidianBorder, RoundedCornerShape(10.dp))
@@ -262,35 +294,12 @@ fun TaskEditorDialog(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(ObsidianElevated)
                                 .border(1.dp, ObsidianBorder, RoundedCornerShape(10.dp))
-                                .clickable {
-                                    val cal = java.util.Calendar.getInstance()
-                                    android.app.TimePickerDialog(
-                                        context,
-                                        android.R.style.Theme_Material_Dialog_Alert,
-                                        { _, hourOfDay, minute ->
-                                            val amPm = if (hourOfDay >= 12) "PM" else "AM"
-                                            val h12 = when {
-                                                hourOfDay == 0 -> 12
-                                                hourOfDay > 12 -> hourOfDay - 12
-                                                else -> hourOfDay
-                                            }
-                                            scheduledTime = String.format(
-                                                java.util.Locale.US,
-                                                "%02d:%02d %s",
-                                                h12,
-                                                minute,
-                                                amPm
-                                            )
-                                        },
-                                        cal.get(java.util.Calendar.HOUR_OF_DAY),
-                                        cal.get(java.util.Calendar.MINUTE),
-                                        false
-                                    ).show()
-                                }
-                                .padding(vertical = 8.dp),
+                                .clickable { showTimePickerDialog = true }
+                                .padding(vertical = 10.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -302,11 +311,12 @@ fun TaskEditorDialog(
                         if (scheduledTime.isNotBlank()) {
                             Box(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(ObsidianElevated)
                                     .border(1.dp, ObsidianBorder, RoundedCornerShape(10.dp))
                                     .clickable { scheduledTime = "" }
-                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
@@ -318,45 +328,6 @@ fun TaskEditorDialog(
                         }
                     }
                 }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(if (excludeFromFocusCharts) ObsidianElevated else ObsidianVoid)
-                        .border(
-                            width = 1.dp,
-                            color = if (excludeFromFocusCharts) PureLumen.copy(alpha = 0.55f) else ObsidianBorder,
-                            shape = RoundedCornerShape(14.dp)
-                        )
-                        .clickable { excludeFromFocusCharts = !excludeFromFocusCharts }
-                        .padding(horizontal = 10.dp, vertical = 8.dp)
-                        .testTag("task_exclude_focus_toggle"),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Checkbox(
-                        checked = excludeFromFocusCharts,
-                        onCheckedChange = { excludeFromFocusCharts = it },
-                        colors = CheckboxDefaults.colors(
-                            checkedColor = PureLumen,
-                            checkmarkColor = ObsidianVoid,
-                            uncheckedColor = ObsidianBorder
-                        )
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Separate Activity Chart Only",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = PureLumen
-                        )
-                        Text(
-                            text = "Exclude from Focus & Study hours/XP charts (e.g. Exercise)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SilverText
-                        )
-                    }
-                }
             }
         },
         confirmButton = {
@@ -365,7 +336,7 @@ fun TaskEditorDialog(
                 filled = isValid,
                 onClick = {
                     if (isValid) {
-                        onConfirm(title.trim(), parsedXp, scheduledTime.trim(), excludeFromFocusCharts)
+                        onConfirm(title.trim(), parsedXp, scheduledTime.trim())
                     }
                 },
                 modifier = Modifier.testTag("confirm_task_button")
@@ -377,6 +348,76 @@ fun TaskEditorDialog(
             }
         }
     )
+
+    if (showTimePickerDialog) {
+        val cal = remember { Calendar.getInstance() }
+        val timePickerState = rememberTimePickerState(
+            initialHour = cal.get(Calendar.HOUR_OF_DAY),
+            initialMinute = cal.get(Calendar.MINUTE),
+            is24Hour = false
+        )
+        AlertDialog(
+            onDismissRequest = { showTimePickerDialog = false },
+            containerColor = ObsidianCard,
+            titleContentColor = PureLumen,
+            textContentColor = SilverText,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text("Select Time", style = MaterialTheme.typography.titleLarge)
+            },
+            text = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    contentAlignment = Alignment.Center
+                ) {
+                    TimePicker(
+                        state = timePickerState,
+                        colors = TimePickerDefaults.colors(
+                            clockDialColor = ObsidianElevated,
+                            selectorColor = PureLumen,
+                            containerColor = ObsidianCard,
+                            clockDialSelectedContentColor = ObsidianVoid,
+                            clockDialUnselectedContentColor = PureLumen,
+                            periodSelectorBorderColor = ObsidianBorder,
+                            periodSelectorSelectedContainerColor = PureLumen,
+                            periodSelectorUnselectedContainerColor = ObsidianVoid,
+                            periodSelectorSelectedContentColor = ObsidianVoid,
+                            periodSelectorUnselectedContentColor = SilverText,
+                            timeSelectorSelectedContainerColor = PureLumen,
+                            timeSelectorUnselectedContainerColor = ObsidianElevated,
+                            timeSelectorSelectedContentColor = ObsidianVoid,
+                            timeSelectorUnselectedContentColor = PureLumen
+                        )
+                    )
+                }
+            },
+            confirmButton = {
+                MonolitePillButton(
+                    text = "Set Time",
+                    filled = true,
+                    onClick = {
+                        val hourOfDay = timePickerState.hour
+                        val minute = timePickerState.minute
+                        val amPm = if (hourOfDay >= 12) "PM" else "AM"
+                        val h12 = when {
+                            hourOfDay == 0 -> 12
+                            hourOfDay > 12 -> hourOfDay - 12
+                            else -> hourOfDay
+                        }
+                        scheduledTime = String.format(Locale.US, "%02d:%02d %s", h12, minute, amPm)
+                        showTimePickerDialog = false
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showTimePickerDialog = false }) {
+                    Text("Cancel", color = SilverText)
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -391,6 +432,10 @@ fun EvaluateDayDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .padding(horizontal = 24.dp)
+            .widthIn(max = 460.dp),
         containerColor = ObsidianCard,
         titleContentColor = PureLumen,
         textContentColor = SilverText,
@@ -411,7 +456,12 @@ fun EvaluateDayDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

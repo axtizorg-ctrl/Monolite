@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -130,11 +131,20 @@ fun BottleScreen(
                         .padding(horizontal = 20.dp, vertical = 22.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    AnimatedXpBottle(
-                        fillFraction = uiState.bottle.fillFraction,
-                        earnedXp = uiState.bottle.earnedXpToday,
-                        totalXp = uiState.bottle.totalPlannedXpToday
-                    )
+                    BoxWithConstraints(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val bWidth = minOf(maxWidth * 0.56f, 178.dp).coerceAtLeast(126.dp)
+                        val bHeight = bWidth * 1.52f
+                        AnimatedXpBottle(
+                            fillFraction = uiState.bottle.fillFraction,
+                            earnedXp = uiState.bottle.earnedXpToday,
+                            totalXp = uiState.bottle.totalPlannedXpToday,
+                            bottleWidth = bWidth,
+                            bottleHeight = bHeight
+                        )
+                    }
 
                     Spacer(modifier = Modifier.height(16.dp))
 
@@ -340,10 +350,7 @@ private fun DailyEvaluationCard(
                         color = SilverText
                     )
                 }
-                IconButton(
-                    onClick = onDelete,
-                    modifier = Modifier.size(36.dp)
-                ) {
+                IconButton(onClick = onDelete) {
                     Icon(
                         imageVector = Icons.Outlined.DeleteOutline,
                         contentDescription = "Delete evaluation",

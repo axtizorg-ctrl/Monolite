@@ -12,38 +12,52 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ShowChart
+import androidx.compose.material.icons.automirrored.outlined.ShowChart
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Loop
 import androidx.compose.material.icons.filled.Science
-import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Loop
 import androidx.compose.material.icons.outlined.Science
-import androidx.compose.material.icons.outlined.ShowChart
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -56,6 +70,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,7 +95,10 @@ import com.example.ui.components.RoutineEditorDialog
 import com.example.ui.components.XpPulseBanner
 import com.example.ui.screens.BottleScreen
 import com.example.ui.screens.FocusScreen
+import com.example.ui.screens.HabitDetailScreen
+import com.example.ui.screens.HabitsScreen
 import com.example.ui.screens.MoneyScreen
+import com.example.ui.screens.MonoliteLogoMark
 import com.example.ui.screens.NormalTasksScreen
 import com.example.ui.screens.RoutineDetailScreen
 import com.example.ui.screens.RoutinesScreen
@@ -97,13 +115,16 @@ import kotlinx.coroutines.delay
 object MonoliteRoutes {
     const val ROUTINES = "routines"
     const val TASKS = "tasks"
+    const val HABITS = "habits"
     const val FOCUS = "focus"
     const val MONEY = "money"
     const val BOTTLE = "bottle"
     const val STREAK = "streak"
     const val ROUTINE_DETAIL = "routine_detail/{routineId}"
+    const val HABIT_DETAIL = "habit_detail/{habitId}"
 
     fun routineDetail(routineId: Long): String = "routine_detail/$routineId"
+    fun habitDetail(habitId: Long): String = "habit_detail/$habitId"
 }
 
 @Composable
@@ -150,168 +171,280 @@ fun MonoliteApp(
         }
     }
 
-    val showMainBottomBar = currentRoute in setOf(
+    val showMainNav = currentRoute in setOf(
         MonoliteRoutes.ROUTINES,
         MonoliteRoutes.TASKS,
+        MonoliteRoutes.HABITS,
         MonoliteRoutes.FOCUS,
         MonoliteRoutes.MONEY,
         MonoliteRoutes.BOTTLE,
         MonoliteRoutes.STREAK
     )
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    val navigateToTab: (String) -> Unit = { route ->
+        if (currentRoute != route) {
+            navController.navigate(route) {
+                popUpTo(MonoliteRoutes.ROUTINES) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useNavRail = maxWidth >= 600.dp
+        val topAndSideCutout = WindowInsets.statusBars.union(
+            WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+        )
+        val scaffoldInsets = if (useNavRail && showMainNav) {
+            topAndSideCutout.union(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom + WindowInsetsSides.Right))
+        } else {
+            topAndSideCutout
+        }
+
         ObsidianAtmosphere()
 
-        Scaffold(
-            containerColor = Color.Transparent,
-            contentWindowInsets = WindowInsets.statusBars,
-            bottomBar = {
-                if (showMainBottomBar) {
-                    MonoliteMainBottomBar(
-                        currentRoute = currentRoute,
-                        onNavigate = { route ->
-                            if (currentRoute != route) {
-                                navController.navigate(route) {
-                                    popUpTo(MonoliteRoutes.ROUTINES) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            }
-                        }
-                    )
-                }
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (useNavRail && showMainNav) {
+                MonoliteNavigationRail(
+                    currentRoute = currentRoute,
+                    onNavigate = navigateToTab
+                )
             }
-        ) { innerPadding ->
-            NavHost(
-                navController = navController,
-                startDestination = MonoliteRoutes.ROUTINES,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                enterTransition = {
-                    fadeIn(tween(320, easing = FastOutSlowInEasing)) +
-                        scaleIn(initialScale = 0.96f, animationSpec = tween(320, easing = FastOutSlowInEasing)) +
-                        slideInHorizontally(tween(320, easing = FastOutSlowInEasing)) { it / 12 }
-                },
-                exitTransition = {
-                    fadeOut(tween(240, easing = FastOutSlowInEasing)) +
-                        scaleOut(targetScale = 0.97f, animationSpec = tween(240))
-                },
-                popEnterTransition = {
-                    fadeIn(tween(320, easing = FastOutSlowInEasing)) +
-                        scaleIn(initialScale = 0.96f, animationSpec = tween(320, easing = FastOutSlowInEasing))
-                },
-                popExitTransition = {
-                    fadeOut(tween(240, easing = FastOutSlowInEasing)) +
-                        slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 10 }
+
+            Scaffold(
+                modifier = Modifier.weight(1f),
+                containerColor = Color.Transparent,
+                contentWindowInsets = scaffoldInsets,
+                bottomBar = {
+                    if (showMainNav && !useNavRail) {
+                        MonoliteMainBottomBar(
+                            currentRoute = currentRoute,
+                            onNavigate = navigateToTab
+                        )
+                    }
                 }
-            ) {
-                composable(MonoliteRoutes.ROUTINES) {
-                    RoutinesScreen(
-                        uiState = uiState,
-                        onOpenRoutine = { id ->
-                            navController.navigate(MonoliteRoutes.routineDetail(id))
-                        },
-                        onCreateRoutineClick = { showCreateRoutineDialog = true },
-                        onOpenBottle = {
-                            navController.navigate(MonoliteRoutes.BOTTLE) {
-                                popUpTo(MonoliteRoutes.ROUTINES) { saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
+            ) { innerPadding ->
+                NavHost(
+                    navController = navController,
+                    startDestination = MonoliteRoutes.ROUTINES,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                    enterTransition = {
+                        fadeIn(tween(320, easing = FastOutSlowInEasing)) +
+                            scaleIn(initialScale = 0.96f, animationSpec = tween(320, easing = FastOutSlowInEasing)) +
+                            slideInHorizontally(tween(320, easing = FastOutSlowInEasing)) { it / 12 }
+                    },
+                    exitTransition = {
+                        fadeOut(tween(240, easing = FastOutSlowInEasing)) +
+                            scaleOut(targetScale = 0.97f, animationSpec = tween(240))
+                    },
+                    popEnterTransition = {
+                        fadeIn(tween(320, easing = FastOutSlowInEasing)) +
+                            scaleIn(initialScale = 0.96f, animationSpec = tween(320, easing = FastOutSlowInEasing))
+                    },
+                    popExitTransition = {
+                        fadeOut(tween(240, easing = FastOutSlowInEasing)) +
+                            slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 10 }
+                    }
+                ) {
+                    composable(MonoliteRoutes.ROUTINES) {
+                        RoutinesScreen(
+                            uiState = uiState,
+                            onOpenRoutine = { id ->
+                                navController.navigate(MonoliteRoutes.routineDetail(id))
+                            },
+                            onCreateRoutineClick = { showCreateRoutineDialog = true },
+                            onOpenBottle = {
+                                navigateToTab(MonoliteRoutes.BOTTLE)
                             }
-                        }
-                    )
-                }
+                        )
+                    }
 
-                composable(MonoliteRoutes.TASKS) {
-                    NormalTasksScreen(
-                        uiState = uiState,
-                        onAddTask = { title, xp, exclude -> viewModel.addTask(null, title, xp, excludeFromFocusCharts = exclude) },
-                        onUpdateTask = { task, title, xp, exclude -> viewModel.updateTask(task, title, xp, excludeFromFocusCharts = exclude) },
-                        onToggleTask = { task -> viewModel.toggleTask(task) },
-                        onDeleteTask = { id -> viewModel.deleteTask(id) },
-                        onAddGoal = { title, period, note -> viewModel.addGoal(title, period, note) },
-                        onUpdateGoal = { goal, title, note -> viewModel.updateGoal(goal, title, note) },
-                        onToggleGoal = { goal -> viewModel.toggleGoal(goal) },
-                        onDeleteGoal = { id -> viewModel.deleteGoal(id) },
-                        onReplayMilestone = { record -> viewModel.replayMilestoneCelebration(record) },
-                        onDeleteMilestone = { id -> viewModel.deleteMilestoneRecord(id) },
-                        onTriggerMonthEndCheck = { viewModel.triggerManualMonthEndCheck() },
-                        onReplayMonthEndReview = { review -> viewModel.replayMonthEndReview(review) }
-                    )
-                }
+                    composable(MonoliteRoutes.TASKS) {
+                        NormalTasksScreen(
+                            uiState = uiState,
+                            onAddTask = { title, xp -> viewModel.addTask(null, title, xp) },
+                            onUpdateTask = { task, title, xp -> viewModel.updateTask(task, title, xp) },
+                            onToggleTask = { task -> viewModel.toggleTask(task) },
+                            onDeleteTask = { id -> viewModel.deleteTask(id) },
+                            onAddGoal = { title, period, note -> viewModel.addGoal(title, period, note) },
+                            onUpdateGoal = { goal, title, note -> viewModel.updateGoal(goal, title, note) },
+                            onToggleGoal = { goal -> viewModel.toggleGoal(goal) },
+                            onDeleteGoal = { id -> viewModel.deleteGoal(id) },
+                            onReplayMilestone = { record -> viewModel.replayMilestoneCelebration(record) },
+                            onDeleteMilestone = { id -> viewModel.deleteMilestoneRecord(id) },
+                            onTriggerMonthEndCheck = { viewModel.triggerManualMonthEndCheck() },
+                            onReplayMonthEndReview = { review -> viewModel.replayMonthEndReview(review) }
+                        )
+                    }
 
-                composable(MonoliteRoutes.FOCUS) {
-                    FocusScreen(
-                        uiState = uiState,
-                        openFocusTrigger = openFocusTrigger,
-                        onSelectPreset = { preset -> viewModel.selectPomodoroPreset(preset) },
-                        onCreateCustomPreset = { name, focusMins, restMins ->
-                            viewModel.createCustomPomodoroPreset(name, focusMins, restMins)
-                        },
-                        onDeleteCustomPreset = { id -> viewModel.deleteCustomPomodoroPreset(id) },
-                        onSelectLinkedTask = { task, source -> viewModel.selectLinkedTask(task, source) },
-                        onToggleRunning = { viewModel.togglePomodoroRunning() },
-                        onResetPomodoro = { viewModel.resetPomodoro() },
-                        onSkipRest = { viewModel.skipRestToFocus() },
-                        onCompleteTaskViaPomodoro = { viewModel.completeTaskViaPomodoro() },
-                        onToggleWhiteNoise = { viewModel.toggleWhiteNoiseManual() },
-                        onSetWhiteNoiseAutoPlay = { enabled -> viewModel.setWhiteNoiseAutoPlay(enabled) },
-                        onSetWhiteNoiseVolume = { vol -> viewModel.setWhiteNoiseVolume(vol) },
-                        onSetWhiteNoiseProfile = { profile -> viewModel.setWhiteNoiseProfile(profile) },
-                        onToggleBlockedApp = { app, blocked -> viewModel.toggleBlockedApp(app, blocked) },
-                        onSetExchangeMode = { mode -> viewModel.setExchangeMode(mode) },
-                        onSetCustomRatio = { focusUnits, appUnits ->
-                            viewModel.setCustomExchangeRatio(focusUnits, appUnits)
-                        },
-                        onSpendStackedMinutes = { mins -> viewModel.spendStackedScreenMinutes(mins) },
-                        onSpendStackedSeconds = { secs -> viewModel.spendStackedScreenSeconds(secs) },
-                        onLockBlockedAppsNow = { viewModel.lockBlockedAppsNow() },
-                        onReloadInstalledApps = { viewModel.reloadInstalledApps() }
-                    )
-                }
+                    composable(MonoliteRoutes.HABITS) {
+                        HabitsScreen(
+                            uiState = uiState,
+                            onOpenHabitDetail = { habitId ->
+                                navController.navigate(MonoliteRoutes.habitDetail(habitId))
+                            },
+                            onCreateHabit = { title, desc, type, expected, unit, maxXp, schedType, mask, interval, startKey, endKey ->
+                                viewModel.createHabit(
+                                    title = title,
+                                    description = desc,
+                                    habitType = type,
+                                    expectedValue = expected,
+                                    unitLabel = unit,
+                                    maxXp = maxXp,
+                                    scheduleType = schedType,
+                                    weekdaysMask = mask,
+                                    intervalDays = interval,
+                                    startDateKey = startKey,
+                                    endDateKey = endKey
+                                )
+                            },
+                            onLogQuantityDelta = { habitId, delta -> viewModel.logHabitQuantityDelta(habitId, delta) },
+                            onSetQuantityExact = { habitId, exact -> viewModel.setHabitDailyQuantityExact(habitId, exact) },
+                            onStartTimer = { habitId -> viewModel.startHabitTimer(habitId) },
+                            onPauseTimer = { viewModel.pauseHabitTimer() },
+                            onStopAndSaveTimer = { viewModel.stopAndSaveHabitTimer() },
+                            onDiscardTimer = { viewModel.discardHabitTimer() },
+                            onLogManualDuration = { habitId, secs -> viewModel.logHabitManualDuration(habitId, secs) },
+                            onTogglePaused = { habit -> viewModel.toggleHabitPaused(habit) }
+                        )
+                    }
 
-                composable(MonoliteRoutes.MONEY) {
-                    MoneyScreen(
-                        uiState = uiState,
-                        onSaveBudget = { total, symbol -> viewModel.saveMoneyBudget(total, symbol) },
-                        onAddAllocation = { cat, amt, note -> viewModel.addMoneyAllocation(cat, amt, note) },
-                        onUpdateAllocation = { alloc, cat, amt, note -> viewModel.updateMoneyAllocation(alloc, cat, amt, note) },
-                        onDeleteAllocation = { id -> viewModel.deleteMoneyAllocation(id) }
-                    )
-                }
+                    composable(
+                        route = MonoliteRoutes.HABIT_DETAIL,
+                        arguments = listOf(navArgument("habitId") { type = NavType.LongType })
+                    ) { entry ->
+                        val habitId = entry.arguments?.getLong("habitId") ?: -1L
+                        val item = uiState.habits.allItemsById[habitId]
+                        val occurrences = uiState.habits.allOccurrencesByHabitId[habitId].orEmpty()
+                        val pauseIntervals = uiState.habits.pauseIntervalsByHabitId[habitId].orEmpty()
+                        val progressEntries by remember(habitId) {
+                            viewModel.observeHabitProgressEntries(habitId)
+                        }.collectAsStateWithLifecycle(initialValue = emptyList())
+                        val timeSessions by remember(habitId) {
+                            viewModel.observeHabitTimeSessions(habitId)
+                        }.collectAsStateWithLifecycle(initialValue = emptyList())
+                        HabitDetailScreen(
+                            item = item,
+                            occurrences = occurrences,
+                            progressEntries = progressEntries,
+                            timeSessions = timeSessions,
+                            todayDateKey = uiState.todayDateKey,
+                            onBack = { navController.popBackStack() },
+                            onUpdateForwardOnly = { existing, title, desc, expected, unit, maxXp, schedType, mask, interval, startKey, endKey ->
+                                viewModel.updateHabitForwardOnly(
+                                    existing = existing,
+                                    title = title,
+                                    description = desc,
+                                    expectedValue = expected,
+                                    unitLabel = unit,
+                                    maxXp = maxXp,
+                                    scheduleType = schedType,
+                                    weekdaysMask = mask,
+                                    intervalDays = interval,
+                                    startDateKey = startKey,
+                                    endDateKey = endKey
+                                )
+                            },
+                            onTogglePaused = { habit -> viewModel.toggleHabitPaused(habit) },
+                            onToggleArchived = { habit -> viewModel.toggleHabitArchived(habit) },
+                            onDeletePreserveHistory = { id -> viewModel.deleteHabitPreserveHistory(id) },
+                            pauseIntervals = pauseIntervals
+                        )
+                    }
 
-                composable(MonoliteRoutes.BOTTLE) {
-                    BottleScreen(
-                        uiState = uiState,
-                        onEvaluateDay = { note, resetAfter -> viewModel.evaluateDay(note, resetAfter) },
-                        onResetCheckboxes = { viewModel.resetDayCheckboxes() },
-                        onDeleteEvaluation = { id -> viewModel.deleteEvaluation(id) }
-                    )
-                }
+                    composable(MonoliteRoutes.FOCUS) {
+                        FocusScreen(
+                            uiState = uiState,
+                            openFocusTrigger = openFocusTrigger,
+                            onSelectPreset = { preset -> viewModel.selectPomodoroPreset(preset) },
+                            onCreateCustomPreset = { name, focusMins, restMins ->
+                                viewModel.createCustomPomodoroPreset(name, focusMins, restMins)
+                            },
+                            onDeleteCustomPreset = { id -> viewModel.deleteCustomPomodoroPreset(id) },
+                            onSelectLinkedTask = { task, source -> viewModel.selectLinkedTask(task, source) },
+                            onToggleRunning = { viewModel.togglePomodoroRunning() },
+                            onResetPomodoro = { viewModel.resetPomodoro() },
+                            onSkipRest = { viewModel.skipRestToFocus() },
+                            onCompleteTaskViaPomodoro = { viewModel.completeTaskViaPomodoro() },
+                            onToggleWhiteNoise = { viewModel.toggleWhiteNoiseManual() },
+                            onSetWhiteNoiseAutoPlay = { enabled -> viewModel.setWhiteNoiseAutoPlay(enabled) },
+                            onSetWhiteNoiseVolume = { vol -> viewModel.setWhiteNoiseVolume(vol) },
+                            onSetWhiteNoiseProfile = { profile -> viewModel.setWhiteNoiseProfile(profile) },
+                            onToggleBlockedApp = { app, blocked -> viewModel.toggleBlockedApp(app, blocked) },
+                            onSetExchangeMode = { mode -> viewModel.setExchangeMode(mode) },
+                            onSetCustomRatio = { focusUnits, appUnits ->
+                                viewModel.setCustomExchangeRatio(focusUnits, appUnits)
+                            },
+                            onSpendStackedMinutes = { mins -> viewModel.spendStackedScreenMinutes(mins) },
+                            onSpendStackedSeconds = { secs -> viewModel.spendStackedScreenSeconds(secs) },
+                            onLockBlockedAppsNow = { viewModel.lockBlockedAppsNow() },
+                            onReloadInstalledApps = { viewModel.reloadInstalledApps() },
+                            onResolveAppIcon = { pkg -> viewModel.resolveAppIcon(pkg) },
+                            onTogglePredefinedDomain = { domain, name, enabled ->
+                                viewModel.togglePredefinedBlockedDomain(domain, name, enabled)
+                            },
+                            onAddCustomDomain = { raw, includeSubdomains ->
+                                viewModel.addCustomBlockedDomain(raw, includeSubdomains)
+                            },
+                            onSetDomainEnabled = { rule, enabled ->
+                                viewModel.setBlockedDomainEnabled(rule, enabled)
+                            },
+                            onSetDomainIncludeSubdomains = { rule, includeSubdomains ->
+                                viewModel.setBlockedDomainIncludeSubdomains(rule, includeSubdomains)
+                            },
+                            onRemoveBlockedDomain = { domain ->
+                                viewModel.removeBlockedDomain(domain)
+                            },
+                            onVpnConsentResult = { granted -> viewModel.onVpnConsentResult(granted) },
+                            onStopWebsiteVpn = { viewModel.stopWebsiteVpn() }
+                        )
+                    }
 
-                composable(MonoliteRoutes.STREAK) {
-                    StreakScreen(uiState = uiState)
-                }
+                    composable(MonoliteRoutes.MONEY) {
+                        MoneyScreen(
+                            uiState = uiState,
+                            onSaveBudget = { total, symbol -> viewModel.saveMoneyBudget(total, symbol) },
+                            onAddAllocation = { cat, amt, note -> viewModel.addMoneyAllocation(cat, amt, note) },
+                            onUpdateAllocation = { alloc, cat, amt, note -> viewModel.updateMoneyAllocation(alloc, cat, amt, note) },
+                            onDeleteAllocation = { id -> viewModel.deleteMoneyAllocation(id) }
+                        )
+                    }
 
-                composable(
-                    route = MonoliteRoutes.ROUTINE_DETAIL,
-                    arguments = listOf(navArgument("routineId") { type = NavType.LongType })
-                ) { entry ->
-                    val routineId = entry.arguments?.getLong("routineId") ?: -1L
-                    val routineProgress = uiState.routines.find { it.routine.id == routineId }
-                    RoutineDetailScreen(
-                        routineProgress = routineProgress,
-                        onBack = { navController.popBackStack() },
-                        onUploadPhoto = { id, uri -> viewModel.uploadRoutinePhoto(id, uri) },
-                        onRemovePhoto = { routine -> viewModel.removeRoutinePhoto(routine) },
-                        onUpdateRoutine = { routine, title, subtitle -> viewModel.updateRoutine(routine, title, subtitle) },
-                        onDeleteRoutine = { routine -> viewModel.deleteRoutine(routine) },
-                        onAddTask = { id, title, xp, time, exclude -> viewModel.addTask(id, title, xp, time, exclude) },
-                        onUpdateTask = { task, title, xp, time, exclude -> viewModel.updateTask(task, title, xp, time, exclude) },
-                        onToggleTask = { task -> viewModel.toggleTask(task) },
-                        onDeleteTask = { id -> viewModel.deleteTask(id) }
-                    )
+                    composable(MonoliteRoutes.BOTTLE) {
+                        BottleScreen(
+                            uiState = uiState,
+                            onEvaluateDay = { note, resetAfter -> viewModel.evaluateDay(note, resetAfter) },
+                            onResetCheckboxes = { viewModel.resetDayCheckboxes() },
+                            onDeleteEvaluation = { id -> viewModel.deleteEvaluation(id) }
+                        )
+                    }
+
+                    composable(MonoliteRoutes.STREAK) {
+                        StreakScreen(uiState = uiState)
+                    }
+
+                    composable(
+                        route = MonoliteRoutes.ROUTINE_DETAIL,
+                        arguments = listOf(navArgument("routineId") { type = NavType.LongType })
+                    ) { entry ->
+                        val routineId = entry.arguments?.getLong("routineId") ?: -1L
+                        val routineProgress = uiState.routines.find { it.routine.id == routineId }
+                        RoutineDetailScreen(
+                            routineProgress = routineProgress,
+                            onBack = { navController.popBackStack() },
+                            onUploadPhoto = { id, uri -> viewModel.uploadRoutinePhoto(id, uri) },
+                            onRemovePhoto = { routine -> viewModel.removeRoutinePhoto(routine) },
+                            onUpdateRoutine = { routine, title, subtitle -> viewModel.updateRoutine(routine, title, subtitle) },
+                            onDeleteRoutine = { routine -> viewModel.deleteRoutine(routine) },
+                            onAddTask = { id, title, xp, time -> viewModel.addTask(id, title, xp, time) },
+                            onUpdateTask = { task, title, xp, time -> viewModel.updateTask(task, title, xp, time) },
+                            onToggleTask = { task -> viewModel.toggleTask(task) },
+                            onDeleteTask = { id -> viewModel.deleteTask(id) }
+                        )
+                    }
                 }
             }
         }
@@ -320,8 +453,8 @@ fun MonoliteApp(
             event = xpPulse,
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .windowInsetsPadding(WindowInsets.statusBars)
-                .padding(top = 12.dp)
+                .windowInsetsPadding(topAndSideCutout)
+                .padding(top = 12.dp, start = 16.dp, end = 16.dp)
         )
 
         activeMilestoneCelebration?.let { milestone ->
@@ -352,84 +485,157 @@ fun MonoliteApp(
     }
 }
 
+private data class NavDestinationSpec(
+    val route: String,
+    val labelRes: Int,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String
+)
+
+private val mainNavDestinations = listOf(
+    NavDestinationSpec(MonoliteRoutes.ROUTINES, R.string.nav_routines, Icons.Filled.GridView, Icons.Outlined.GridView, "nav_tab_routines"),
+    NavDestinationSpec(MonoliteRoutes.TASKS, R.string.nav_tasks, Icons.Filled.CheckCircle, Icons.Outlined.CheckCircle, "nav_tab_tasks"),
+    NavDestinationSpec(MonoliteRoutes.HABITS, R.string.nav_habits, Icons.Filled.Loop, Icons.Outlined.Loop, "nav_tab_habits"),
+    NavDestinationSpec(MonoliteRoutes.FOCUS, R.string.nav_focus, Icons.Filled.Timer, Icons.Outlined.Timer, "nav_tab_focus"),
+    NavDestinationSpec(MonoliteRoutes.MONEY, R.string.nav_money, Icons.Filled.AccountBalanceWallet, Icons.Outlined.AccountBalanceWallet, "nav_tab_money"),
+    NavDestinationSpec(MonoliteRoutes.BOTTLE, R.string.nav_bottle, Icons.Filled.Science, Icons.Outlined.Science, "nav_tab_bottle"),
+    NavDestinationSpec(MonoliteRoutes.STREAK, R.string.nav_streak, Icons.AutoMirrored.Filled.ShowChart, Icons.AutoMirrored.Outlined.ShowChart, "nav_tab_streak")
+)
+
+@Composable
+private fun MonoliteNavigationRail(
+    currentRoute: String,
+    onNavigate: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .background(ObsidianSurface.copy(alpha = 0.96f))
+            .border(1.dp, ObsidianBorderSubtle)
+            .windowInsetsPadding(
+                WindowInsets.statusBars
+                    .union(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom + WindowInsetsSides.Left))
+                    .union(WindowInsets.displayCutout.only(WindowInsetsSides.Left + WindowInsetsSides.Top))
+            )
+            .width(88.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp, vertical = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        MonoliteLogoMark(modifier = Modifier.size(22.dp))
+        Spacer(modifier = Modifier.height(6.dp))
+
+        mainNavDestinations.forEach { dest ->
+            val selected = currentRoute == dest.route
+            val label = stringResource(dest.labelRes)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(if (selected) PureLumen else ObsidianCard)
+                    .border(
+                        width = 1.dp,
+                        color = if (selected) PureLumen else ObsidianBorderSubtle,
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                    .clickable { onNavigate(dest.route) }
+                    .padding(horizontal = 4.dp, vertical = 8.dp)
+                    .testTag(dest.testTag),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                    contentDescription = label,
+                    tint = if (selected) ObsidianVoid else SilverText,
+                    modifier = Modifier.size(19.dp)
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = if (selected) ObsidianVoid else SilverText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun MonoliteMainBottomBar(
     currentRoute: String,
     onNavigate: (String) -> Unit
 ) {
-    Box(
+    val fontScale = LocalDensity.current.fontScale
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .background(ObsidianSurface.copy(alpha = 0.96f))
             .border(1.dp, ObsidianBorderSubtle)
-            .windowInsetsPadding(WindowInsets.navigationBars)
-            .padding(horizontal = 8.dp, vertical = 10.dp),
+            .windowInsetsPadding(
+                WindowInsets.navigationBars.union(
+                    WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)
+                )
+            )
+            .padding(horizontal = 6.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 600.dp)
-                .clip(RoundedCornerShape(50))
-                .background(ObsidianCard)
-                .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            BottomNavTabItem(
-                label = stringResource(R.string.nav_routines),
-                selected = currentRoute == MonoliteRoutes.ROUTINES,
-                icon = if (currentRoute == MonoliteRoutes.ROUTINES) Icons.Filled.GridView else Icons.Outlined.GridView,
-                onClick = { onNavigate(MonoliteRoutes.ROUTINES) },
+        val fitAllWithoutScroll = maxWidth >= 336.dp && fontScale <= 1.25f
+        if (fitAllWithoutScroll) {
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .testTag("nav_tab_routines")
-            )
-            BottomNavTabItem(
-                label = stringResource(R.string.nav_tasks),
-                selected = currentRoute == MonoliteRoutes.TASKS,
-                icon = if (currentRoute == MonoliteRoutes.TASKS) Icons.Filled.CheckCircle else Icons.Outlined.CheckCircle,
-                onClick = { onNavigate(MonoliteRoutes.TASKS) },
+                    .fillMaxWidth()
+                    .widthIn(max = 600.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(ObsidianCard)
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                mainNavDestinations.forEach { dest ->
+                    val selected = currentRoute == dest.route
+                    val label = stringResource(dest.labelRes)
+                    BottomNavTabItem(
+                        label = label,
+                        selected = selected,
+                        icon = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                        onClick = { onNavigate(dest.route) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag(dest.testTag)
+                    )
+                }
+            }
+        } else {
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .testTag("nav_tab_tasks")
-            )
-            BottomNavTabItem(
-                label = stringResource(R.string.nav_focus),
-                selected = currentRoute == MonoliteRoutes.FOCUS,
-                icon = if (currentRoute == MonoliteRoutes.FOCUS) Icons.Filled.Timer else Icons.Outlined.Timer,
-                onClick = { onNavigate(MonoliteRoutes.FOCUS) },
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("nav_tab_focus")
-            )
-            BottomNavTabItem(
-                label = stringResource(R.string.nav_money),
-                selected = currentRoute == MonoliteRoutes.MONEY,
-                icon = if (currentRoute == MonoliteRoutes.MONEY) Icons.Filled.AccountBalanceWallet else Icons.Outlined.AccountBalanceWallet,
-                onClick = { onNavigate(MonoliteRoutes.MONEY) },
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("nav_tab_money")
-            )
-            BottomNavTabItem(
-                label = stringResource(R.string.nav_bottle),
-                selected = currentRoute == MonoliteRoutes.BOTTLE,
-                icon = if (currentRoute == MonoliteRoutes.BOTTLE) Icons.Filled.Science else Icons.Outlined.Science,
-                onClick = { onNavigate(MonoliteRoutes.BOTTLE) },
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("nav_tab_bottle")
-            )
-            BottomNavTabItem(
-                label = stringResource(R.string.nav_streak),
-                selected = currentRoute == MonoliteRoutes.STREAK,
-                icon = if (currentRoute == MonoliteRoutes.STREAK) Icons.Filled.ShowChart else Icons.Outlined.ShowChart,
-                onClick = { onNavigate(MonoliteRoutes.STREAK) },
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("nav_tab_streak")
-            )
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(50))
+                    .background(ObsidianCard)
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
+                    .horizontalScroll(rememberScrollState())
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                mainNavDestinations.forEach { dest ->
+                    val selected = currentRoute == dest.route
+                    val label = stringResource(dest.labelRes)
+                    BottomNavTabItem(
+                        label = label,
+                        selected = selected,
+                        icon = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                        onClick = { onNavigate(dest.route) },
+                        modifier = Modifier
+                            .widthIn(min = 52.dp)
+                            .testTag(dest.testTag)
+                    )
+                }
+            }
         }
     }
 }
@@ -444,11 +650,12 @@ private fun BottomNavTabItem(
 ) {
     Column(
         modifier = modifier
-            .height(50.dp)
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(50))
             .background(if (selected) PureLumen else ObsidianCard)
             .clickable(onClick = onClick)
-            .padding(horizontal = 2.dp),
+            .padding(horizontal = 3.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -456,14 +663,15 @@ private fun BottomNavTabItem(
             imageVector = icon,
             contentDescription = label,
             tint = if (selected) ObsidianVoid else SilverText,
-            modifier = Modifier.size(17.dp)
+            modifier = Modifier.size(16.dp)
         )
         Spacer(modifier = Modifier.height(2.dp))
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge.copy(fontSize = 9.5.sp),
+            style = MaterialTheme.typography.labelLarge.copy(fontSize = 8.5.sp),
             color = if (selected) ObsidianVoid else SilverText,
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
     }

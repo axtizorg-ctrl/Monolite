@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.AddAPhoto
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,6 +50,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -56,6 +58,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
 import com.example.data.TaskEntity
 import com.example.ui.RingPortionCalculator
@@ -359,8 +362,16 @@ fun LuminousProgressRing(
                         photoPath?.let { File(it) }?.takeIf { it.exists() }
                     }
                     if (customFile != null) {
+                        val context = LocalContext.current
+                        val request = remember(customFile.path, customFile.lastModified()) {
+                            ImageRequest.Builder(context)
+                                .data(customFile)
+                                .size(640)
+                                .crossfade(true)
+                                .build()
+                        }
                         AsyncImage(
-                            model = customFile,
+                            model = request,
                             contentDescription = "Routine photo",
                             contentScale = ContentScale.Crop,
                             colorFilter = ColorFilter.colorMatrix(bwMatrix),
@@ -469,12 +480,13 @@ fun LuminousProgressRing(
             Spacer(modifier = Modifier.height(14.dp))
             Row(
                 modifier = Modifier
+                    .minimumInteractiveComponentSize()
                     .testTag("upload_photo_button")
                     .clip(RoundedCornerShape(50))
                     .background(ObsidianCard)
                     .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
                     .clickable(onClick = onPhotoClick)
-                    .padding(horizontal = 16.dp, vertical = 9.dp),
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -563,8 +575,15 @@ fun MiniRoutineRing(
                 photoPath?.let { File(it) }?.takeIf { it.exists() }
             }
             if (customFile != null) {
+                val context = LocalContext.current
+                val request = remember(customFile.path, customFile.lastModified()) {
+                    ImageRequest.Builder(context)
+                        .data(customFile)
+                        .size(200)
+                        .build()
+                }
                 AsyncImage(
-                    model = customFile,
+                    model = request,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     colorFilter = ColorFilter.colorMatrix(bwMatrix),

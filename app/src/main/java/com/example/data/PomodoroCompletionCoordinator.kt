@@ -45,9 +45,11 @@ object PomodoroCompletionCoordinator {
             allowanceStore.setFocusSessionActive(false)
             PomodoroAlarmScheduler.cancel(appContext)
 
+            val db = MonoliteDatabase.getInstance(appContext)
             val repo = MonoliteRepository(
                 context = appContext,
-                dao = MonoliteDatabase.getInstance(appContext).monoliteDao()
+                dao = db.monoliteDao(),
+                database = db
             )
             val completed = claimed.completedSnapshot
 
@@ -116,19 +118,19 @@ object PomodoroAlarmScheduler {
         val appContext = context.applicationContext
         val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val pendingIntent = buildPendingIntent(appContext) ?: return
-        val triggerAtMillis = System.currentTimeMillis() + (remainingSeconds * 1000L)
+        val triggerAtElapsed = android.os.SystemClock.elapsedRealtime() + (remainingSeconds * 1000L)
 
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 alarmManager.setAndAllowWhileIdle(
-                    AlarmManager.RTC_WAKEUP,
-                    triggerAtMillis,
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    triggerAtElapsed,
                     pendingIntent
                 )
             } else {
                 alarmManager.set(
-                    AlarmManager.RTC_WAKEUP,
-                    triggerAtMillis,
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    triggerAtElapsed,
                     pendingIntent
                 )
             }

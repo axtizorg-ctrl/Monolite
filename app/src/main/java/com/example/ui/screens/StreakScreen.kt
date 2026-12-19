@@ -19,9 +19,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.DirectionsRun
 import androidx.compose.material.icons.outlined.LocalFireDepartment
+import androidx.compose.material.icons.outlined.Loop
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.TaskAlt
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -31,11 +32,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.MissedTaskEntity
 import com.example.ui.MonoliteUiState
 import com.example.ui.components.WeeklyFocusHoursSmoothCurveChart
-import com.example.ui.components.WeeklyPersonalActivityChart
 import com.example.ui.components.WeeklyXpSmoothCurveChart
 import com.example.ui.components.formatCompactDuration
 import com.example.ui.components.formatFocusHoursLabel
@@ -45,6 +46,7 @@ import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianBorderSubtle
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianElevated
+import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PureLumen
 import com.example.ui.theme.SilverText
 
@@ -102,7 +104,7 @@ fun StreakScreen(
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = "Resets Sun 12 AM",
+                            text = "Resets Mon 12 AM",
                             style = MaterialTheme.typography.labelSmall,
                             color = SilverText
                         )
@@ -134,14 +136,14 @@ fun StreakScreen(
                                 modifier = Modifier.size(15.dp)
                             )
                             Text(
-                                text = "${streak.activeDaysCount}d",
+                                text = "${streak.currentStreakDays}d",
                                 style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
                                 color = PureLumen
                             )
                         }
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "ACTIVE",
+                            text = "STREAK (BEST ${streak.longestStreakDays}D)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MutedAsh
                         )
@@ -227,7 +229,7 @@ fun StreakScreen(
                             text = if (streak.totalWeeklyFocusSeconds > 0L) {
                                 "${formatCompactDuration(streak.totalWeeklyFocusSeconds)} total"
                             } else {
-                                "Sun – Sat"
+                                "Mon – Sun"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = SilverText
@@ -260,7 +262,7 @@ fun StreakScreen(
                             color = MutedAsh
                         )
                         Text(
-                            text = "Sun – Sat",
+                            text = "Mon – Sun",
                             style = MaterialTheme.typography.labelSmall,
                             color = SilverText
                         )
@@ -271,15 +273,16 @@ fun StreakScreen(
             }
 
             item {
-                // Dedicated New Chart ONLY for tasks excluded from Focus & Study (e.g. Exercise)
+                // Dedicated Habit Streaks Card (100% scheduled target required per day)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("standalone_activity_chart_card")
+                        .testTag("habit_streaks_card")
                         .clip(RoundedCornerShape(24.dp))
                         .background(ObsidianCard)
-                        .border(1.dp, ObsidianBorder, RoundedCornerShape(24.dp))
-                        .padding(18.dp)
+                        .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(24.dp))
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -291,31 +294,165 @@ fun StreakScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Outlined.DirectionsRun,
-                                contentDescription = null,
+                                imageVector = Icons.Outlined.Loop,
+                                contentDescription = "Habit streaks",
                                 tint = PureLumen,
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = "STANDALONE ACTIVITY CHART",
+                                text = "HABIT STREAKS",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = PureLumen
                             )
                         }
                         Text(
-                            text = "${streak.totalWeeklyPersonalTasks} done • ${streak.totalWeeklyPersonalXp} XP",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                            text = "100% target / scheduled day",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedAsh
+                        )
+                    }
+
+                    if (streak.habitStreaks.isEmpty()) {
+                        Text(
+                            text = "No habits yet. Create habits in the Habits tab to track per-habit streaks alongside your overall daily streak.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SilverText
+                        )
+                    } else {
+                        streak.habitStreaks.forEach { hs ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(ObsidianElevated)
+                                    .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = hs.habitTitle,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = PureLumen,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${hs.completionPercent}% rate • ${hs.completedOccurrences}/${hs.scheduledOccurrences} days",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MutedAsh
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "${hs.currentStreak}d",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
+                                        color = PureLumen
+                                    )
+                                    Text(
+                                        text = "Best ${hs.longestStreak}d",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                        color = SilverText
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                // Routine Completion Progress Summary
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("routine_streaks_card")
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(ObsidianCard)
+                        .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(24.dp))
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.TaskAlt,
+                                contentDescription = "Routine progress",
+                                tint = PureLumen,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "ROUTINE PROGRESS TODAY",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PureLumen
+                            )
+                        }
+                        Text(
+                            text = "${streak.routineStreaks.count { it.isCompletedToday }}/${streak.routineStreaks.size} complete",
+                            style = MaterialTheme.typography.labelSmall,
                             color = SilverText
                         )
                     }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Dedicated exclusively to off-focus habits (e.g. Exercise) excluded from Focus & Study charts.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MutedAsh
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    WeeklyPersonalActivityChart(days = streak.days)
+
+                    if (streak.routineStreaks.isEmpty()) {
+                        Text(
+                            text = "No active routines.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SilverText
+                        )
+                    } else {
+                        streak.routineStreaks.forEach { rs ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(ObsidianElevated)
+                                    .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = rs.title,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = PureLumen,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${rs.completedTasks}/${rs.totalTasks} tasks • ${rs.completionPercent}%",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MutedAsh
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (rs.isCompletedToday) PureLumen else ObsidianCard)
+                                        .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
+                                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = if (rs.isCompletedToday) "Done" else "${rs.completionPercent}%",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                        color = if (rs.isCompletedToday) ObsidianVoid else SilverText
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -356,7 +493,7 @@ fun StreakScreen(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Uncompleted Focus & Study tasks captured at the 12:00 AM daily reset appear here until Sunday 12:00 AM.",
+                            text = "Uncompleted Focus & Study tasks captured at the 12:00 AM daily reset appear here until Monday 12:00 AM.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MutedAsh
                         )

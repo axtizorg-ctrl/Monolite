@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,6 +45,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -359,11 +361,12 @@ private fun MoneyHeaderRow(
         }
         Row(
             modifier = Modifier
+                .minimumInteractiveComponentSize()
                 .clip(RoundedCornerShape(50))
                 .background(ObsidianElevated)
                 .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
                 .clickable(onClick = onEditBudget)
-                .padding(horizontal = 14.dp, vertical = 9.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
                 .testTag("edit_total_money_button"),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -850,10 +853,7 @@ private fun AllocationRowCard(
                 }
             }
         }
-        IconButton(
-            onClick = onEdit,
-            modifier = Modifier.size(40.dp)
-        ) {
+        IconButton(onClick = onEdit) {
             Icon(
                 imageVector = Icons.Outlined.Edit,
                 contentDescription = "Edit allocation",
@@ -861,10 +861,7 @@ private fun AllocationRowCard(
                 modifier = Modifier.size(18.dp)
             )
         }
-        IconButton(
-            onClick = onDelete,
-            modifier = Modifier.size(40.dp)
-        ) {
+        IconButton(onClick = onDelete) {
             Icon(
                 imageVector = Icons.Outlined.DeleteOutline,
                 contentDescription = "Delete allocation",
@@ -949,7 +946,13 @@ private fun BudgetEditorDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Text(
                     text = "Enter how much total money you have to allocate across your categories.",
                     style = MaterialTheme.typography.bodyMedium,
@@ -985,6 +988,7 @@ private fun BudgetEditorDialog(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (selected) PureLumen else ObsidianElevated)
                                 .border(1.dp, if (selected) PureLumen else ObsidianBorder, RoundedCornerShape(10.dp))
@@ -1059,7 +1063,13 @@ private fun AllocationEditorDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 OutlinedTextField(
                     value = category,
                     onValueChange = { category = it },
@@ -1106,13 +1116,14 @@ private fun AllocationEditorDialog(
                         )
                         Box(
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(50))
                                 .background(ObsidianElevated)
                                 .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
                                 .clickable {
                                     amountText = formatEditableNumber(remainingHint)
                                 }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
                                 .testTag("fill_remaining_allocation_button")
                         ) {
                             Text(

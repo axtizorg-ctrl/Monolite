@@ -1,13 +1,10 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
--->
+<?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <include domain="database" path="." />
+    <include domain="file" path="routine_photos" />
+    <include domain="sharedpref" path="monolite_prefs.xml" />
+    <include domain="sharedpref" path="monolite_allowance_prefs.xml" />
+    <include domain="sharedpref" path="monolite_noise_prefs.xml" />
+    <exclude domain="sharedpref" path="monolite_pomodoro_prefs.xml" />
+    <exclude domain="sharedpref" path="monolite_habit_timer_prefs.xml" />
 </full-backup-content>

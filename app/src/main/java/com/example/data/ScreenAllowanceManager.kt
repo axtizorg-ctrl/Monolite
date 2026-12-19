@@ -93,10 +93,15 @@ object ScreenAllowanceMath {
     }
 }
 
-class ScreenAllowanceStore(context: Context) {
+class ScreenAllowanceStore(
+    context: Context,
+    private val clock: MonoliteClock = SystemMonoliteClock,
+    prefsName: String = "monolite_allowance_prefs",
+    private val timerStoreOverride: PomodoroTimerStore? = null
+) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(
-        "monolite_allowance_prefs",
+        prefsName,
         Context.MODE_PRIVATE
     )
 
@@ -121,6 +126,14 @@ class ScreenAllowanceStore(context: Context) {
         }
     }
 
+    private var lastConsumedMonotonicSecond: Long = Long.MIN_VALUE
+    @Volatile
+    private var lastWebsiteActivityElapsedMs: Long = Long.MIN_VALUE
+    @Volatile
+    private var lastActiveBlockedDomain: String? = null
+    @Volatile
+    private var activeWebsiteBrowserSessionDomain: String? = null
+
     private val _state = MutableStateFlow(readSnapshotInternal(updateState = false))
     val state: StateFlow<ScreenAllowanceSnapshot> = _state.asStateFlow()
 
@@ -129,18 +142,17 @@ class ScreenAllowanceStore(context: Context) {
 
     @Synchronized
     private fun readSnapshotInternal(updateState: Boolean): ScreenAllowanceSnapshot {
-        val today = CycleResetHelper.currentDayKey()
+        val today = CycleResetHelper.currentDayKey(clock.nowMillis())
         val storedDay = prefs.getString(KEY_DAY, null)
         var dayRolledOver = false
-        if (storedDay != today) {
-            val currentBanked = prefs.getLong(KEY_BANKED_VAULT, 0L).coerceAtLeast(0L)
-            val leftoverActive = if (storedDay != null) {
-                prefs.getLong(KEY_REMAINING, 0L).coerceAtLeast(0L)
-            } else 0L
+        if (storedDay == null) {
+            prefs.edit().putString(KEY_DAY, today).apply()
+            dayRolledOver = true
+        } else if (today > storedDay) {
+            // Decision 2 Option A: reset daily counters only; keep bankedVaultSeconds and any
+            // already-paid active unlock pass running uninterrupted across midnight.
             prefs.edit()
                 .putString(KEY_DAY, today)
-                .putLong(KEY_BANKED_VAULT, currentBanked + leftoverActive)
-                .putLong(KEY_REMAINING, 0L)
                 .putLong(KEY_FOCUSED_TODAY, 0L)
                 .putLong(KEY_EARNED_TODAY, 0L)
                 .apply()
@@ -186,8 +198,13 @@ class ScreenAllowanceStore(context: Context) {
 
     @Synchronized
     fun setFocusSessionActive(active: Boolean) {
+        val wasLocked = !canOpenBlockedAppNow()
         prefs.edit().putBoolean(KEY_FOCUS_ACTIVE, active).apply()
-        _state.value = readSnapshotInternal(updateState = false)
+        val snap = readSnapshotInternal(updateState = false)
+        _state.value = snap
+        if (active && !wasLocked) {
+            onPassBecameLocked?.invoke()
+        }
     }
 
     @Synchronized
@@ -261,8 +278,7 @@ class ScreenAllowanceStore(context: Context) {
 
     /**
      * Moves a user-selected slice of stacked bank seconds into active unlock time.
-     * Blocked apps remain accessible until this active slice runs out, while any
-     * unspent balance stays safely stacked in the bank.
+     * Blocked apps and websites share this single unlock clock.
      */
     @Synchronized
     fun spendFromBank(requestedSeconds: Long): Long {
@@ -278,8 +294,8 @@ class ScreenAllowanceStore(context: Context) {
             .putLong(KEY_REMAINING, current.remainingUnlockSeconds + spend)
             .apply()
 
-        val timerStore = PomodoroTimerStore.getInstance(appContext)
-        val timerUi = timerStore.readSnapshot().uiState
+        val timerStore = timerStoreOverride ?: PomodoroTimerStore.getInstance(appContext)
+        val timerUi = timerStore.readSnapshot(clock.nowMillis()).uiState
         if (timerUi.isBreakPhase && timerUi.isRunning) {
             timerStore.markBlockedAppUsedDuringBreak()
         }
@@ -289,7 +305,7 @@ class ScreenAllowanceStore(context: Context) {
     }
 
     /**
-     * Returns any unused active pass seconds back into the stacked bank and locks apps immediately.
+     * Returns any unused active pass seconds back into the stacked bank and locks apps & websites immediately.
      */
     @Synchronized
     fun returnActivePassToBank() {
@@ -299,7 +315,11 @@ class ScreenAllowanceStore(context: Context) {
             .putLong(KEY_BANKED_VAULT, current.bankedVaultSeconds + leftover)
             .putLong(KEY_REMAINING, 0L)
             .apply()
+        lastWebsiteActivityElapsedMs = Long.MIN_VALUE
+        lastActiveBlockedDomain = null
+        activeWebsiteBrowserSessionDomain = null
         _state.value = readSnapshot()
+        onPassBecameLocked?.invoke()
     }
 
     @Synchronized
@@ -308,18 +328,90 @@ class ScreenAllowanceStore(context: Context) {
         val next = (current.remainingUnlockSeconds - seconds).coerceAtLeast(0L)
         prefs.edit().putLong(KEY_REMAINING, next).apply()
         _state.value = readSnapshot()
+        if (current.remainingUnlockSeconds > 0L && next <= 0L) {
+            onPassBecameLocked?.invoke()
+        }
         return next
+    }
+
+    /**
+     * Single-clock atomic consumption shared between App Blocker and Website Blocker.
+     * Deduplicates within the same monotonic elapsed second so overlapping App + Website use
+     * never double-charges 2 seconds for 1 real elapsed second.
+     */
+    @Synchronized
+    fun consumeSharedScreenSecondIfNeeded(): Long {
+        val current = readSnapshot()
+        if (current.isFocusSessionActive || current.remainingUnlockSeconds <= 0L) {
+            return 0L
+        }
+        val currentMonotonicSec = clock.elapsedRealtimeMillis() / 1000L
+        if (currentMonotonicSec == lastConsumedMonotonicSecond) {
+            return current.remainingUnlockSeconds
+        }
+        lastConsumedMonotonicSecond = currentMonotonicSec
+        val next = (current.remainingUnlockSeconds - 1L).coerceAtLeast(0L)
+        prefs.edit().putLong(KEY_REMAINING, next).apply()
+        _state.value = readSnapshot()
+        if (next <= 0L) {
+            onPassBecameLocked?.invoke()
+        }
+        return next
+    }
+
+    @Synchronized
+    fun recordBlockedWebsiteAccess(domain: String) {
+        lastActiveBlockedDomain = domain
+        lastWebsiteActivityElapsedMs = clock.elapsedRealtimeMillis()
+        activeWebsiteBrowserSessionDomain = domain
+        val timerStore = timerStoreOverride ?: PomodoroTimerStore.getInstance(appContext)
+        val timerUi = timerStore.readSnapshot(clock.nowMillis()).uiState
+        if (timerUi.isBreakPhase && timerUi.isRunning) {
+            timerStore.markBlockedAppUsedDuringBreak()
+        }
+    }
+
+    fun getActiveWebsiteBrowserSessionDomain(): String? = activeWebsiteBrowserSessionDomain
+
+    fun clearActiveWebsiteBrowserSession() {
+        activeWebsiteBrowserSessionDomain = null
+    }
+
+    fun getRecentBlockedWebsiteDomain(windowMs: Long = 30_000L): String? {
+        val activeSessionDomain = activeWebsiteBrowserSessionDomain
+        if (activeSessionDomain != null) return activeSessionDomain
+        val recordedAt = lastWebsiteActivityElapsedMs
+        if (recordedAt == Long.MIN_VALUE) return null
+        val elapsed = clock.elapsedRealtimeMillis() - recordedAt
+        return if (elapsed in 0L..windowMs) lastActiveBlockedDomain else null
+    }
+
+    fun clearRecentBlockedWebsiteActivity() {
+        lastWebsiteActivityElapsedMs = Long.MIN_VALUE
+        lastActiveBlockedDomain = null
+        activeWebsiteBrowserSessionDomain = null
     }
 
     @Synchronized
     fun lockAllImmediately() {
         prefs.edit().putLong(KEY_REMAINING, 0L).apply()
+        lastWebsiteActivityElapsedMs = Long.MIN_VALUE
+        lastActiveBlockedDomain = null
+        activeWebsiteBrowserSessionDomain = null
         _state.value = readSnapshot()
+        onPassBecameLocked?.invoke()
     }
 
     @Synchronized
     fun canOpenBlockedAppNow(): Boolean {
         val snap = readSnapshot()
         return !snap.isFocusSessionActive && snap.remainingUnlockSeconds > 0L
+    }
+
+    @Volatile
+    private var onPassBecameLocked: (() -> Unit)? = null
+
+    fun setOnPassBecameLockedListener(listener: (() -> Unit)?) {
+        onPassBecameLocked = listener
     }
 }

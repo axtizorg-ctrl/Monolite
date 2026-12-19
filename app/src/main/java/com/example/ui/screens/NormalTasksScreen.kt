@@ -15,13 +15,17 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
@@ -38,6 +42,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -89,8 +94,8 @@ private enum class TasksSectionTab(val label: String) {
 @Composable
 fun NormalTasksScreen(
     uiState: MonoliteUiState,
-    onAddTask: (String, Int, Boolean) -> Unit,
-    onUpdateTask: (TaskEntity, String, Int, Boolean) -> Unit,
+    onAddTask: (String, Int) -> Unit,
+    onUpdateTask: (TaskEntity, String, Int) -> Unit,
     onToggleTask: (TaskEntity) -> Unit,
     onDeleteTask: (Long) -> Unit,
     onAddGoal: (title: String, periodType: String, targetNote: String) -> Unit,
@@ -154,13 +159,14 @@ fun NormalTasksScreen(
                 // Always-visible Milestone counter pill
                 Row(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(50))
                         .background(
                             if (activeTab == TasksSectionTab.MILESTONES) PureLumen else ObsidianElevated
                         )
                         .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
                         .clickable { activeTab = TasksSectionTab.MILESTONES }
-                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                        .padding(horizontal = 12.dp, vertical = 9.dp)
                         .testTag("milestone_counter_pill"),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -195,10 +201,11 @@ fun NormalTasksScreen(
                     Box(
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(50))
                             .background(if (selected) PureLumen else ObsidianCard)
                             .clickable { activeTab = tab }
-                            .padding(vertical = 8.dp)
+                            .padding(vertical = 8.dp, horizontal = 4.dp)
                             .testTag("tasks_tab_${tab.name.lowercase(Locale.US)}"),
                         contentAlignment = Alignment.Center
                     ) {
@@ -218,7 +225,9 @@ fun NormalTasksScreen(
             when (activeTab) {
                 TasksSectionTab.DAILY -> {
                     BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        val isWide = maxWidth >= 660.dp
+                        val isWide = maxWidth >= 560.dp
+                        val compactRingSize = minOf(maxWidth * 0.56f, 210.dp).coerceAtLeast(150.dp)
+                        val wideRingSize = minOf(maxHeight * 0.78f, maxWidth * 0.42f, 276.dp).coerceAtLeast(150.dp)
 
                         if (isWide) {
                             Row(
@@ -241,8 +250,8 @@ fun NormalTasksScreen(
                                         totalXp = uiState.normalTasksTotalXp,
                                         completedTasksCount = completedCount,
                                         totalTasksCount = uiState.normalTasks.size,
-                                        ringSize = 276.dp,
-                                        ringStrokeWidth = 15.dp,
+                                        ringSize = wideRingSize,
+                                        ringStrokeWidth = 14.dp,
                                         showPhoto = false
                                     )
                                 }
@@ -272,7 +281,7 @@ fun NormalTasksScreen(
                                     totalXp = uiState.normalTasksTotalXp,
                                     completedTasksCount = completedCount,
                                     totalTasksCount = uiState.normalTasks.size,
-                                    ringSize = 210.dp,
+                                    ringSize = compactRingSize,
                                     ringStrokeWidth = 12.dp,
                                     showPhoto = false
                                 )
@@ -395,8 +404,8 @@ fun NormalTasksScreen(
     if (showAddTaskDialog) {
         TaskEditorDialog(
             onDismiss = { showAddTaskDialog = false },
-            onConfirm = { title, xp, _, excludeFromFocus ->
-                onAddTask(title, xp, excludeFromFocus)
+            onConfirm = { title, xp, _ ->
+                onAddTask(title, xp)
                 showAddTaskDialog = false
             }
         )
@@ -406,8 +415,8 @@ fun NormalTasksScreen(
         TaskEditorDialog(
             existingTask = task,
             onDismiss = { editingTask = null },
-            onConfirm = { title, xp, _, excludeFromFocus ->
-                onUpdateTask(task, title, xp, excludeFromFocus)
+            onConfirm = { title, xp, _ ->
+                onUpdateTask(task, title, xp)
                 editingTask = null
             }
         )
@@ -542,11 +551,12 @@ private fun GoalsSectionList(
                     if (onTriggerMonthEndCheck != null) {
                         Box(
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(50))
                                 .background(ObsidianElevated)
                                 .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
                                 .clickable(onClick = onTriggerMonthEndCheck)
-                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
                                 .testTag("month_end_check_button")
                         ) {
                             Text(
@@ -675,10 +685,7 @@ private fun GoalItemCard(
             }
         }
 
-        IconButton(
-            onClick = onEdit,
-            modifier = Modifier.size(40.dp)
-        ) {
+        IconButton(onClick = onEdit) {
             Icon(
                 imageVector = Icons.Outlined.Edit,
                 contentDescription = "Edit goal",
@@ -686,10 +693,7 @@ private fun GoalItemCard(
                 modifier = Modifier.size(18.dp)
             )
         }
-        IconButton(
-            onClick = onDelete,
-            modifier = Modifier.size(40.dp)
-        ) {
+        IconButton(onClick = onDelete) {
             Icon(
                 imageVector = Icons.Outlined.DeleteOutline,
                 contentDescription = "Delete goal",
@@ -782,10 +786,7 @@ private fun MilestonesTrackList(
                             color = MutedAsh
                         )
                     }
-                    IconButton(
-                        onClick = { onReplayMilestone(record) },
-                        modifier = Modifier.size(40.dp)
-                    ) {
+                    IconButton(onClick = { onReplayMilestone(record) }) {
                         Icon(
                             imageVector = Icons.Filled.PlayArrow,
                             contentDescription = "Replay milestone animation",
@@ -793,10 +794,7 @@ private fun MilestonesTrackList(
                             modifier = Modifier.size(20.dp)
                         )
                     }
-                    IconButton(
-                        onClick = { onDeleteMilestone(record.id) },
-                        modifier = Modifier.size(40.dp)
-                    ) {
+                    IconButton(onClick = { onDeleteMilestone(record.id) }) {
                         Icon(
                             imageVector = Icons.Outlined.DeleteOutline,
                             contentDescription = "Delete milestone record",
@@ -857,10 +855,7 @@ private fun MilestonesTrackList(
                         }
                     }
                     Spacer(modifier = Modifier.width(8.dp))
-                    IconButton(
-                        onClick = { onReplayMonthEndReview(review) },
-                        modifier = Modifier.size(40.dp)
-                    ) {
+                    IconButton(onClick = { onReplayMonthEndReview(review) }) {
                         Icon(
                             imageVector = Icons.Filled.PlayArrow,
                             contentDescription = "Replay month-end review",
@@ -915,7 +910,13 @@ private fun GoalEditorDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },

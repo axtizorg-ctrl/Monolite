@@ -34,7 +34,6 @@ data class TaskEntity(
     val xp: Int,
     val scheduledTime: String = "",
     val recordedFocusSeconds: Long = 0L,
-    val excludeFromFocusCharts: Boolean = false,
     val isCompleted: Boolean = false,
     val completedAt: Long? = null,
     val createdAt: Long = System.currentTimeMillis()
@@ -65,12 +64,10 @@ data class WeeklyDayRecordEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val dateKey: String,
     val weekKey: String,
-    val dayOfWeekIndex: Int, // 0 = Sun .. 6 = Sat
+    val dayOfWeekIndex: Int, // 0 = Mon .. 6 = Sun
     val xpGained: Int,
     val tasksCompleted: Int,
-    val focusSeconds: Long = 0L,
-    val personalTasksCompleted: Int = 0,
-    val personalXpGained: Int = 0
+    val focusSeconds: Long = 0L
 )
 
 @Entity(tableName = "missed_tasks")
@@ -160,4 +157,125 @@ data class PomodoroPresetEntity(
     val isDefault: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
 )
+
+@Entity(
+    tableName = "task_archives",
+    indices = [Index(value = ["dateKey"]), Index(value = ["weekKey"])]
+)
+data class TaskArchiveEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val originalTaskId: Long,
+    val dateKey: String,
+    val weekKey: String,
+    val title: String,
+    val sourceLabel: String,
+    val xp: Int,
+    val recordedFocusSeconds: Long = 0L,
+    val completedAt: Long? = null,
+    val archivedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "habits",
+    indices = [Index(value = ["isArchived", "isDeleted"])]
+)
+data class HabitEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val title: String,
+    val description: String = "",
+    val habitType: String, // "QUANTITY" or "TIME"
+    val expectedValue: Double, // numeric quantity or duration seconds
+    val unitLabel: String, // e.g. "pages", "ml", "sec"
+    val maxXp: Int,
+    val scheduleType: String, // "DAILY", "WEEKDAYS", "INTERVAL"
+    val weekdaysMask: Int = 127, // bit 0 = Mon .. bit 6 = Sun
+    val intervalDays: Int = 1,
+    val startDateKey: String,
+    val endDateKey: String? = null,
+    val isPaused: Boolean = false,
+    val pausedAtDateKey: String? = null,
+    val isArchived: Boolean = false,
+    val archivedAtDateKey: String? = null,
+    val isDeleted: Boolean = false,
+    val deletedAtDateKey: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * Stores one authoritative daily snapshot/progress row per (habitId, dateKey).
+ * Deliberately decoupled from CASCADE deletes so archiving or deleting a habit
+ * never silently destroys historical XP or completion records.
+ */
+@Entity(
+    tableName = "habit_occurrences",
+    indices = [
+        Index(value = ["habitId", "dateKey"], unique = true),
+        Index(value = ["dateKey"])
+    ]
+)
+data class HabitOccurrenceEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val habitId: Long,
+    val dateKey: String,
+    val habitTitleSnapshot: String,
+    val habitTypeSnapshot: String,
+    val expectedValueSnapshot: Double,
+    val unitLabelSnapshot: String,
+    val maxXpSnapshot: Int,
+    val actualValue: Double = 0.0,
+    val earnedXp: Int = 0,
+    val isCompleted: Boolean = false,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "habit_progress_entries",
+    indices = [Index(value = ["habitId", "dateKey"])]
+)
+data class HabitProgressEntryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val habitId: Long,
+    val dateKey: String,
+    val deltaValue: Double,
+    val note: String = "",
+    val loggedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "habit_time_sessions",
+    indices = [Index(value = ["habitId", "dateKey"])]
+)
+data class HabitTimeSessionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val habitId: Long,
+    val dateKey: String,
+    val durationSeconds: Long,
+    val source: String = "TIMER", // "TIMER" or "MANUAL"
+    val startedAt: Long,
+    val endedAt: Long
+)
+
+@Entity(tableName = "blocked_domains")
+data class BlockedDomainEntity(
+    @PrimaryKey val domain: String,
+    val displayName: String,
+    val isEnabled: Boolean = true,
+    val includeSubdomains: Boolean = true,
+    val isPredefined: Boolean = false,
+    val addedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "habit_pause_intervals",
+    indices = [Index(value = ["habitId", "pausedStartDateKey"])]
+)
+data class HabitPauseIntervalEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val habitId: Long,
+    val pausedStartDateKey: String,
+    val resumedDateKey: String? = null
+)
+
+
 

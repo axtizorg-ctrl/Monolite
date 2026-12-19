@@ -56,19 +56,19 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun weeklyReset_switchesOnSunday12Am() {
-        val saturdayNight = Calendar.getInstance().apply {
-            set(2026, Calendar.DECEMBER, 19, 23, 59, 0)
+    fun weeklyReset_switchesOnMonday12Am() {
+        val sundayNight = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 20, 23, 59, 0)
         }.timeInMillis
-        val sundayMidnight = Calendar.getInstance().apply {
-            set(2026, Calendar.DECEMBER, 20, 0, 0, 1)
+        val mondayMidnight = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 21, 0, 0, 1)
         }.timeInMillis
 
-        val weekBefore = CycleResetHelper.currentWeekKey(saturdayNight)
-        val weekAfter = CycleResetHelper.currentWeekKey(sundayMidnight)
+        val weekBefore = CycleResetHelper.currentWeekKey(sundayNight)
+        val weekAfter = CycleResetHelper.currentWeekKey(mondayMidnight)
 
-        assertEquals("2026-12-13", weekBefore)
-        assertEquals("2026-12-20", weekAfter)
+        assertEquals("2026-12-14", weekBefore)
+        assertEquals("2026-12-21", weekAfter)
         assertNotEquals(weekBefore, weekAfter)
     }
 
@@ -139,18 +139,12 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun excludedTasks_doNotMixWithFocusAndStudyTasks() {
-        val studyTask = TaskEntity(id = 1, routineId = null, title = "Algorithms Study", xp = 100, excludeFromFocusCharts = false, isCompleted = true)
-        val exerciseTask = TaskEntity(id = 2, routineId = null, title = "Exercise", xp = 150, excludeFromFocusCharts = true, isCompleted = true)
-        val all = listOf(studyTask, exerciseTask)
-
-        val focusOnly = all.filter { !it.excludeFromFocusCharts }
-        val standaloneOnly = all.filter { it.excludeFromFocusCharts }
-
-        assertEquals(1, focusOnly.size)
-        assertEquals(100, focusOnly.sumOf { it.xp })
-        assertEquals(1, standaloneOnly.size)
-        assertEquals(150, standaloneOnly.sumOf { it.xp })
+    fun habitXp_computesProportionallyAndRecomputesWithoutDuplicates() {
+        assertEquals(6, com.example.data.HabitXpMath.computeEarnedXp(actualValue = 1.0, expectedValue = 3.0, maxXp = 20))
+        assertEquals(20, com.example.data.HabitXpMath.computeEarnedXp(actualValue = 3.0, expectedValue = 3.0, maxXp = 20))
+        assertEquals(20, com.example.data.HabitXpMath.computeEarnedXp(actualValue = 5.0, expectedValue = 3.0, maxXp = 20))
+        assertFalse(com.example.data.HabitXpMath.isTargetCompleted(actualValue = 2.9, expectedValue = 3.0))
+        assertTrue(com.example.data.HabitXpMath.isTargetCompleted(actualValue = 3.0, expectedValue = 3.0))
     }
 
     @Test

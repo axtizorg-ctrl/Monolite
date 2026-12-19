@@ -1,21 +1,29 @@
 package com.example.data
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.Build
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
 import kotlin.math.PI
-import kotlin.math.sin
 import kotlin.random.Random
 
 enum class WhiteNoiseProfile(val label: String) {
@@ -32,14 +40,22 @@ data class WhiteNoiseUiState(
 
 /**
  * Generates seamless, zero-permission offline ambient white/brown noise via Android AudioTrack.
+ * Handles audio focus changes (including transient pause/resume), headphone unplugging, and hardware init failures safely.
  */
 class WhiteNoisePlayer(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(
         "monolite_noise_prefs",
         Context.MODE_PRIVATE
     )
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Single-threaded dispatcher guarantees sequential track.stop()/release() before starting a new AudioTrack.
+    private val audioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "monolite-white-noise").apply { isDaemon = true }
+    }
+    private val audioDispatcher = audioExecutor.asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + audioDispatcher)
     private var playJob: Job? = null
 
     private val _state = MutableStateFlow(loadInitialState())
@@ -50,6 +66,60 @@ class WhiteNoisePlayer(context: Context) {
 
     @Volatile
     private var activeProfile: WhiteNoiseProfile = _state.value.profile
+
+    @Volatile
+    private var duckMultiplier: Float = 1f
+
+    @Volatile
+    private var pausedForTransientFocusLoss: Boolean = false
+
+    @Volatile
+    private var startedByFocusTimer: Boolean = false
+
+    private var focusRequestObj: Any? = null
+    private var noisyReceiverRegistered = false
+
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                stop()
+            }
+        }
+    }
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        handleAudioFocusChange(focusChange)
+    }
+
+    internal fun handleAudioFocusChange(focusChange: Int) {
+        synchronized(this) {
+            when (focusChange) {
+                AudioManager.AUDIOFOCUS_LOSS -> {
+                    pausedForTransientFocusLoss = false
+                    stop()
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                    if (_state.value.isPlaying) {
+                        pausedForTransientFocusLoss = true
+                        playJob?.cancel()
+                        playJob = null
+                        _state.value = _state.value.copy(isPlaying = false)
+                    }
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> duckMultiplier = 0.25f
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    duckMultiplier = 1f
+                    if (pausedForTransientFocusLoss) {
+                        pausedForTransientFocusLoss = false
+                        _state.value = _state.value.copy(isPlaying = true)
+                        launchAudioLoop()
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun isPausedForTransientLoss(): Boolean = pausedForTransientFocusLoss
 
     private fun loadInitialState(): WhiteNoiseUiState {
         val autoPlay = prefs.getBoolean(KEY_AUTO_PLAY, true)
@@ -66,16 +136,41 @@ class WhiteNoisePlayer(context: Context) {
     }
 
     @Synchronized
+    fun startFromFocusTimer() {
+        startedByFocusTimer = true
+        start()
+    }
+
+    @Synchronized
+    fun stopIfAutoStartedByFocus() {
+        if (startedByFocusTimer) {
+            stop()
+        }
+    }
+
+    @Synchronized
     fun start() {
         if (_state.value.isPlaying && playJob?.isActive == true) return
+        pausedForTransientFocusLoss = false
+        if (!requestAudioFocusCompat()) {
+            _state.value = _state.value.copy(isPlaying = false)
+            return
+        }
+        duckMultiplier = 1f
+        registerNoisyReceiverIfNeeded()
         _state.value = _state.value.copy(isPlaying = true)
         launchAudioLoop()
     }
 
     @Synchronized
     fun stop() {
+        pausedForTransientFocusLoss = false
+        startedByFocusTimer = false
         playJob?.cancel()
         playJob = null
+        unregisterNoisyReceiverIfNeeded()
+        abandonAudioFocusCompat()
+        duckMultiplier = 1f
         if (_state.value.isPlaying) {
             _state.value = _state.value.copy(isPlaying = false)
         }
@@ -83,6 +178,7 @@ class WhiteNoisePlayer(context: Context) {
 
     @Synchronized
     fun toggleManual() {
+        startedByFocusTimer = false
         if (_state.value.isPlaying) stop() else start()
     }
 
@@ -116,6 +212,67 @@ class WhiteNoisePlayer(context: Context) {
     fun release() {
         stop()
         scope.cancel()
+        runCatching { audioDispatcher.close() }
+        runCatching { audioExecutor.shutdownNow() }
+    }
+
+    private fun requestAudioFocusCompat(): Boolean {
+        val am = audioManager ?: return true
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(false)
+                    .setWillPauseWhenDucked(false)
+                    .setOnAudioFocusChangeListener(audioFocusListener)
+                    .build()
+                focusRequestObj = req
+                am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(
+                    audioFocusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN
+                ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
+        }.getOrDefault(true)
+    }
+
+    private fun abandonAudioFocusCompat() {
+        val am = audioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                (focusRequestObj as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
+                focusRequestObj = null
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(audioFocusListener)
+            }
+        }
+    }
+
+    private fun registerNoisyReceiverIfNeeded() {
+        if (noisyReceiverRegistered) return
+        runCatching {
+            ContextCompat.registerReceiver(
+                appContext,
+                noisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            noisyReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterNoisyReceiverIfNeeded() {
+        if (!noisyReceiverRegistered) return
+        runCatching { appContext.unregisterReceiver(noisyReceiver) }
+        noisyReceiverRegistered = false
     }
 
     private fun launchAudioLoop() {
@@ -127,7 +284,12 @@ class WhiteNoisePlayer(context: Context) {
                 sampleRate,
                 AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(4096)
+            )
+            if (minBufBytes <= 0) {
+                _state.value = _state.value.copy(isPlaying = false)
+                return@launch
+            }
+            val bufferBytes = minBufBytes.coerceAtLeast(4096) * 2
 
             val track = runCatching {
                 AudioTrack.Builder()
@@ -144,10 +306,15 @@ class WhiteNoisePlayer(context: Context) {
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build()
                     )
-                    .setBufferSizeInBytes(minBufBytes * 2)
+                    .setBufferSizeInBytes(bufferBytes)
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
-            }.getOrNull() ?: run {
+            }.getOrNull()
+
+            if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { track?.release() }
+                unregisterNoisyReceiverIfNeeded()
+                abandonAudioFocusCompat()
                 _state.value = _state.value.copy(isPlaying = false)
                 return@launch
             }
@@ -162,7 +329,7 @@ class WhiteNoisePlayer(context: Context) {
 
                 track.play()
                 while (isActive) {
-                    val vol = activeVolume
+                    val vol = activeVolume * duckMultiplier
                     for (i in 0 until chunkSamples) {
                         val raw = loopSamples[cursor]
                         cursor = (cursor + 1) % loopSamples.size
@@ -181,9 +348,11 @@ class WhiteNoisePlayer(context: Context) {
                 // Gracefully exit audio loop on device interruption
             } finally {
                 runCatching {
-                    track.pause()
-                    track.flush()
-                    track.stop()
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.pause()
+                        track.flush()
+                        track.stop()
+                    }
                 }
                 runCatching { track.release() }
             }
@@ -211,7 +380,6 @@ class WhiteNoisePlayer(context: Context) {
                 val white = rng.nextFloat() * 2f - 1f
                 val sample = when (profile) {
                     WhiteNoiseProfile.SOFT_WHITE -> {
-                        // Gentle 1-pole low-pass keeps white noise soothing without harsh hiss
                         prev = prev * 0.62f + white * 0.38f
                         prev * 0.55f
                     }
@@ -224,7 +392,6 @@ class WhiteNoisePlayer(context: Context) {
                 floats[i] = sample.coerceIn(-0.95f, 0.95f)
             }
 
-            // Crossfade tail into head for a seamless click-free loop
             val out = ShortArray(totalSamples)
             for (i in 0 until totalSamples) {
                 val value = if (i < crossfadeSamples) {

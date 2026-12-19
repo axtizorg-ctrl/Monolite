@@ -31,6 +31,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,12 +98,13 @@ fun RoutinesScreen(
                     // Live XP Bottle status pill
                     Row(
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .testTag("header_bottle_pill")
                             .clip(RoundedCornerShape(50))
                             .background(ObsidianCard)
                             .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
                             .clickable(onClick = onOpenBottle)
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
