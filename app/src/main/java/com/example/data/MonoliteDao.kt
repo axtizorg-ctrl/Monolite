@@ -292,7 +292,18 @@ interface MonoliteDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertHabitPauseInterval(interval: HabitPauseIntervalEntity): Long
+
+    // --- Atomic App State KV & Idempotent Action Ledger ---
+
+    @Query("SELECT value FROM app_state_kv WHERE `key` = :key LIMIT 1")
+    suspend fun getAppStateValue(key: String): String?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAppStateEntry(entry: AppStateEntryEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertCompletedActionIgnore(entry: CompletedActionLedgerEntity): Long
+
+    @Query("SELECT EXISTS(SELECT 1 FROM completed_action_ledger WHERE actionKey = :actionKey)")
+    suspend fun hasCompletedAction(actionKey: String): Boolean
 }
-
-
-

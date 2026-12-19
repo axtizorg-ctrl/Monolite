@@ -8,12 +8,14 @@ import android.content.Intent
 import android.os.Build
 import android.util.Log
 import com.example.ui.PomodoroUiState
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class PomodoroCompletionResult(
     val wasBreak: Boolean,
@@ -25,15 +27,19 @@ data class PomodoroCompletionResult(
 object PomodoroCompletionCoordinator {
     private val completionMutex = Mutex()
 
-    suspend fun completeExpiredIfNeeded(context: Context): PomodoroCompletionResult? =
+    suspend fun completeExpiredIfNeeded(
+        context: Context,
+        awaitAlertAudio: Boolean = false
+    ): PomodoroCompletionResult? =
         completionMutex.withLock {
             val appContext = context.applicationContext
             val timerStore = PomodoroTimerStore.getInstance(appContext)
             val allowanceStore = ScreenAllowanceStore.getInstance(appContext)
 
-            val claimed = timerStore.claimExpiredInterval()
-            if (claimed == null) {
-                val live = timerStore.readSnapshot().uiState
+            // Read expired snapshot WITHOUT clearing it yet so DB/reward failures stay recoverable (H4).
+            val liveSnap = timerStore.readSnapshot()
+            if (!liveSnap.hasExpiredJustNow) {
+                val live = liveSnap.uiState
                 if (!live.isRunning || live.isBreakPhase) {
                     if (allowanceStore.readSnapshot().isFocusSessionActive) {
                         allowanceStore.setFocusSessionActive(false)
@@ -42,70 +48,72 @@ object PomodoroCompletionCoordinator {
                 return@withLock null
             }
 
-            allowanceStore.setFocusSessionActive(false)
-            PomodoroAlarmScheduler.cancel(appContext)
-
+            val completed = liveSnap.uiState
+            val token = liveSnap.completionToken.ifBlank { timerStore.ensureSessionToken() }
             val db = MonoliteDatabase.getInstance(appContext)
             val repo = MonoliteRepository(
                 context = appContext,
                 dao = db.monoliteDao(),
                 database = db
             )
-            val completed = claimed.completedSnapshot
 
+            val grantedSeconds: Long
+            val skippedApps: Boolean
             if (completed.isBreakPhase) {
-                val skippedApps = !completed.usedBlockedAppDuringBreak
+                skippedApps = !completed.usedBlockedAppDuringBreak
                 val restSeconds = completed.restMinutes * 60L
-                val restBonusSeconds = if (skippedApps) {
-                    repo.recordRestDisciplineBonus(restSeconds)
+                grantedSeconds = if (skippedApps) {
+                    repo.recordRestDisciplineBonus(restSeconds, completionToken = token)
                 } else {
                     0L
                 }
-
-                PomodoroAlertNotifier.notifyTimerCompleted(
-                    context = appContext,
-                    isBreakFinished = true,
-                    completedTitle = "${completed.restMinutes}m Rest",
-                    focusedMinutes = 0,
-                    grantedSeconds = restBonusSeconds,
-                    restMinutes = completed.restMinutes,
-                    skippedBlockedAppsDuringRest = skippedApps
-                )
-
-                return@withLock PomodoroCompletionResult(
-                    wasBreak = true,
-                    nextUiState = claimed.nextUiState,
-                    grantedSeconds = restBonusSeconds,
-                    skippedBlockedAppsDuringRest = skippedApps
+            } else {
+                skippedApps = true
+                val focusedSeconds = completed.elapsedSeconds.coerceAtLeast(completed.targetMinutes * 60L)
+                val sessionTitle = completed.linkedTaskTitle
+                    ?: "${completed.presetName} (${completed.targetMinutes}m)"
+                grantedSeconds = repo.recordPomodoroSession(
+                    taskId = completed.linkedTaskId,
+                    sessionTitle = sessionTitle,
+                    targetSeconds = completed.targetMinutes * 60L,
+                    actualFocusedSeconds = focusedSeconds,
+                    completeTask = completed.linkedTaskId != null,
+                    completionToken = token
                 )
             }
 
-            val focusedSeconds = completed.elapsedSeconds.coerceAtLeast(completed.targetMinutes * 60L)
-            val sessionTitle = completed.linkedTaskTitle
-                ?: "${completed.presetName} (${completed.targetMinutes}m)"
-            val grantedSeconds = repo.recordPomodoroSession(
-                taskId = completed.linkedTaskId,
-                sessionTitle = sessionTitle,
-                targetSeconds = completed.targetMinutes * 60L,
-                actualFocusedSeconds = focusedSeconds,
-                completeTask = completed.linkedTaskId != null
+            // Transition timer state & unlock blockers strictly AFTER durable DB/reward commit succeeds.
+            val nextState = timerStore.finalizeExpiredInterval(
+                expectedToken = token,
+                wasBreak = completed.isBreakPhase
             )
+            allowanceStore.setFocusSessionActive(false)
+            PomodoroAlarmScheduler.cancel(appContext)
 
+            val chimeDone = if (awaitAlertAudio) CompletableDeferred<Unit>() else null
             PomodoroAlertNotifier.notifyTimerCompleted(
                 context = appContext,
-                isBreakFinished = false,
-                completedTitle = completed.linkedTaskTitle ?: completed.presetName,
-                focusedMinutes = completed.targetMinutes,
+                isBreakFinished = completed.isBreakPhase,
+                completedTitle = if (completed.isBreakPhase) {
+                    "${completed.restMinutes}m Rest"
+                } else {
+                    completed.linkedTaskTitle ?: completed.presetName
+                },
+                focusedMinutes = if (completed.isBreakPhase) 0 else completed.targetMinutes,
                 grantedSeconds = grantedSeconds,
                 restMinutes = completed.restMinutes,
-                skippedBlockedAppsDuringRest = true
+                skippedBlockedAppsDuringRest = skippedApps,
+                onAudioFinished = { chimeDone?.complete(Unit) }
             )
+            if (chimeDone != null) {
+                withTimeoutOrNull(2_000L) { chimeDone.await() }
+            }
 
             PomodoroCompletionResult(
-                wasBreak = false,
-                nextUiState = claimed.nextUiState,
+                wasBreak = completed.isBreakPhase,
+                nextUiState = nextState,
                 grantedSeconds = grantedSeconds,
-                skippedBlockedAppsDuringRest = true
+                skippedBlockedAppsDuringRest = skippedApps
             )
         }
 }
@@ -113,12 +121,16 @@ object PomodoroCompletionCoordinator {
 object PomodoroAlarmScheduler {
     private const val REQUEST_CODE_COMPLETION = 4107
 
-    fun schedule(context: Context, remainingSeconds: Long) {
+    fun schedule(
+        context: Context,
+        remainingSeconds: Long,
+        clock: MonoliteClock = SystemMonoliteClock
+    ) {
         if (remainingSeconds <= 0L) return
         val appContext = context.applicationContext
         val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val pendingIntent = buildPendingIntent(appContext) ?: return
-        val triggerAtElapsed = android.os.SystemClock.elapsedRealtime() + (remainingSeconds * 1000L)
+        val triggerAtElapsed = clock.elapsedRealtimeMillis() + (remainingSeconds * 1000L)
 
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -169,14 +181,19 @@ class PomodoroCompletionReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action != ACTION_POMODORO_COMPLETE) return
         val pendingResult = goAsync()
         val appContext = context.applicationContext
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                PomodoroCompletionCoordinator.completeExpiredIfNeeded(appContext)
+                PomodoroCompletionCoordinator.completeExpiredIfNeeded(
+                    context = appContext,
+                    awaitAlertAudio = true
+                )
             } finally {
                 pendingResult.finish()
             }
         }
     }
 }
+

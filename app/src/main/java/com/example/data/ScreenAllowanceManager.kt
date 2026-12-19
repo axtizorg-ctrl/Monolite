@@ -196,13 +196,15 @@ class ScreenAllowanceStore(
         return snap
     }
 
-    @Synchronized
     fun setFocusSessionActive(active: Boolean) {
-        val wasLocked = !canOpenBlockedAppNow()
-        prefs.edit().putBoolean(KEY_FOCUS_ACTIVE, active).apply()
-        val snap = readSnapshotInternal(updateState = false)
-        _state.value = snap
-        if (active && !wasLocked) {
+        val shouldNotify = synchronized(this) {
+            val wasLocked = !canOpenBlockedAppNow()
+            prefs.edit().putBoolean(KEY_FOCUS_ACTIVE, active).apply()
+            val snap = readSnapshotInternal(updateState = false)
+            _state.value = snap
+            active && !wasLocked
+        }
+        if (shouldNotify) {
             onPassBecameLocked?.invoke()
         }
     }
@@ -307,28 +309,31 @@ class ScreenAllowanceStore(
     /**
      * Returns any unused active pass seconds back into the stacked bank and locks apps & websites immediately.
      */
-    @Synchronized
     fun returnActivePassToBank() {
-        val current = readSnapshot()
-        val leftover = current.remainingUnlockSeconds.coerceAtLeast(0L)
-        prefs.edit()
-            .putLong(KEY_BANKED_VAULT, current.bankedVaultSeconds + leftover)
-            .putLong(KEY_REMAINING, 0L)
-            .apply()
-        lastWebsiteActivityElapsedMs = Long.MIN_VALUE
-        lastActiveBlockedDomain = null
-        activeWebsiteBrowserSessionDomain = null
-        _state.value = readSnapshot()
+        synchronized(this) {
+            val current = readSnapshot()
+            val leftover = current.remainingUnlockSeconds.coerceAtLeast(0L)
+            prefs.edit()
+                .putLong(KEY_BANKED_VAULT, current.bankedVaultSeconds + leftover)
+                .putLong(KEY_REMAINING, 0L)
+                .apply()
+            lastWebsiteActivityElapsedMs = Long.MIN_VALUE
+            lastActiveBlockedDomain = null
+            activeWebsiteBrowserSessionDomain = null
+            _state.value = readSnapshot()
+        }
         onPassBecameLocked?.invoke()
     }
 
-    @Synchronized
     fun consumeBlockedScreenSeconds(seconds: Long = 1L): Long {
-        val current = readSnapshot()
-        val next = (current.remainingUnlockSeconds - seconds).coerceAtLeast(0L)
-        prefs.edit().putLong(KEY_REMAINING, next).apply()
-        _state.value = readSnapshot()
-        if (current.remainingUnlockSeconds > 0L && next <= 0L) {
+        val (next, becameLocked) = synchronized(this) {
+            val current = readSnapshot()
+            val nextVal = (current.remainingUnlockSeconds - seconds).coerceAtLeast(0L)
+            prefs.edit().putLong(KEY_REMAINING, nextVal).apply()
+            _state.value = readSnapshot()
+            nextVal to (current.remainingUnlockSeconds > 0L && nextVal <= 0L)
+        }
+        if (becameLocked) {
             onPassBecameLocked?.invoke()
         }
         return next
@@ -339,21 +344,23 @@ class ScreenAllowanceStore(
      * Deduplicates within the same monotonic elapsed second so overlapping App + Website use
      * never double-charges 2 seconds for 1 real elapsed second.
      */
-    @Synchronized
     fun consumeSharedScreenSecondIfNeeded(): Long {
-        val current = readSnapshot()
-        if (current.isFocusSessionActive || current.remainingUnlockSeconds <= 0L) {
-            return 0L
+        val (next, becameLocked) = synchronized(this) {
+            val current = readSnapshot()
+            if (current.isFocusSessionActive || current.remainingUnlockSeconds <= 0L) {
+                return 0L
+            }
+            val currentMonotonicSec = clock.elapsedRealtimeMillis() / 1000L
+            if (currentMonotonicSec == lastConsumedMonotonicSecond) {
+                return current.remainingUnlockSeconds
+            }
+            lastConsumedMonotonicSecond = currentMonotonicSec
+            val nextVal = (current.remainingUnlockSeconds - 1L).coerceAtLeast(0L)
+            prefs.edit().putLong(KEY_REMAINING, nextVal).apply()
+            _state.value = readSnapshot()
+            nextVal to (nextVal <= 0L)
         }
-        val currentMonotonicSec = clock.elapsedRealtimeMillis() / 1000L
-        if (currentMonotonicSec == lastConsumedMonotonicSecond) {
-            return current.remainingUnlockSeconds
-        }
-        lastConsumedMonotonicSecond = currentMonotonicSec
-        val next = (current.remainingUnlockSeconds - 1L).coerceAtLeast(0L)
-        prefs.edit().putLong(KEY_REMAINING, next).apply()
-        _state.value = readSnapshot()
-        if (next <= 0L) {
+        if (becameLocked) {
             onPassBecameLocked?.invoke()
         }
         return next
@@ -392,13 +399,14 @@ class ScreenAllowanceStore(
         activeWebsiteBrowserSessionDomain = null
     }
 
-    @Synchronized
     fun lockAllImmediately() {
-        prefs.edit().putLong(KEY_REMAINING, 0L).apply()
-        lastWebsiteActivityElapsedMs = Long.MIN_VALUE
-        lastActiveBlockedDomain = null
-        activeWebsiteBrowserSessionDomain = null
-        _state.value = readSnapshot()
+        synchronized(this) {
+            prefs.edit().putLong(KEY_REMAINING, 0L).apply()
+            lastWebsiteActivityElapsedMs = Long.MIN_VALUE
+            lastActiveBlockedDomain = null
+            activeWebsiteBrowserSessionDomain = null
+            _state.value = readSnapshot()
+        }
         onPassBecameLocked?.invoke()
     }
 

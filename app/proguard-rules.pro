@@ -12,10 +12,25 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Room entities, DAOs, and database subclasses
+-keep class com.example.data.** { *; }
+-keep class * extends androidx.room.RoomDatabase
+-dontwarn androidx.room.paging.**
+
+# Android exported / manifest-referenced components
+-keep class com.example.MainActivity { *; }
+-keep class com.example.blocker.** { *; }
+-keep class com.example.data.PomodoroCompletionReceiver { *; }
+-keep class com.example.data.BootAndTimeSyncReceiver { *; }
+
+# Keep Compose UI state data classes used across threads/reflection
+-keep class com.example.ui.*UiState { *; }
+-keep class com.example.ui.PomodoroUiState { *; }
+
+# Prevent R8 warnings from optional JDK / AndroidX references
+-dontwarn javax.annotation.**
+-dontwarn org.slf4j.**
+

@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -31,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -74,28 +77,34 @@ fun StreakScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "WEEK OF ${streak.weekKey}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MutedAsh
+                            color = MutedAsh,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = "Weekly Streak",
                             style = MaterialTheme.typography.headlineMedium,
-                            color = PureLumen
+                            color = PureLumen,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+
+                    Spacer(modifier = Modifier.width(8.dp))
 
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
                             .background(ObsidianCard)
                             .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Schedule,
@@ -106,100 +115,148 @@ fun StreakScreen(
                         Text(
                             text = "Resets Mon 12 AM",
                             style = MaterialTheme.typography.labelSmall,
-                            color = SilverText
+                            color = SilverText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
             }
 
             item {
-                // Weekly Focus & Study Summary Strip (Active Days, Focus Hours, Weekly XP, Tasks Done)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(22.dp))
-                        .background(ObsidianCard)
-                        .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(22.dp))
-                        .padding(horizontal = 10.dp, vertical = 16.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.LocalFireDepartment,
-                                contentDescription = null,
-                                tint = PureLumen,
-                                modifier = Modifier.size(15.dp)
-                            )
+                val fontScale = LocalDensity.current.fontScale
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val useTwoByTwo = maxWidth < 380.dp || fontScale > 1.25f
+                    val streakCard: @Composable (Modifier) -> Unit = { m ->
+                        Column(modifier = m, horizontalAlignment = Alignment.CenterHorizontally) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.LocalFireDepartment,
+                                    contentDescription = null,
+                                    tint = if (streak.currentStreakDays > 0) PureLumen else MutedAsh,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "${streak.currentStreakDays}d",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
+                                    color = if (streak.currentStreakDays > 0) PureLumen else SilverText,
+                                    maxLines = 1
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                text = "${streak.currentStreakDays}d",
-                                style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
-                                color = PureLumen
+                                text = "BEST ${streak.longestStreakDays}d",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedAsh,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "STREAK (BEST ${streak.longestStreakDays}D)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MutedAsh
-                        )
                     }
-
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Timer,
-                                contentDescription = null,
-                                tint = PureLumen,
-                                modifier = Modifier.size(15.dp)
-                            )
+                    val focusHoursCard: @Composable (Modifier) -> Unit = { m ->
+                        Column(modifier = m, horizontalAlignment = Alignment.CenterHorizontally) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Timer,
+                                    contentDescription = null,
+                                    tint = PureLumen,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = formatFocusHoursLabel(streak.totalWeeklyFocusSeconds),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
+                                    color = PureLumen,
+                                    maxLines = 1
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                text = formatFocusHoursLabel(streak.totalWeeklyFocusSeconds),
-                                style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
-                                color = PureLumen
+                                text = "FOCUS HRS",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedAsh,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "FOCUS HRS",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MutedAsh
-                        )
+                    }
+                    val xpCard: @Composable (Modifier) -> Unit = { m ->
+                        Column(modifier = m, horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "${streak.totalWeeklyXp}",
+                                style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
+                                color = PureLumen,
+                                maxLines = 1
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "FOCUS XP",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedAsh,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    val doneCard: @Composable (Modifier) -> Unit = { m ->
+                        Column(modifier = m, horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "${streak.totalWeeklyTasks}",
+                                style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
+                                color = PureLumen,
+                                maxLines = 1
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "DONE",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedAsh,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
 
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "${streak.totalWeeklyXp}",
-                            style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
-                            color = PureLumen
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "FOCUS XP",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MutedAsh
-                        )
-                    }
-
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "${streak.totalWeeklyTasks}",
-                            style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
-                            color = PureLumen
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "DONE",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MutedAsh
-                        )
+                    if (useTwoByTwo) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(ObsidianCard)
+                                .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(22.dp))
+                                .padding(horizontal = 12.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                streakCard(Modifier.weight(1f))
+                                focusHoursCard(Modifier.weight(1f))
+                            }
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                xpCard(Modifier.weight(1f))
+                                doneCard(Modifier.weight(1f))
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(ObsidianCard)
+                                .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(22.dp))
+                                .padding(horizontal = 10.dp, vertical = 16.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            streakCard(Modifier.weight(1f))
+                            focusHoursCard(Modifier.weight(1f))
+                            xpCard(Modifier.weight(1f))
+                            doneCard(Modifier.weight(1f))
+                        }
                     }
                 }
             }
@@ -338,8 +395,9 @@ fun StreakScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val dayUnit = if (hs.scheduledOccurrences == 1) "day" else "days"
                                     Text(
-                                        text = "${hs.completionPercent}% rate • ${hs.completedOccurrences}/${hs.scheduledOccurrences} days",
+                                        text = "${hs.completionPercent}% rate • ${hs.completedOccurrences}/${hs.scheduledOccurrences} $dayUnit",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MutedAsh
                                     )

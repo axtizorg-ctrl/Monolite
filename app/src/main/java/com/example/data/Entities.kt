@@ -277,5 +277,16 @@ data class HabitPauseIntervalEntity(
     val resumedDateKey: String? = null
 )
 
+@Entity(tableName = "app_state_kv")
+data class AppStateEntryEntity(
+    @PrimaryKey val key: String,
+    val value: String,
+    val updatedAt: Long = System.currentTimeMillis()
+)
 
-
+@Entity(tableName = "completed_action_ledger")
+data class CompletedActionLedgerEntity(
+    @PrimaryKey val actionKey: String,
+    val actionType: String,
+    val createdAt: Long = System.currentTimeMillis()
+)

@@ -5,6 +5,4 @@
     <include domain="sharedpref" path="monolite_prefs.xml" />
     <include domain="sharedpref" path="monolite_allowance_prefs.xml" />
     <include domain="sharedpref" path="monolite_noise_prefs.xml" />
-    <exclude domain="sharedpref" path="monolite_pomodoro_prefs.xml" />
-    <exclude domain="sharedpref" path="monolite_habit_timer_prefs.xml" />
 </full-backup-content>

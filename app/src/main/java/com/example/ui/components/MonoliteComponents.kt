@@ -23,17 +23,26 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,6 +54,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.TaskEntity
 import com.example.ui.RingPortionCalculator
 import com.example.ui.XpPulseEvent
@@ -138,6 +148,7 @@ fun TaskChecklistCard(
 ) {
     val portionPercent = RingPortionCalculator.taskPortionPercent(task.xp, totalGroupXp)
     val portionLabel = RingPortionCalculator.formatPercentLabel(portionPercent)
+    var showDeleteConfirm by remember { mutableStateOf(false) }
 
     Row(
         modifier = modifier
@@ -255,7 +266,10 @@ fun TaskChecklistCard(
                 modifier = Modifier.size(18.dp)
             )
         }
-        IconButton(onClick = onDelete) {
+        IconButton(
+            onClick = { showDeleteConfirm = true },
+            modifier = Modifier.testTag("task_delete_button_${task.id}")
+        ) {
             Icon(
                 imageVector = Icons.Outlined.DeleteOutline,
                 contentDescription = "Delete task",
@@ -263,6 +277,54 @@ fun TaskChecklistCard(
                 modifier = Modifier.size(18.dp)
             )
         }
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 460.dp),
+            containerColor = ObsidianCard,
+            titleContentColor = PureLumen,
+            textContentColor = SilverText,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = "Delete Task?",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = "Remove \"${task.title}\" permanently? Completed XP already logged to daily evaluations stays saved.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = SilverText
+                    )
+                }
+            },
+            confirmButton = {
+                MonolitePillButton(
+                    text = "Delete",
+                    filled = true,
+                    onClick = {
+                        showDeleteConfirm = false
+                        onDelete()
+                    },
+                    modifier = Modifier.testTag("confirm_delete_task_button")
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDeleteConfirm = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel", color = SilverText)
+                }
+            }
+        )
     }
 }
 

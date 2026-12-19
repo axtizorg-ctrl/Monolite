@@ -21,7 +21,9 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.blocker.BlockShieldActivity
-import kotlin.concurrent.thread
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
@@ -29,6 +31,22 @@ import kotlin.math.sin
 object PomodoroAlertNotifier {
     internal const val CHANNEL_ID = "monolite_timer_complete_v2"
     private const val NOTIFICATION_ID = 4109
+    private val chimeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "monolite-timer-chime").apply { isDaemon = true }
+    }
+    private val chimeGeneration = AtomicInteger(0)
+    private val activeTrackRef = AtomicReference<AudioTrack?>(null)
+
+    internal fun shouldPlaySound(ringerMode: Int, interruptionFilter: Int): Boolean {
+        if (ringerMode != AudioManager.RINGER_MODE_NORMAL) return false
+        return interruptionFilter == NotificationManager.INTERRUPTION_FILTER_ALL ||
+            interruptionFilter == NotificationManager.INTERRUPTION_FILTER_UNKNOWN
+    }
+
+    internal fun shouldVibrate(ringerMode: Int, interruptionFilter: Int): Boolean {
+        if (ringerMode == AudioManager.RINGER_MODE_SILENT) return false
+        return interruptionFilter != NotificationManager.INTERRUPTION_FILTER_NONE
+    }
 
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -65,11 +83,12 @@ object PomodoroAlertNotifier {
         focusedMinutes: Int,
         grantedSeconds: Long,
         restMinutes: Int,
-        skippedBlockedAppsDuringRest: Boolean
+        skippedBlockedAppsDuringRest: Boolean,
+        onAudioFinished: (() -> Unit)? = null
     ) {
         val appContext = context.applicationContext
         ensureChannel(appContext)
-        playCompletionChimeAndVibrate(appContext)
+        playCompletionChimeAndVibrate(appContext, onAudioFinished)
 
         if (!hasNotificationPermission(appContext)) return
 
@@ -119,15 +138,26 @@ object PomodoroAlertNotifier {
         }
     }
 
-    private fun playCompletionChimeAndVibrate(context: Context) {
+    private fun playCompletionChimeAndVibrate(
+        context: Context,
+        onAudioFinished: (() -> Unit)?
+    ) {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         val ringerMode = audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+        val interruptionFilter = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            nm?.currentInterruptionFilter ?: NotificationManager.INTERRUPTION_FILTER_ALL
+        } else {
+            NotificationManager.INTERRUPTION_FILTER_ALL
+        }
 
-        if (ringerMode != AudioManager.RINGER_MODE_SILENT) {
+        if (shouldVibrate(ringerMode, interruptionFilter)) {
             triggerHapticPulse(context)
         }
-        if (ringerMode == AudioManager.RINGER_MODE_NORMAL) {
-            playSoftChimeAsync()
+        if (shouldPlaySound(ringerMode, interruptionFilter)) {
+            playSoftChimeSerialized(onAudioFinished)
+        } else {
+            onAudioFinished?.invoke()
         }
     }
 
@@ -150,64 +180,79 @@ object PomodoroAlertNotifier {
         }
     }
 
-    private fun playSoftChimeAsync() {
-        thread(name = "monolite-timer-chime", isDaemon = true) {
-            runCatching {
-                val sampleRate = 22050
-                val durationMs = 680
-                val totalSamples = (sampleRate * durationMs) / 1000
-                val pcm = ShortArray(totalSamples)
-                val split = (totalSamples * 0.42).toInt()
+    private fun playSoftChimeSerialized(onAudioFinished: (() -> Unit)?) {
+        val myGen = chimeGeneration.incrementAndGet()
+        activeTrackRef.getAndSet(null)?.let { prev ->
+            runCatching { prev.stop() }
+            runCatching { prev.release() }
+        }
+        chimeExecutor.execute {
+            try {
+                if (chimeGeneration.get() != myGen) return@execute
+                runCatching {
+                    val sampleRate = 22050
+                    val durationMs = 680
+                    val totalSamples = (sampleRate * durationMs) / 1000
+                    val pcm = ShortArray(totalSamples)
+                    val split = (totalSamples * 0.42).toInt()
 
-                for (i in 0 until totalSamples) {
-                    val sample = if (i < split) {
-                        val t = i.toDouble() / sampleRate
-                        val env = (1.0 - exp(-t * 45.0)) * exp(-t * 7.5)
-                        val wave = 0.72 * sin(2.0 * PI * 587.33 * t) + 0.28 * sin(2.0 * PI * 1174.66 * t)
-                        wave * env
-                    } else {
-                        val t = (i - split).toDouble() / sampleRate
-                        val env = (1.0 - exp(-t * 50.0)) * exp(-t * 5.8)
-                        val wave = 0.72 * sin(2.0 * PI * 880.0 * t) + 0.28 * sin(2.0 * PI * 1760.0 * t)
-                        wave * env
+                    for (i in 0 until totalSamples) {
+                        val sample = if (i < split) {
+                            val t = i.toDouble() / sampleRate
+                            val env = (1.0 - exp(-t * 45.0)) * exp(-t * 7.5)
+                            val wave = 0.72 * sin(2.0 * PI * 587.33 * t) + 0.28 * sin(2.0 * PI * 1174.66 * t)
+                            wave * env
+                        } else {
+                            val t = (i - split).toDouble() / sampleRate
+                            val env = (1.0 - exp(-t * 50.0)) * exp(-t * 5.8)
+                            val wave = 0.72 * sin(2.0 * PI * 880.0 * t) + 0.28 * sin(2.0 * PI * 1760.0 * t)
+                            wave * env
+                        }
+                        pcm[i] = (sample.coerceIn(-1.0, 1.0) * 22000.0).toInt().toShort()
                     }
-                    pcm[i] = (sample.coerceIn(-1.0, 1.0) * 22000.0).toInt().toShort()
-                }
 
-                val minBuffer = AudioTrack.getMinBufferSize(
-                    sampleRate,
-                    AudioFormat.CHANNEL_OUT_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(pcm.size * 2)
+                    val minBuffer = AudioTrack.getMinBufferSize(
+                        sampleRate,
+                        AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    ).coerceAtLeast(pcm.size * 2)
 
-                val track = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(sampleRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(minBuffer)
-                    .setTransferMode(AudioTrack.MODE_STATIC)
-                    .build()
+                    val track = AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(minBuffer)
+                        .setTransferMode(AudioTrack.MODE_STATIC)
+                        .build()
 
-                try {
-                    if (track.state == AudioTrack.STATE_INITIALIZED) {
-                        track.write(pcm, 0, pcm.size)
-                        track.play()
-                        Thread.sleep(durationMs.toLong() + 120L)
+                    activeTrackRef.set(track)
+                    try {
+                        if (chimeGeneration.get() == myGen && track.state == AudioTrack.STATE_INITIALIZED) {
+                            track.write(pcm, 0, pcm.size)
+                            track.play()
+                            val deadline = SystemMonoliteClock.elapsedRealtimeMillis() + durationMs.toLong() + 120L
+                            while (chimeGeneration.get() == myGen && SystemMonoliteClock.elapsedRealtimeMillis() < deadline) {
+                                Thread.sleep(40L)
+                            }
+                        }
+                    } finally {
+                        activeTrackRef.compareAndSet(track, null)
+                        runCatching { track.stop() }
+                        runCatching { track.release() }
                     }
-                } finally {
-                    runCatching { track.stop() }
-                    runCatching { track.release() }
                 }
+            } finally {
+                onAudioFinished?.invoke()
             }
         }
     }
@@ -217,3 +262,4 @@ object PomodoroAlertNotifier {
         return if (mins >= 1L) "${mins}m" else "${seconds}s"
     }
 }
+

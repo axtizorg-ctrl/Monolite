@@ -105,10 +105,19 @@ fun HabitEditorDialog(
     }
     var unitLabel by remember { mutableStateOf(existingHabit?.unitLabel?.takeIf { it != "sec" } ?: "pages") }
 
-    // Time target (hours & minutes -> stored in seconds)
-    val initialTotalSec = if (initialType == HabitType.TIME) (existingHabit?.expectedValue?.toLong() ?: 1800L) else 1800L
-    var hoursText by remember { mutableStateOf((initialTotalSec / 3600L).toString()) }
-    var minutesText by remember { mutableStateOf(((initialTotalSec % 3600L) / 60L).coerceAtLeast(if (initialTotalSec < 60L) 1L else 0L).toString()) }
+    // Time target (hours, minutes & exact seconds -> stored in seconds)
+    val initialTotalSec = if (initialType == HabitType.TIME) {
+        (existingHabit?.expectedValue?.toLong() ?: 1800L).coerceAtLeast(1L)
+    } else {
+        1800L
+    }
+    val initialHrs = initialTotalSec / 3600L
+    val initialMins = (initialTotalSec % 3600L) / 60L
+    val initialSecs = initialTotalSec % 60L
+    var hoursText by remember { mutableStateOf(initialHrs.toString()) }
+    var minutesText by remember { mutableStateOf(initialMins.toString()) }
+    var secondsText by remember { mutableStateOf(initialSecs.toString()) }
+    val showSecondsField = isEditing && initialSecs > 0L
 
     var maxXpText by remember { mutableStateOf((existingHabit?.maxXp ?: 50).toString()) }
     var scheduleType by remember {
@@ -126,15 +135,19 @@ fun HabitEditorDialog(
     var endDateKey by remember { mutableStateOf(existingHabit?.endDateKey ?: "") }
 
     val parsedExpected: Double? = if (habitType == HabitType.QUANTITY) {
-        expectedQtyText.toDoubleOrNull()?.takeIf { it > 0.0 }
+        expectedQtyText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
     } else {
-        val hrs = hoursText.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-        val mins = minutesText.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-        val totalSec = hrs * 3600L + mins * 60L
-        if (totalSec > 0L) totalSec.toDouble() else null
+        val hrs = if (hoursText.isBlank()) 0L else hoursText.toLongOrNull()?.takeIf { it >= 0L }
+        val mins = if (minutesText.isBlank()) 0L else minutesText.toLongOrNull()?.takeIf { it >= 0L }
+        val secs = if (!showSecondsField || secondsText.isBlank()) 0L else secondsText.toLongOrNull()?.takeIf { it in 0L..59L }
+        if (hrs != null && mins != null && secs != null) {
+            val totalSec = hrs * 3600L + mins * 60L + secs
+            if (totalSec > 0L) totalSec.toDouble() else null
+        } else null
     }
     val parsedMaxXp = maxXpText.toIntOrNull()?.takeIf { it in 1..10_000 }
-    val parsedInterval = intervalDaysText.toIntOrNull()?.coerceIn(1, 365) ?: 1
+    val parsedInterval = intervalDaysText.toIntOrNull()?.takeIf { it in 1..365 }
+    val intervalValid = scheduleType != HabitScheduleType.INTERVAL || parsedInterval != null
     val startValid = HabitScheduleEngine.toDayNumber(startDateKey.trim()) != null
     val cleanEnd = endDateKey.trim().takeIf { it.isNotEmpty() }
     val endValid = if (cleanEnd == null) {
@@ -145,7 +158,13 @@ fun HabitEditorDialog(
         sDay != null && eDay != null && eDay >= sDay
     }
     val weekdayValid = scheduleType != HabitScheduleType.WEEKDAYS || (weekdaysMask and 127) != 0
-    val isFormValid = title.isNotBlank() && parsedExpected != null && parsedMaxXp != null && startValid && endValid && weekdayValid
+    val isFormValid = title.isNotBlank() &&
+        parsedExpected != null &&
+        parsedMaxXp != null &&
+        intervalValid &&
+        startValid &&
+        endValid &&
+        weekdayValid
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -245,11 +264,11 @@ fun HabitEditorDialog(
                         OutlinedTextField(
                             value = expectedQtyText,
                             onValueChange = { input ->
-                                val filtered = input.filter { it.isDigit() || it == '.' }
-                                expectedQtyText = filtered.take(8)
+                                expectedQtyText = sanitizeDecimalInput(input, maxLen = 8)
                             },
                             label = { Text("Daily Target") },
                             placeholder = { Text("20") },
+                            isError = expectedQtyText.isNotEmpty() && parsedExpected == null,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             singleLine = true,
                             colors = habitFieldColors(),
@@ -269,6 +288,13 @@ fun HabitEditorDialog(
                                 .testTag("habit_unit_input")
                         )
                     }
+                    if (expectedQtyText.isNotEmpty() && parsedExpected == null) {
+                        Text(
+                            text = "Enter a valid number greater than 0.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PureLumen
+                        )
+                    }
                 } else {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -277,7 +303,7 @@ fun HabitEditorDialog(
                         OutlinedTextField(
                             value = hoursText,
                             onValueChange = { hoursText = it.filter(Char::isDigit).take(2) },
-                            label = { Text("Target Hours") },
+                            label = { Text("Hours") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             singleLine = true,
                             colors = habitFieldColors(),
@@ -288,13 +314,38 @@ fun HabitEditorDialog(
                         OutlinedTextField(
                             value = minutesText,
                             onValueChange = { minutesText = it.filter(Char::isDigit).take(3) },
-                            label = { Text("Target Minutes") },
+                            label = { Text("Minutes") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             singleLine = true,
                             colors = habitFieldColors(),
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("habit_target_minutes_input")
+                        )
+                        if (showSecondsField) {
+                            OutlinedTextField(
+                                value = secondsText,
+                                onValueChange = { secondsText = it.filter(Char::isDigit).take(2) },
+                                label = { Text("Sec") },
+                                isError = secondsText.isNotEmpty() && (secondsText.toLongOrNull() !in 0L..59L),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                colors = habitFieldColors(),
+                                modifier = Modifier
+                                    .weight(0.8f)
+                                    .testTag("habit_target_seconds_input")
+                            )
+                        }
+                    }
+                    if (parsedExpected == null) {
+                        Text(
+                            text = if (showSecondsField && secondsText.isNotEmpty() && (secondsText.toLongOrNull() !in 0L..59L)) {
+                                "Seconds must be between 0 and 59."
+                            } else {
+                                "Set a target duration greater than 0."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PureLumen
                         )
                     }
                 }
@@ -304,6 +355,7 @@ fun HabitEditorDialog(
                     value = maxXpText,
                     onValueChange = { maxXpText = it.filter(Char::isDigit).take(5) },
                     label = { Text("Max Daily Habit XP (Separate from Bottle)") },
+                    isError = maxXpText.isNotEmpty() && parsedMaxXp == null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     colors = habitFieldColors(),
@@ -311,6 +363,13 @@ fun HabitEditorDialog(
                         .fillMaxWidth()
                         .testTag("habit_max_xp_input")
                 )
+                if (maxXpText.isNotEmpty() && parsedMaxXp == null) {
+                    Text(
+                        text = "Max Daily Habit XP must be between 1 and 10,000.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PureLumen
+                    )
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -416,7 +475,8 @@ fun HabitEditorDialog(
                         OutlinedTextField(
                             value = intervalDaysText,
                             onValueChange = { intervalDaysText = it.filter(Char::isDigit).take(3) },
-                            label = { Text("Repeat every N days (e.g. 2)") },
+                            label = { Text("Repeat every N days (1–365)") },
+                            isError = !intervalValid,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             singleLine = true,
                             colors = habitFieldColors(),
@@ -424,6 +484,13 @@ fun HabitEditorDialog(
                                 .fillMaxWidth()
                                 .testTag("habit_interval_days_input")
                         )
+                        if (!intervalValid) {
+                            Text(
+                                text = "Interval must be between 1 and 365 days.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PureLumen
+                            )
+                        }
                     }
                 }
 
@@ -456,13 +523,26 @@ fun HabitEditorDialog(
                             .testTag("habit_end_date_input")
                     )
                 }
+                if (!startValid || !endValid) {
+                    Text(
+                        text = if (!startValid) {
+                            "Start date must use YYYY-MM-DD format."
+                        } else {
+                            "End date must use YYYY-MM-DD format and be on or after start date."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PureLumen
+                    )
+                }
             }
         },
         confirmButton = {
             MonolitePillButton(
                 text = if (isEditing) "Save Changes" else "Create Habit",
                 filled = isFormValid,
+                enabled = isFormValid,
                 onClick = {
+                    val safeInterval = parsedInterval ?: 1
                     if (isFormValid && parsedExpected != null && parsedMaxXp != null) {
                         onConfirm(
                             title.trim(),
@@ -473,7 +553,7 @@ fun HabitEditorDialog(
                             parsedMaxXp,
                             scheduleType,
                             weekdaysMask,
-                            parsedInterval,
+                            safeInterval,
                             startDateKey.trim(),
                             cleanEnd
                         )
@@ -502,11 +582,15 @@ fun LogQuantityHabitDialog(
 ) {
     var inputAmount by remember { mutableStateOf("5") }
     var replaceMode by remember { mutableStateOf(false) }
-    val parsed = inputAmount.toDoubleOrNull()?.takeIf { it >= 0.0 }
+    val parsed = inputAmount.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }
     val isValid = parsed != null && (replaceMode || parsed > 0.0)
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .padding(horizontal = 20.dp)
+            .widthIn(max = 460.dp),
         containerColor = ObsidianCard,
         titleContentColor = PureLumen,
         textContentColor = SilverText,
@@ -515,7 +599,13 @@ fun LogQuantityHabitDialog(
             Text(text = "Log $habitTitle", style = MaterialTheme.typography.titleLarge)
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Text(
                     text = "Today: ${HabitScheduleEngine.formatValueWithUnit(currentTotal, HabitType.QUANTITY.storageValue, unitLabel)} / ${HabitScheduleEngine.formatValueWithUnit(targetValue, HabitType.QUANTITY.storageValue, unitLabel)}",
                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
@@ -545,13 +635,15 @@ fun LogQuantityHabitDialog(
                                         inputAmount = "5"
                                     }
                                 }
-                                .padding(vertical = 8.dp),
+                                .padding(horizontal = 4.dp, vertical = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = label,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (selected) ObsidianVoid else PureLumen
+                                color = if (selected) ObsidianVoid else PureLumen,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -560,9 +652,10 @@ fun LogQuantityHabitDialog(
                 OutlinedTextField(
                     value = inputAmount,
                     onValueChange = { raw ->
-                        inputAmount = raw.filter { it.isDigit() || it == '.' }.take(8)
+                        inputAmount = sanitizeDecimalInput(raw, maxLen = 8)
                     },
                     label = { Text(if (replaceMode) "New Total ($unitLabel)" else "Add ($unitLabel)") },
+                    isError = inputAmount.isNotEmpty() && !isValid,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
                     colors = habitFieldColors(),
@@ -570,6 +663,13 @@ fun LogQuantityHabitDialog(
                         .fillMaxWidth()
                         .testTag("habit_log_amount_input")
                 )
+                if (inputAmount.isNotEmpty() && !isValid) {
+                    Text(
+                        text = if (replaceMode) "Enter a valid number of 0 or more." else "Enter a valid number greater than 0.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PureLumen
+                    )
+                }
 
                 if (!replaceMode) {
                     Row(
@@ -599,6 +699,7 @@ fun LogQuantityHabitDialog(
             MonolitePillButton(
                 text = if (replaceMode) "Set Total" else "Log +",
                 filled = isValid,
+                enabled = isValid,
                 onClick = {
                     if (isValid && parsed != null) {
                         if (replaceMode) onSetExactTotal(parsed) else onAddDelta(parsed)
@@ -608,7 +709,10 @@ fun LogQuantityHabitDialog(
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
                 Text("Cancel", color = SilverText)
             }
         }
@@ -629,13 +733,23 @@ fun LogManualDurationDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .padding(horizontal = 20.dp)
+            .widthIn(max = 460.dp),
         containerColor = ObsidianCard,
         titleContentColor = PureLumen,
         textContentColor = SilverText,
         shape = RoundedCornerShape(24.dp),
         title = { Text("Add Manual Time", style = MaterialTheme.typography.titleLarge) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Text(
                     text = "Log completed session duration for $habitTitle.",
                     style = MaterialTheme.typography.bodySmall,
@@ -672,6 +786,7 @@ fun LogManualDurationDialog(
             MonolitePillButton(
                 text = "Log Time",
                 filled = totalSeconds > 0L,
+                enabled = totalSeconds > 0L,
                 onClick = {
                     if (totalSeconds > 0L) onConfirmSeconds(totalSeconds)
                 },
@@ -679,7 +794,10 @@ fun LogManualDurationDialog(
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
                 Text("Cancel", color = SilverText)
             }
         }
@@ -693,42 +811,74 @@ fun ConfirmHabitDeleteDialog(
     onArchiveInstead: () -> Unit,
     onConfirmDeletePreserveHistory: () -> Unit
 ) {
-    AlertDialog(
+    androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        containerColor = ObsidianCard,
-        titleContentColor = PureLumen,
-        textContentColor = SilverText,
-        shape = RoundedCornerShape(24.dp),
-        title = {
-            Text(text = "Delete \"$habitTitle\"?", style = MaterialTheme.typography.titleLarge)
-        },
-        text = {
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .padding(horizontal = 20.dp)
+                .fillMaxWidth()
+                .widthIn(max = 460.dp)
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .clip(RoundedCornerShape(24.dp))
+                .background(ObsidianCard)
+                .border(1.dp, ObsidianBorder, RoundedCornerShape(24.dp))
+                .padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Delete \"$habitTitle\"?",
+                style = MaterialTheme.typography.titleLarge,
+                color = PureLumen
+            )
             Text(
                 text = "Your historical occurrences, earned Habit XP, and logged sessions will be preserved safely in your history ledger. Or you can archive it to keep viewing its analytics anytime.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = SilverText
             )
-        },
-        confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MonolitePillButton(
-                    text = "Archive",
-                    filled = false,
-                    onClick = onArchiveInstead,
-                    modifier = Modifier.testTag("habit_delete_archive_instead_button")
-                )
-                MonolitePillButton(
-                    text = "Delete",
-                    filled = true,
-                    onClick = onConfirmDeletePreserveHistory,
-                    modifier = Modifier.testTag("confirm_delete_habit_button")
-                )
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
+            Spacer(modifier = Modifier.height(4.dp))
+            MonolitePillButton(
+                text = "Delete (Keep History)",
+                filled = true,
+                onClick = onConfirmDeletePreserveHistory,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("confirm_delete_habit_button")
+            )
+            MonolitePillButton(
+                text = "Archive Instead",
+                filled = false,
+                onClick = onArchiveInstead,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("habit_delete_archive_instead_button")
+            )
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+            ) {
                 Text("Cancel", color = SilverText)
             }
         }
-    )
+    }
+}
+
+internal fun sanitizeDecimalInput(raw: String, maxLen: Int = 8): String {
+    val sb = StringBuilder()
+    var seenDot = false
+    for (ch in raw) {
+        when {
+            ch.isDigit() -> sb.append(ch)
+            ch == '.' && !seenDot -> {
+                seenDot = true
+                sb.append(ch)
+            }
+        }
+        if (sb.length >= maxLen) break
+    }
+    return sb.toString()
 }

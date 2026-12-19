@@ -92,7 +92,8 @@ class RoomMigrationIntegrityTest {
                 MonoliteDatabase.MIGRATION_6_7,
                 MonoliteDatabase.MIGRATION_7_8,
                 MonoliteDatabase.MIGRATION_8_9,
-                MonoliteDatabase.MIGRATION_9_10
+                MonoliteDatabase.MIGRATION_9_10,
+                MonoliteDatabase.MIGRATION_10_11
             )
             .allowMainThreadQueries()
             .build()
@@ -159,7 +160,8 @@ class RoomMigrationIntegrityTest {
                 MonoliteDatabase.MIGRATION_6_7,
                 MonoliteDatabase.MIGRATION_7_8,
                 MonoliteDatabase.MIGRATION_8_9,
-                MonoliteDatabase.MIGRATION_9_10
+                MonoliteDatabase.MIGRATION_9_10,
+                MonoliteDatabase.MIGRATION_10_11
             )
             .allowMainThreadQueries()
             .build()
@@ -230,7 +232,8 @@ class RoomMigrationIntegrityTest {
             .addMigrations(
                 MonoliteDatabase.MIGRATION_7_8,
                 MonoliteDatabase.MIGRATION_8_9,
-                MonoliteDatabase.MIGRATION_9_10
+                MonoliteDatabase.MIGRATION_9_10,
+                MonoliteDatabase.MIGRATION_10_11
             )
             .allowMainThreadQueries()
             .build()
@@ -296,7 +299,8 @@ class RoomMigrationIntegrityTest {
         val roomDb = Room.databaseBuilder(context, MonoliteDatabase::class.java, dbFile.name)
             .addMigrations(
                 MonoliteDatabase.MIGRATION_8_9,
-                MonoliteDatabase.MIGRATION_9_10
+                MonoliteDatabase.MIGRATION_9_10,
+                MonoliteDatabase.MIGRATION_10_11
             )
             .allowMainThreadQueries()
             .build()
@@ -385,7 +389,10 @@ class RoomMigrationIntegrityTest {
         helper.close()
 
         val roomDb = Room.databaseBuilder(context, MonoliteDatabase::class.java, dbFile.name)
-            .addMigrations(MonoliteDatabase.MIGRATION_9_10)
+            .addMigrations(
+                MonoliteDatabase.MIGRATION_9_10,
+                MonoliteDatabase.MIGRATION_10_11
+            )
             .allowMainThreadQueries()
             .build()
         try {
@@ -394,6 +401,80 @@ class RoomMigrationIntegrityTest {
             assertEquals(1, intervals.size)
             assertEquals("2026-12-14", intervals[0].pausedStartDateKey)
             assertEquals(null, intervals[0].resumedDateKey)
+        } finally {
+            roomDb.close()
+        }
+    }
+
+    @Test
+    fun scenario29g_migration10To11_createsAtomicityTablesAndPreservesAllRows() = runBlocking {
+        val dbFile = createTempDbFile()
+        val helper = object : SQLiteOpenHelper(context, dbFile.absolutePath, null, 10) {
+            override fun onCreate(db: SQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS `routines` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `subtitle` TEXT NOT NULL, `photoPath` TEXT, `defaultArtKey` TEXT NOT NULL, `createdAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `tasks` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `routineId` INTEGER, `title` TEXT NOT NULL, `xp` INTEGER NOT NULL, `scheduledTime` TEXT NOT NULL, `recordedFocusSeconds` INTEGER NOT NULL, `isCompleted` INTEGER NOT NULL, `completedAt` INTEGER, `createdAt` INTEGER NOT NULL, FOREIGN KEY(`routineId`) REFERENCES `routines`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_tasks_routineId` ON `tasks` (`routineId`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `daily_evaluations` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `dateKey` TEXT NOT NULL, `earnedXp` INTEGER NOT NULL, `totalPlannedXp` INTEGER NOT NULL, `completionPercent` INTEGER NOT NULL, `completedTasksCount` INTEGER NOT NULL, `totalTasksCount` INTEGER NOT NULL, `rankTitle` TEXT NOT NULL, `note` TEXT NOT NULL, `evaluatedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_daily_evaluations_dateKey` ON `daily_evaluations` (`dateKey`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `weekly_day_records` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `dateKey` TEXT NOT NULL, `weekKey` TEXT NOT NULL, `dayOfWeekIndex` INTEGER NOT NULL, `xpGained` INTEGER NOT NULL, `tasksCompleted` INTEGER NOT NULL, `focusSeconds` INTEGER NOT NULL)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_weekly_day_records_dateKey` ON `weekly_day_records` (`dateKey`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `missed_tasks` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `weekKey` TEXT NOT NULL, `dateKey` TEXT NOT NULL, `title` TEXT NOT NULL, `sourceLabel` TEXT NOT NULL, `xp` INTEGER NOT NULL, `missedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `blocked_apps` (`packageName` TEXT NOT NULL, `appName` TEXT NOT NULL, `addedAt` INTEGER NOT NULL, PRIMARY KEY(`packageName`))")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `pomodoro_sessions` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `taskId` INTEGER, `taskTitle` TEXT NOT NULL, `targetSeconds` INTEGER NOT NULL, `actualFocusedSeconds` INTEGER NOT NULL, `unlockSecondsEarned` INTEGER NOT NULL, `completedTask` INTEGER NOT NULL, `completedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `money_budget` (`id` INTEGER NOT NULL, `totalAmount` REAL NOT NULL, `currencySymbol` TEXT NOT NULL, PRIMARY KEY(`id`))")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `money_allocations` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `category` TEXT NOT NULL, `amount` REAL NOT NULL, `note` TEXT NOT NULL, `createdAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `goals` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `periodType` TEXT NOT NULL, `periodKey` TEXT NOT NULL, `targetNote` TEXT NOT NULL, `isCompleted` INTEGER NOT NULL, `completedAt` INTEGER, `createdAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `milestone_records` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `goalId` INTEGER NOT NULL, `goalTitle` TEXT NOT NULL, `periodType` TEXT NOT NULL, `periodKey` TEXT NOT NULL, `achievedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `month_end_reviews` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `monthKey` TEXT NOT NULL, `completedCount` INTEGER NOT NULL, `totalCount` INTEGER NOT NULL, `failedTitlesSummary` TEXT NOT NULL, `createdAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `pomodoro_presets` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `focusMinutes` INTEGER NOT NULL, `restMinutes` INTEGER NOT NULL, `isDefault` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `task_archives` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `originalTaskId` INTEGER NOT NULL, `dateKey` TEXT NOT NULL, `weekKey` TEXT NOT NULL, `title` TEXT NOT NULL, `sourceLabel` TEXT NOT NULL, `xp` INTEGER NOT NULL, `recordedFocusSeconds` INTEGER NOT NULL, `completedAt` INTEGER, `archivedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_task_archives_dateKey` ON `task_archives` (`dateKey`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_task_archives_weekKey` ON `task_archives` (`weekKey`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `habits` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `description` TEXT NOT NULL, `habitType` TEXT NOT NULL, `expectedValue` REAL NOT NULL, `unitLabel` TEXT NOT NULL, `maxXp` INTEGER NOT NULL, `scheduleType` TEXT NOT NULL, `weekdaysMask` INTEGER NOT NULL, `intervalDays` INTEGER NOT NULL, `startDateKey` TEXT NOT NULL, `endDateKey` TEXT, `isPaused` INTEGER NOT NULL, `pausedAtDateKey` TEXT, `isArchived` INTEGER NOT NULL, `archivedAtDateKey` TEXT, `isDeleted` INTEGER NOT NULL, `deletedAtDateKey` TEXT, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_habits_isArchived_isDeleted` ON `habits` (`isArchived`, `isDeleted`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `habit_occurrences` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `habitId` INTEGER NOT NULL, `dateKey` TEXT NOT NULL, `habitTitleSnapshot` TEXT NOT NULL, `habitTypeSnapshot` TEXT NOT NULL, `expectedValueSnapshot` REAL NOT NULL, `unitLabelSnapshot` TEXT NOT NULL, `maxXpSnapshot` INTEGER NOT NULL, `actualValue` REAL NOT NULL, `earnedXp` INTEGER NOT NULL, `isCompleted` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_habit_occurrences_habitId_dateKey` ON `habit_occurrences` (`habitId`, `dateKey`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_habit_occurrences_dateKey` ON `habit_occurrences` (`dateKey`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `habit_progress_entries` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `habitId` INTEGER NOT NULL, `dateKey` TEXT NOT NULL, `deltaValue` REAL NOT NULL, `note` TEXT NOT NULL, `loggedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_habit_progress_entries_habitId_dateKey` ON `habit_progress_entries` (`habitId`, `dateKey`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `habit_time_sessions` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `habitId` INTEGER NOT NULL, `dateKey` TEXT NOT NULL, `durationSeconds` INTEGER NOT NULL, `source` TEXT NOT NULL, `startedAt` INTEGER NOT NULL, `endedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_habit_time_sessions_habitId_dateKey` ON `habit_time_sessions` (`habitId`, `dateKey`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `habit_pause_intervals` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `habitId` INTEGER NOT NULL, `pausedStartDateKey` TEXT NOT NULL, `resumedDateKey` TEXT)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_habit_pause_intervals_habitId_pausedStartDateKey` ON `habit_pause_intervals` (`habitId`, `pausedStartDateKey`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `blocked_domains` (`domain` TEXT NOT NULL, `displayName` TEXT NOT NULL, `isEnabled` INTEGER NOT NULL, `includeSubdomains` INTEGER NOT NULL, `isPredefined` INTEGER NOT NULL, `addedAt` INTEGER NOT NULL, PRIMARY KEY(`domain`))")
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        val sqlite = helper.writableDatabase
+        sqlite.execSQL("INSERT INTO habits (`id`, `title`, `description`, `habitType`, `expectedValue`, `unitLabel`, `maxXp`, `scheduleType`, `weekdaysMask`, `intervalDays`, `startDateKey`, `endDateKey`, `isPaused`, `pausedAtDateKey`, `isArchived`, `archivedAtDateKey`, `isDeleted`, `deletedAtDateKey`, `createdAt`, `updatedAt`) VALUES (88, 'Evening Walk', 'Daily steps', 'TIME', 1800.0, 'min', 100, 'DAILY', 127, 1, '2026-12-01', NULL, 0, NULL, 0, NULL, 0, NULL, 1700000000000, 1700000000000)")
+        sqlite.execSQL("INSERT INTO money_allocations (`id`, `category`, `amount`, `note`, `createdAt`) VALUES (12, 'Reserve', 2500.0, 'Keep', 1700000000000)")
+        sqlite.close()
+        helper.close()
+
+        val roomDb = Room.databaseBuilder(context, MonoliteDatabase::class.java, dbFile.name)
+            .addMigrations(MonoliteDatabase.MIGRATION_10_11)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val dao = roomDb.monoliteDao()
+            assertEquals("Evening Walk", dao.getHabitById(88L)?.title)
+            assertEquals(1, dao.observeMoneyAllocations().first().size)
+            assertEquals(null, dao.getAppStateValue("last_day_key"))
+            assertFalse(dao.hasCompletedAction("POMO:missing"))
+            dao.upsertAppStateEntry(
+                com.example.data.AppStateEntryEntity("last_day_key", "2026-12-19", 1700000000000)
+            )
+            assertEquals("2026-12-19", dao.getAppStateValue("last_day_key"))
+            val inserted = dao.insertCompletedActionIgnore(
+                com.example.data.CompletedActionLedgerEntity("POMO:tok1", "POMODORO", 1700000000000)
+            )
+            val duplicate = dao.insertCompletedActionIgnore(
+                com.example.data.CompletedActionLedgerEntity("POMO:tok1", "POMODORO", 1700000000000)
+            )
+            assertTrue(inserted > 0L)
+            assertEquals(-1L, duplicate)
+            assertTrue(dao.hasCompletedAction("POMO:tok1"))
         } finally {
             roomDb.close()
         }

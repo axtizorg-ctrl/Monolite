@@ -28,10 +28,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         HabitProgressEntryEntity::class,
         HabitTimeSessionEntity::class,
         BlockedDomainEntity::class,
-        HabitPauseIntervalEntity::class
+        HabitPauseIntervalEntity::class,
+        AppStateEntryEntity::class,
+        CompletedActionLedgerEntity::class
     ],
-    version = 10,
-    exportSchema = false
+    version = 11,
+    exportSchema = true
 )
 abstract class MonoliteDatabase : RoomDatabase() {
     abstract fun monoliteDao(): MonoliteDao
@@ -152,6 +154,17 @@ abstract class MonoliteDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `app_state_kv` (`key` TEXT NOT NULL, `value` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`key`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `completed_action_ledger` (`actionKey` TEXT NOT NULL, `actionType` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`actionKey`))"
+                )
+            }
+        }
+
         fun getInstance(context: Context): MonoliteDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -165,7 +178,8 @@ abstract class MonoliteDatabase : RoomDatabase() {
                         MIGRATION_6_7,
                         MIGRATION_7_8,
                         MIGRATION_8_9,
-                        MIGRATION_9_10
+                        MIGRATION_9_10,
+                        MIGRATION_10_11
                     )
                     .build()
                     .also { INSTANCE = it }

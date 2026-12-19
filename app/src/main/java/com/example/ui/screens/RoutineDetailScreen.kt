@@ -73,6 +73,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.RoutineEntity
@@ -507,11 +508,20 @@ fun RoutineDetailScreen(
     if (showDeleteRoutineConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteRoutineConfirm = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 460.dp),
             containerColor = ObsidianCard,
             titleContentColor = PureLumen,
             textContentColor = SilverText,
+            shape = RoundedCornerShape(24.dp),
             title = { Text("Delete Routine?") },
-            text = { Text("This deletes \"${routine.title}\" and its tasks.") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text("This deletes \"${routine.title}\" and its tasks.")
+                }
+            },
             confirmButton = {
                 MonolitePillButton(
                     text = "Delete",
@@ -524,7 +534,10 @@ fun RoutineDetailScreen(
                 )
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteRoutineConfirm = false }) {
+                TextButton(
+                    onClick = { showDeleteRoutineConfirm = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
                     Text("Cancel", color = SilverText)
                 }
             }

@@ -157,6 +157,20 @@ fun HabitsScreen(
                     )
                 }
 
+                val activeTimerDeltaXp = remember(
+                    activeTimerHabit,
+                    habitsState.activeTimerElapsedSeconds
+                ) {
+                    val activeItem = activeTimerHabit ?: return@remember 0
+                    if (activeItem.habit.habitType != HabitType.TIME.storageValue) return@remember 0
+                    val liveActual = activeItem.actualToday + habitsState.activeTimerElapsedSeconds.toDouble()
+                    val liveXp = HabitXpMath.computeEarnedXp(
+                        liveActual,
+                        activeItem.expectedToday,
+                        activeItem.maxXpToday
+                    )
+                    (liveXp - activeItem.earnedXpToday).coerceAtLeast(0)
+                }
                 Column(
                     horizontalAlignment = Alignment.End,
                     modifier = Modifier
@@ -169,12 +183,18 @@ fun HabitsScreen(
                     Text(
                         text = "+${habitsState.todayHabitXpEarned}/${habitsState.todayHabitXpTarget} H-XP",
                         style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
-                        color = PureLumen
+                        color = PureLumen,
+                        maxLines = 1
                     )
                     Text(
-                        text = "Separate from Bottle",
+                        text = if (activeTimerDeltaXp > 0) {
+                            "+$activeTimerDeltaXp live • saved"
+                        } else {
+                            "Separate from Bottle"
+                        },
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = MutedAsh
+                        color = if (activeTimerDeltaXp > 0) SilverText else MutedAsh,
+                        maxLines = 1
                     )
                 }
             }
@@ -483,25 +503,27 @@ private fun ActiveHabitStopwatchBanner(
                     Text(
                         text = if (isRunning) "Pause" else "Resume",
                         style = MaterialTheme.typography.labelMedium,
-                        color = PureLumen
+                        color = PureLumen,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
             Box(
                 modifier = Modifier
-                    .weight(1f)
+                    .weight(1.15f)
                     .heightIn(min = 48.dp)
                     .testTag("habit_timer_save_button")
                     .clip(RoundedCornerShape(50))
                     .background(PureLumen)
                     .clickable(onClick = onStopAndSave)
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Stop,
@@ -510,9 +532,11 @@ private fun ActiveHabitStopwatchBanner(
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = "Save Session",
+                        text = "Save",
                         style = MaterialTheme.typography.labelMedium,
-                        color = ObsidianVoid
+                        color = ObsidianVoid,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -524,13 +548,15 @@ private fun ActiveHabitStopwatchBanner(
                     .background(ObsidianCard)
                     .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
                     .clickable(onClick = onDiscard)
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = "Discard",
                     style = MaterialTheme.typography.labelMedium,
-                    color = MutedAsh
+                    color = MutedAsh,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -658,13 +684,13 @@ private fun HabitListCard(
                 Icon(
                     imageVector = Icons.Outlined.LocalFireDepartment,
                     contentDescription = "Habit streak",
-                    tint = PureLumen,
+                    tint = if (item.streak.currentStreak > 0) PureLumen else MutedAsh,
                     modifier = Modifier.size(14.dp)
                 )
                 Text(
                     text = "${item.streak.currentStreak}d",
                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
-                    color = PureLumen
+                    color = if (item.streak.currentStreak > 0) PureLumen else SilverText
                 )
             }
         }

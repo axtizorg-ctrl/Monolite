@@ -217,7 +217,7 @@ class WhiteNoisePlayer(context: Context) {
     }
 
     private fun requestAudioFocusCompat(): Boolean {
-        val am = audioManager ?: return true
+        val am = audioManager ?: return false
         return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val attrs = AudioAttributes.Builder()
@@ -230,8 +230,9 @@ class WhiteNoisePlayer(context: Context) {
                     .setWillPauseWhenDucked(false)
                     .setOnAudioFocusChangeListener(audioFocusListener)
                     .build()
-                focusRequestObj = req
-                am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                val granted = am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                focusRequestObj = if (granted) req else null
+                granted
             } else {
                 @Suppress("DEPRECATION")
                 am.requestAudioFocus(
@@ -240,7 +241,9 @@ class WhiteNoisePlayer(context: Context) {
                     AudioManager.AUDIOFOCUS_GAIN
                 ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             }
-        }.getOrDefault(true)
+        }.onFailure {
+            focusRequestObj = null
+        }.getOrDefault(false)
     }
 
     private fun abandonAudioFocusCompat() {

@@ -34,8 +34,10 @@ import com.example.data.MilestoneRecordEntity
 import com.example.data.MissedTaskEntity
 import com.example.data.MoneyAllocationEntity
 import com.example.data.MoneyBudgetEntity
+import com.example.data.MonoliteClock
 import com.example.data.MonoliteDatabase
 import com.example.data.MonoliteRepository
+import com.example.data.SystemMonoliteClock
 import com.example.data.MonthEndReviewEntity
 import com.example.data.OemCompatibilityGuidance
 import com.example.data.OemCompatibilityHelper
@@ -68,8 +70,13 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.math.BigDecimal
+import java.util.Calendar
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -244,7 +251,7 @@ data class FocusBlockerUiState(
 data class XpPulseEvent(
     val xpDelta: Int,
     val label: String,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = SystemMonoliteClock.nowMillis()
 )
 
 data class MoneyUiState(
@@ -323,6 +330,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     private val timerStore = PomodoroTimerStore.getInstance(application)
     private val habitTimerStore = HabitTimerStore.getInstance(application)
     private val whiteNoisePlayer = WhiteNoisePlayer(application)
+    internal var clock: MonoliteClock = SystemMonoliteClock
 
     private val _xpPulse = MutableStateFlow<XpPulseEvent?>(null)
     val xpPulse: StateFlow<XpPulseEvent?> = _xpPulse.asStateFlow()
@@ -347,7 +355,23 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     private var timerJob: Job? = null
     private var habitTimerJob: Job? = null
+    private var vpnStartTimeoutJob: Job? = null
+    private val habitRolloverFlushMutex = Mutex()
+    private val habitTimerMutex = Mutex()
+    private val habitTimerOpToken = AtomicLong(0L)
+    private val isManualCompleteInFlight = AtomicBoolean(false)
+    private val awaitingVpnStartConfirmation = MutableStateFlow(false)
+    private val _currentDayKey = MutableStateFlow(CycleResetHelper.currentDayKey())
     private val _currentWeekKey = MutableStateFlow(CycleResetHelper.currentWeekKey())
+    private val _currentMonthKey = MutableStateFlow(CycleResetHelper.currentMonthKey())
+
+    private val dateKeysFlow = combine(
+        _currentDayKey,
+        _currentWeekKey,
+        _currentMonthKey
+    ) { dayKey, weekKey, monthKey ->
+        Triple(dayKey, weekKey, monthKey)
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val weeklyPairFlow = _currentWeekKey.flatMapLatest { weekKey ->
@@ -450,8 +474,9 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         baseDataFlow,
         focusDataFlow,
         moneyGoalsFlow,
-        habitsDataFlow
-    ) { base, focusState, moneyGoals, habitsRaw ->
+        habitsDataFlow,
+        dateKeysFlow
+    ) { base, focusState, moneyGoals, habitsRaw, (todayDateKey, currentWeek, currentMonth) ->
         val routines = base.routines
         val allTasks = base.allTasks
         val evaluations = base.dailyEvaluations
@@ -492,8 +517,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         val (rank, verdict) = rankForPercent(bottlePercent, allTasks.isNotEmpty())
 
         val dayLabels = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-        val todayIndex = CycleResetHelper.dayOfWeekIndex()
-        val todayDateKey = CycleResetHelper.currentDayKey()
+        val todayIndex = CycleResetHelper.dayOfWeekIndexForDateKey(todayDateKey)
         val recordsByDay = weeklyRecords.associateBy { it.dayOfWeekIndex }
 
         val focusDoneToday = allTasks.count { it.isCompleted }
@@ -611,7 +635,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         }
 
         val streakState = StreakUiState(
-            weekKey = CycleResetHelper.currentWeekKey(),
+            weekKey = currentWeek,
             days = weeklyDays,
             totalWeeklyXp = weeklyDays.sumOf { it.xpGained },
             totalWeeklyTasks = weeklyDays.sumOf { it.tasksCompleted },
@@ -625,8 +649,6 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
             routineStreaks = routineStreaks
         )
 
-        val currentWeek = CycleResetHelper.currentWeekKey()
-        val currentMonth = CycleResetHelper.currentMonthKey()
         val weeklyGoals = moneyGoals.allGoals.filter { it.periodType == "WEEKLY" && it.periodKey == currentWeek }
         val monthlyGoals = moneyGoals.allGoals.filter { it.periodType == "MONTHLY" && it.periodKey == currentMonth }
 
@@ -686,14 +708,53 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             while (isActive) {
+                val delayMs = millisUntilNextLocalMidnight() + 250L
+                delay(delayMs)
+                checkAutoResetIfNeeded()
+            }
+        }
+        viewModelScope.launch {
+            while (isActive) {
                 delay(30_000L)
                 checkAutoResetIfNeeded()
             }
         }
+        viewModelScope.launch {
+            MonoliteDnsVpnService.status.collect { status ->
+                if (awaitingVpnStartConfirmation.value && status.isRunning) {
+                    awaitingVpnStartConfirmation.value = false
+                    vpnStartTimeoutJob?.cancel()
+                    _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Website Blocker VPN active")
+                }
+            }
+        }
+    }
+
+    private fun millisUntilNextLocalMidnight(nowMillis: Long = clock.nowMillis()): Long {
+        val nextMidnight = Calendar.getInstance().apply {
+            timeInMillis = nowMillis
+            add(Calendar.DAY_OF_YEAR, 1)
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        return (nextMidnight - nowMillis).coerceAtLeast(1_000L)
+    }
+
+    private fun refreshDateKeysFromClock() {
+        val nowMillis = clock.nowMillis()
+        val latestDayKey = CycleResetHelper.currentDayKey(nowMillis)
+        val latestWeekKey = CycleResetHelper.currentWeekKey(nowMillis)
+        val latestMonthKey = CycleResetHelper.currentMonthKey(nowMillis)
+        if (_currentDayKey.value != latestDayKey) _currentDayKey.value = latestDayKey
+        if (_currentWeekKey.value != latestWeekKey) _currentWeekKey.value = latestWeekKey
+        if (_currentMonthKey.value != latestMonthKey) _currentMonthKey.value = latestMonthKey
     }
 
     fun refreshBlockerStatus() {
         val app = getApplication<Application>()
+        refreshDateKeysFromClock()
         val a11y = MonoliteBlockerService.isAccessibilityServiceEnabled(app)
         _isAccessibilityEnabled.value = a11y
         _isVpnPermissionGranted.value = MonoliteDnsVpnService.isVpnConsentGranted(app)
@@ -776,20 +837,35 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun flushPendingHabitRollovers() {
-        val pending = habitTimerStore.claimPendingRolloverSessions()
-        if (pending.isEmpty()) return
+        if (habitTimerStore.peekPendingRolloverSessions().isEmpty()) return
         viewModelScope.launch {
+            flushPendingHabitRolloversInternal()
+        }
+    }
+
+    private suspend fun flushPendingHabitRolloversInternal(): Long {
+        var newlyLoggedSeconds = 0L
+        habitRolloverFlushMutex.withLock {
+            val pending = habitTimerStore.peekPendingRolloverSessions()
             pending.forEach { claimed ->
-                repository.recordHabitTimeSession(
-                    habitId = claimed.habitId,
-                    durationSeconds = claimed.durationSeconds,
-                    source = "TIMER",
-                    dateKey = claimed.dateKey,
-                    startedAt = claimed.startedAt,
-                    endedAt = claimed.endedAt
-                )
+                val persisted = runCatching {
+                    repository.recordHabitTimeSession(
+                        habitId = claimed.habitId,
+                        durationSeconds = claimed.durationSeconds,
+                        source = "TIMER",
+                        dateKey = claimed.dateKey,
+                        startedAt = claimed.startedAt,
+                        endedAt = claimed.endedAt,
+                        sessionId = claimed.sessionId
+                    )
+                }.getOrDefault(false)
+                if (persisted) {
+                    habitTimerStore.ackPendingRolloverSessions(setOf(claimed.sessionId))
+                    newlyLoggedSeconds += claimed.durationSeconds
+                }
             }
         }
+        return newlyLoggedSeconds
     }
 
     private fun loadInstalledApps(forceSpinner: Boolean = _rawInstalledApps.value.isEmpty()) {
@@ -828,10 +904,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun checkAutoResetIfNeeded() {
         viewModelScope.launch {
             val outcome = repository.checkAndPerformCycleResets()
-            val latestWeekKey = CycleResetHelper.currentWeekKey()
-            if (_currentWeekKey.value != latestWeekKey) {
-                _currentWeekKey.value = latestWeekKey
-            }
+            refreshDateKeysFromClock()
             if (outcome.didDailyReset) {
                 allowanceStore.refreshState()
                 syncHabitTimerFromStore()
@@ -921,7 +994,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun toggleHabitPaused(habit: HabitEntity) {
         viewModelScope.launch {
             val nextPaused = !habit.isPaused
-            if (nextPaused && _habitTimerState.value.activeHabitId == habit.id) {
+            if (nextPaused && habitTimerStore.readSnapshot().activeHabitId == habit.id) {
                 stopAndSaveHabitTimerInternal()
             }
             repository.setHabitPaused(habit, nextPaused)
@@ -935,7 +1008,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun toggleHabitArchived(habit: HabitEntity) {
         viewModelScope.launch {
             val nextArchived = !habit.isArchived
-            if (nextArchived && _habitTimerState.value.activeHabitId == habit.id) {
+            if (nextArchived && habitTimerStore.readSnapshot().activeHabitId == habit.id) {
                 stopAndSaveHabitTimerInternal()
             }
             repository.setHabitArchived(habit, nextArchived)
@@ -948,7 +1021,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     fun deleteHabitPreserveHistory(habitId: Long) {
         viewModelScope.launch {
-            if (_habitTimerState.value.activeHabitId == habitId) {
+            if (habitTimerStore.readSnapshot().activeHabitId == habitId) {
                 stopAndSaveHabitTimerInternal()
             }
             repository.deleteHabitPreserveHistory(habitId)
@@ -967,16 +1040,14 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     ) {
         if (abs(deltaValue) < 1e-6) return
         viewModelScope.launch {
-            val before = uiState.value.habits.allItemsById[habitId]?.earnedXpToday ?: 0
-            repository.logHabitQuantityProgress(habitId, deltaValue, dateKey, note)
-            val habitCard = uiState.value.habits.allItemsById[habitId]
-            val after = habitCard?.let {
-                val nextActual = (it.actualToday + deltaValue).coerceAtLeast(0.0)
-                HabitXpMath.computeEarnedXp(nextActual, it.expectedToday, it.maxXpToday)
-            } ?: before
-            val xpDiff = (after - before).coerceAtLeast(0)
-            if (xpDiff > 0) {
-                _xpPulse.value = XpPulseEvent(xpDelta = xpDiff, label = "+$xpDiff Habit XP")
+            val result = repository.logHabitQuantityProgress(habitId, deltaValue, dateKey, note)
+            if (result != null && result.earnedXpDelta > 0) {
+                val label = if (result.dateKey == _currentDayKey.value) {
+                    "+${result.earnedXpDelta} Habit XP"
+                } else {
+                    "+${result.earnedXpDelta} Habit XP (${result.dateKey})"
+                }
+                _xpPulse.value = XpPulseEvent(xpDelta = result.earnedXpDelta, label = label)
             }
         }
     }
@@ -993,77 +1064,77 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun startHabitTimer(habitId: Long) {
+        val opToken = habitTimerOpToken.incrementAndGet()
         viewModelScope.launch {
-            val existing = habitTimerStore.readSnapshot()
-            if (existing.activeHabitId != null && existing.activeHabitId != habitId && existing.elapsedSeconds > 0L) {
-                val claimedList = habitTimerStore.stopAndClaimSessions()
-                claimedList.forEach { claimed ->
-                    repository.recordHabitTimeSession(
-                        habitId = claimed.habitId,
-                        durationSeconds = claimed.durationSeconds,
-                        source = "TIMER",
-                        dateKey = claimed.dateKey,
-                        startedAt = claimed.startedAt,
-                        endedAt = claimed.endedAt
-                    )
+            habitTimerMutex.withLock {
+                if (habitTimerOpToken.get() != opToken) return@withLock
+                val existing = habitTimerStore.readSnapshot()
+                if (existing.activeHabitId != null && existing.activeHabitId != habitId && existing.elapsedSeconds > 0L) {
+                    habitTimerStore.stopAndQueueSessions()
+                    flushPendingHabitRolloversInternal()
+                }
+                if (habitTimerOpToken.get() != opToken) return@withLock
+                val started = habitTimerStore.start(habitId)
+                _habitTimerState.value = started
+                flushPendingHabitRolloversInternal()
+                if (habitTimerOpToken.get() == opToken) {
+                    startHabitTimerTicker()
                 }
             }
-            val started = habitTimerStore.start(habitId)
-            _habitTimerState.value = started
-            habitTimerStore.claimPendingRolloverSessions().forEach { claimed ->
-                repository.recordHabitTimeSession(
-                    habitId = claimed.habitId,
-                    durationSeconds = claimed.durationSeconds,
-                    source = "TIMER",
-                    dateKey = claimed.dateKey,
-                    startedAt = claimed.startedAt,
-                    endedAt = claimed.endedAt
-                )
-            }
-            startHabitTimerTicker()
         }
     }
 
     fun pauseHabitTimer() {
+        val opToken = habitTimerOpToken.incrementAndGet()
         habitTimerJob?.cancel()
-        _habitTimerState.value = habitTimerStore.pause()
-        flushPendingHabitRollovers()
+        viewModelScope.launch {
+            habitTimerMutex.withLock {
+                if (habitTimerOpToken.get() != opToken) return@withLock
+                _habitTimerState.value = habitTimerStore.pause()
+                flushPendingHabitRolloversInternal()
+            }
+        }
     }
 
     fun stopAndSaveHabitTimer() {
+        habitTimerOpToken.incrementAndGet()
         viewModelScope.launch {
             stopAndSaveHabitTimerInternal()
         }
     }
 
     private suspend fun stopAndSaveHabitTimerInternal() {
+        habitTimerOpToken.incrementAndGet()
         habitTimerJob?.cancel()
-        val claimedList = habitTimerStore.stopAndClaimSessions()
-        _habitTimerState.value = habitTimerStore.readSnapshot()
-        if (claimedList.isNotEmpty()) {
-            var totalLogged = 0L
-            claimedList.forEach { claimed ->
-                totalLogged += claimed.durationSeconds
-                repository.recordHabitTimeSession(
-                    habitId = claimed.habitId,
-                    durationSeconds = claimed.durationSeconds,
-                    source = "TIMER",
-                    dateKey = claimed.dateKey,
-                    startedAt = claimed.startedAt,
-                    endedAt = claimed.endedAt
+        habitTimerMutex.withLock {
+            val queued = habitTimerStore.stopAndQueueSessions()
+            _habitTimerState.value = habitTimerStore.readSnapshot()
+            val loggedSeconds = flushPendingHabitRolloversInternal()
+            val totalForBanner = if (loggedSeconds > 0L) loggedSeconds else queued.sumOf { it.durationSeconds }
+            if (loggedSeconds > 0L) {
+                _xpPulse.value = XpPulseEvent(
+                    xpDelta = 0,
+                    label = "Logged ${HabitScheduleEngine.formatDurationBrief(totalForBanner)} to habit"
+                )
+            } else if (queued.isNotEmpty()) {
+                _xpPulse.value = XpPulseEvent(
+                    xpDelta = 0,
+                    label = "Timer saved safely • Pending sync"
                 )
             }
-            _xpPulse.value = XpPulseEvent(
-                xpDelta = 0,
-                label = "Logged ${HabitScheduleEngine.formatDurationBrief(totalLogged)} to habit"
-            )
         }
     }
 
     fun discardHabitTimer() {
+        val opToken = habitTimerOpToken.incrementAndGet()
         habitTimerJob?.cancel()
-        _habitTimerState.value = habitTimerStore.discard()
-        flushPendingHabitRollovers()
+        viewModelScope.launch {
+            habitTimerMutex.withLock {
+                if (habitTimerOpToken.get() != opToken) return@withLock
+                _habitTimerState.value = habitTimerStore.discard()
+                flushPendingHabitRolloversInternal()
+            }
+        }
     }
 
     fun logHabitManualDuration(
@@ -1131,14 +1202,34 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         val realConsent = granted || MonoliteDnsVpnService.isVpnConsentGranted(app)
         _isVpnPermissionGranted.value = realConsent
         if (realConsent) {
+            if (MonoliteDnsVpnService.status.value.isRunning) {
+                awaitingVpnStartConfirmation.value = false
+                _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Website Blocker VPN active")
+                return
+            }
+            awaitingVpnStartConfirmation.value = true
+            vpnStartTimeoutJob?.cancel()
             MonoliteDnsVpnService.start(app)
-            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Website Blocker VPN started")
+            vpnStartTimeoutJob = viewModelScope.launch {
+                delay(4_000L)
+                if (awaitingVpnStartConfirmation.value && !MonoliteDnsVpnService.status.value.isRunning) {
+                    awaitingVpnStartConfirmation.value = false
+                    _xpPulse.value = XpPulseEvent(
+                        xpDelta = 0,
+                        label = "Website Blocker VPN did not start — check VPN settings"
+                    )
+                }
+            }
         } else {
+            awaitingVpnStartConfirmation.value = false
+            vpnStartTimeoutJob?.cancel()
             _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "VPN permission needed for Website Blocker")
         }
     }
 
     fun stopWebsiteVpn() {
+        awaitingVpnStartConfirmation.value = false
+        vpnStartTimeoutJob?.cancel()
         MonoliteDnsVpnService.stop(getApplication())
         _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Website Blocker VPN paused")
     }
@@ -1183,8 +1274,12 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun togglePomodoroRunning() {
-        val current = timerStore.readSnapshot().uiState
-        if (current.isRunning) {
+        val snap = timerStore.readSnapshot()
+        if (snap.hasExpiredJustNow) {
+            finishPomodoroInterval()
+            return
+        }
+        if (snap.uiState.isRunning) {
             pausePomodoro()
         } else {
             startPomodoro()
@@ -1193,6 +1288,10 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     private fun startPomodoro() {
         val snap = timerStore.readSnapshot()
+        if (snap.hasExpiredJustNow) {
+            finishPomodoroInterval()
+            return
+        }
         if (snap.uiState.isRunning) {
             _pomodoroState.value = snap.uiState
             if (timerJob?.isActive != true) startTickerLoop()
@@ -1230,6 +1329,11 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun pausePomodoro() {
+        val snap = timerStore.readSnapshot()
+        if (snap.hasExpiredJustNow) {
+            finishPomodoroInterval()
+            return
+        }
         timerJob?.cancel()
         _pomodoroState.value = timerStore.pause()
         allowanceStore.setFocusSessionActive(false)
@@ -1244,28 +1348,46 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun completeTaskViaPomodoro() {
-        val snap = timerStore.readSnapshot().uiState
-        val focused = snap.elapsedSeconds.coerceAtLeast(1L)
+        if (!isManualCompleteInFlight.compareAndSet(false, true)) return
+        val snap = timerStore.readSnapshot()
+        if (snap.uiState.isBreakPhase || snap.uiState.elapsedSeconds <= 0L) {
+            isManualCompleteInFlight.set(false)
+            return
+        }
+        if (snap.hasExpiredJustNow) {
+            isManualCompleteInFlight.set(false)
+            finishPomodoroInterval()
+            return
+        }
+        val token = snap.completionToken.ifBlank { timerStore.ensureSessionToken() }
+        val focused = snap.uiState.elapsedSeconds
+        val uiSnap = snap.uiState
         timerJob?.cancel()
-        allowanceStore.setFocusSessionActive(false)
-        whiteNoisePlayer.stop()
-        _pomodoroState.value = timerStore.clearTaskAndResetToIdle()
 
         viewModelScope.launch {
-            val sessionTitle = snap.linkedTaskTitle ?: "Deep Focus"
-            val grantedSeconds = repository.recordPomodoroSession(
-                taskId = snap.linkedTaskId,
-                sessionTitle = sessionTitle,
-                targetSeconds = snap.targetMinutes * 60L,
-                actualFocusedSeconds = focused,
-                completeTask = snap.linkedTaskId != null
-            )
-            val bannerMsg = if (snap.linkedTaskId != null) {
-                "Task done • +${formatMinutesOrSeconds(grantedSeconds)} stacked"
-            } else {
-                "Focus saved • +${formatMinutesOrSeconds(grantedSeconds)} stacked"
+            try {
+                val sessionTitle = uiSnap.linkedTaskTitle ?: "Deep Focus"
+                val grantedSeconds = repository.recordPomodoroSession(
+                    taskId = uiSnap.linkedTaskId,
+                    sessionTitle = sessionTitle,
+                    targetSeconds = uiSnap.targetMinutes * 60L,
+                    actualFocusedSeconds = focused,
+                    completeTask = uiSnap.linkedTaskId != null,
+                    completionToken = token
+                )
+                timerStore.clearTaskAndResetToIdle()
+                allowanceStore.setFocusSessionActive(false)
+                whiteNoisePlayer.stop()
+                _pomodoroState.value = timerStore.readSnapshot().uiState
+                val bannerMsg = if (uiSnap.linkedTaskId != null) {
+                    "Task done • +${formatMinutesOrSeconds(grantedSeconds)} stacked"
+                } else {
+                    "Focus saved • +${formatMinutesOrSeconds(grantedSeconds)} stacked"
+                }
+                _xpPulse.value = XpPulseEvent(xpDelta = 0, label = bannerMsg)
+            } finally {
+                isManualCompleteInFlight.set(false)
             }
-            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = bannerMsg)
         }
     }
 
@@ -1471,8 +1593,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun evaluateDay(note: String, resetCheckboxesAfter: Boolean) {
         val current = uiState.value
         viewModelScope.launch {
-            repository.saveDailyEvaluation(
-                DailyEvaluationEntity(
+            repository.evaluateDayAndOptionallyReset(
+                evaluation = DailyEvaluationEntity(
                     dateKey = current.todayDateKey,
                     earnedXp = current.bottle.earnedXpToday,
                     totalPlannedXp = current.bottle.totalPlannedXpToday,
@@ -1481,12 +1603,10 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                     totalTasksCount = current.bottle.totalTasksCount,
                     rankTitle = current.bottle.rankTitle,
                     note = note.trim(),
-                    evaluatedAt = System.currentTimeMillis()
-                )
+                    evaluatedAt = clock.nowMillis()
+                ),
+                resetCheckboxesAfter = resetCheckboxesAfter
             )
-            if (resetCheckboxesAfter) {
-                repository.resetTasksOnManualDayReset()
-            }
         }
     }
 

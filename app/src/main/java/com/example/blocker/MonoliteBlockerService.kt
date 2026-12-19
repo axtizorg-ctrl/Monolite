@@ -143,10 +143,12 @@ class MonoliteBlockerService : AccessibilityService() {
         val now = clock.elapsedRealtimeMillis()
         if (!force && now - lastImeRefreshAt < 60_000L) return
         lastImeRefreshAt = now
-        runCatching {
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            val imePkgs = imm?.enabledInputMethodList?.mapNotNull { it.packageName }.orEmpty()
-            transientOverlayPackages = DEFAULT_TRANSIENT_PACKAGES + imePkgs
+        serviceScope.launch {
+            runCatching {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                val imePkgs = imm?.enabledInputMethodList?.mapNotNull { it.packageName }.orEmpty()
+                transientOverlayPackages = DEFAULT_TRANSIENT_PACKAGES + imePkgs
+            }
         }
     }
 
@@ -253,6 +255,22 @@ class MonoliteBlockerService : AccessibilityService() {
         }
 
         fun isAccessibilityActive(): Boolean = activeServiceInstance != null
+
+        fun launchWebsiteShieldFromAccessibility(domain: String): Boolean {
+            val service = activeServiceInstance ?: return false
+            val intent = Intent(service, BlockShieldActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION
+                )
+                putExtra(BlockShieldActivity.EXTRA_BLOCKED_APP_NAME, domain)
+                putExtra(BlockShieldActivity.EXTRA_BLOCKED_PACKAGE, domain)
+                putExtra(BlockShieldActivity.EXTRA_IS_WEBSITE, true)
+            }
+            return runCatching { service.startActivity(intent) }.isSuccess
+        }
 
         fun isForegroundAppBrowser(): Boolean {
             val service = activeServiceInstance ?: return false

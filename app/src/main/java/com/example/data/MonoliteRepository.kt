@@ -76,6 +76,9 @@ class MonoliteRepository(
 ) {
     companion object {
         private val cycleResetMutex = Mutex()
+        private const val KEY_LAST_DAY = "last_day_key"
+        private const val KEY_LAST_WEEK = "last_week_key"
+        private const val KEY_LAST_MONTH = "last_month_key"
         private const val KEY_MANUAL_RESET_FLOOR_DATE = "manual_reset_floor_date"
         private const val KEY_MANUAL_RESET_FLOOR_XP = "manual_reset_floor_xp"
         private const val KEY_MANUAL_RESET_FLOOR_TASKS = "manual_reset_floor_tasks"
@@ -92,6 +95,59 @@ class MonoliteRepository(
         } else {
             block()
         }
+    }
+
+    private suspend fun readResetState(key: String, nowMillis: Long): String? {
+        val dbVal = dao.getAppStateValue(key)
+        if (dbVal != null) return dbVal
+        val legacyVal = prefs.getString(key, null)
+        if (legacyVal != null) {
+            dao.upsertAppStateEntry(AppStateEntryEntity(key = key, value = legacyVal, updatedAt = nowMillis))
+        }
+        return legacyVal
+    }
+
+    private suspend fun readResetInt(key: String, nowMillis: Long): Int {
+        val dbVal = dao.getAppStateValue(key)?.toIntOrNull()
+        if (dbVal != null) return dbVal
+        if (prefs.contains(key)) {
+            val legacyInt = prefs.getInt(key, 0)
+            dao.upsertAppStateEntry(AppStateEntryEntity(key = key, value = legacyInt.toString(), updatedAt = nowMillis))
+            return legacyInt
+        }
+        return 0
+    }
+
+    private suspend fun writeResetState(
+        key: String,
+        value: String,
+        nowMillis: Long,
+        prefsMirror: MutableMap<String, Any>
+    ) {
+        dao.upsertAppStateEntry(AppStateEntryEntity(key = key, value = value, updatedAt = nowMillis))
+        prefsMirror[key] = value
+    }
+
+    private suspend fun writeResetInt(
+        key: String,
+        value: Int,
+        nowMillis: Long,
+        prefsMirror: MutableMap<String, Any>
+    ) {
+        dao.upsertAppStateEntry(AppStateEntryEntity(key = key, value = value.toString(), updatedAt = nowMillis))
+        prefsMirror[key] = value
+    }
+
+    private fun flushPrefsMirror(prefsMirror: Map<String, Any>) {
+        if (prefsMirror.isEmpty()) return
+        val editor = prefs.edit()
+        prefsMirror.forEach { (k, v) ->
+            when (v) {
+                is String -> editor.putString(k, v)
+                is Int -> editor.putInt(k, v)
+            }
+        }
+        editor.apply()
     }
 
     val routines: Flow<List<RoutineEntity>> = dao.observeRoutines()
@@ -165,14 +221,18 @@ class MonoliteRepository(
         val todayKey = CycleResetHelper.currentDayKey(now)
         val weekKey = CycleResetHelper.currentWeekKey(now)
         val monthKey = CycleResetHelper.currentMonthKey(now)
+        runInTransaction {
+            dao.upsertAppStateEntry(AppStateEntryEntity(KEY_LAST_DAY, todayKey, now))
+            dao.upsertAppStateEntry(AppStateEntryEntity(KEY_LAST_WEEK, weekKey, now))
+            dao.upsertAppStateEntry(AppStateEntryEntity(KEY_LAST_MONTH, monthKey, now))
+            syncTodayWeeklyRecordInternal(now)
+        }
         prefs.edit()
             .putBoolean("seeded_v2", true)
-            .putString("last_day_key", todayKey)
-            .putString("last_week_key", weekKey)
-            .putString("last_month_key", monthKey)
+            .putString(KEY_LAST_DAY, todayKey)
+            .putString(KEY_LAST_WEEK, weekKey)
+            .putString(KEY_LAST_MONTH, monthKey)
             .apply()
-
-        syncTodayWeeklyRecordInternal(now)
         ensureDefaultPomodoroPresetsIfNeeded()
     }
 
@@ -197,15 +257,16 @@ class MonoliteRepository(
      */
     suspend fun checkAndPerformCycleResets(): ResetOutcome = withContext(Dispatchers.IO) {
         cycleResetMutex.withLock {
-            runInTransaction {
+            val prefsMirror = LinkedHashMap<String, Any>()
+            val outcome = runInTransaction {
                 val now = clock.nowMillis()
                 val currentDay = CycleResetHelper.currentDayKey(now)
                 val currentWeek = CycleResetHelper.currentWeekKey(now)
                 val currentMonth = CycleResetHelper.currentMonthKey(now)
 
-                val lastDay = prefs.getString("last_day_key", null)
-                val lastWeek = prefs.getString("last_week_key", null)
-                val lastMonth = prefs.getString("last_month_key", null)
+                val lastDay = readResetState(KEY_LAST_DAY, now)
+                val lastWeek = readResetState(KEY_LAST_WEEK, now)
+                val lastMonth = readResetState(KEY_LAST_MONTH, now)
 
                 var didDailyReset = false
                 var didWeeklyReset = false
@@ -213,7 +274,7 @@ class MonoliteRepository(
 
                 // 1. Check daily 12:00 AM reset (strictly forward date movement only)
                 if (lastDay == null) {
-                    prefs.edit().putString("last_day_key", currentDay).commit()
+                    writeResetState(KEY_LAST_DAY, currentDay, now, prefsMirror)
                 } else if (currentDay > lastDay) {
                     val tasks = dao.getAllTasksOnce()
                     val routineTitles = dao.getRoutinesOnce().associate { it.id to it.title }
@@ -222,8 +283,8 @@ class MonoliteRepository(
 
                     val prevWeek = CycleResetHelper.weekKeyForDateKey(lastDay)
                     val existingPrevRecord = dao.getWeeklyRecordByDate(lastDay)
-                    val prevFloorXp = manualFloorXpForDate(lastDay)
-                    val prevFloorTasks = manualFloorTasksForDate(lastDay)
+                    val prevFloorXp = manualFloorXpForDate(lastDay, now)
+                    val prevFloorTasks = manualFloorTasksForDate(lastDay, now)
 
                     // Save weekly day record for the day that just ended (keep floor if already logged/reset)
                     val earned = maxOf(prevFloorXp + completedTasks.sumOf { it.xp }, existingPrevRecord?.xpGained ?: 0)
@@ -307,21 +368,21 @@ class MonoliteRepository(
                     dao.deleteAllNormalTasks()
                     dao.resetRoutineTaskCompletions()
 
-                    prefs.edit().putString("last_day_key", currentDay).commit()
+                    writeResetState(KEY_LAST_DAY, currentDay, now, prefsMirror)
                     didDailyReset = true
                 }
 
                 // 2. Check weekly Monday 12:00 AM rollover (preserve historical week records & missed tasks)
                 if (lastWeek == null) {
-                    prefs.edit().putString("last_week_key", currentWeek).commit()
+                    writeResetState(KEY_LAST_WEEK, currentWeek, now, prefsMirror)
                 } else if (currentWeek > lastWeek) {
-                    prefs.edit().putString("last_week_key", currentWeek).commit()
+                    writeResetState(KEY_LAST_WEEK, currentWeek, now, prefsMirror)
                     didWeeklyReset = true
                 }
 
                 // 3. Check end-of-month rollover for Monthly Goals
                 if (lastMonth == null) {
-                    prefs.edit().putString("last_month_key", currentMonth).commit()
+                    writeResetState(KEY_LAST_MONTH, currentMonth, now, prefsMirror)
                 } else if (currentMonth > lastMonth) {
                     val allGoals = dao.getAllGoalsOnce()
                     val prevMonthlyGoals = allGoals.filter {
@@ -343,7 +404,7 @@ class MonoliteRepository(
                             monthEndFailureReview = review
                         }
                     }
-                    prefs.edit().putString("last_month_key", currentMonth).commit()
+                    writeResetState(KEY_LAST_MONTH, currentMonth, now, prefsMirror)
                 }
 
                 syncTodayWeeklyRecordInternal(now, preserveFloor = true)
@@ -354,20 +415,23 @@ class MonoliteRepository(
                     monthEndFailureReview = monthEndFailureReview
                 )
             }
+            // Mirror to legacy SharedPreferences strictly AFTER Room transaction commits
+            flushPrefsMirror(prefsMirror)
+            outcome
         }
     }
 
-    private fun manualFloorXpForDate(dateKey: String): Int {
-        return if (prefs.getString(KEY_MANUAL_RESET_FLOOR_DATE, null) == dateKey) {
-            prefs.getInt(KEY_MANUAL_RESET_FLOOR_XP, 0).coerceAtLeast(0)
+    private suspend fun manualFloorXpForDate(dateKey: String, nowMillis: Long = clock.nowMillis()): Int {
+        return if (readResetState(KEY_MANUAL_RESET_FLOOR_DATE, nowMillis) == dateKey) {
+            readResetInt(KEY_MANUAL_RESET_FLOOR_XP, nowMillis).coerceAtLeast(0)
         } else {
             0
         }
     }
 
-    private fun manualFloorTasksForDate(dateKey: String): Int {
-        return if (prefs.getString(KEY_MANUAL_RESET_FLOOR_DATE, null) == dateKey) {
-            prefs.getInt(KEY_MANUAL_RESET_FLOOR_TASKS, 0).coerceAtLeast(0)
+    private suspend fun manualFloorTasksForDate(dateKey: String, nowMillis: Long = clock.nowMillis()): Int {
+        return if (readResetState(KEY_MANUAL_RESET_FLOOR_DATE, nowMillis) == dateKey) {
+            readResetInt(KEY_MANUAL_RESET_FLOOR_TASKS, nowMillis).coerceAtLeast(0)
         } else {
             0
         }
@@ -493,47 +557,65 @@ class MonoliteRepository(
         dao.deleteDailyEvaluation(evaluationId)
     }
 
-    suspend fun resetTasksOnManualDayReset() = withContext(Dispatchers.IO) {
+    suspend fun evaluateDayAndOptionallyReset(
+        evaluation: DailyEvaluationEntity,
+        resetCheckboxesAfter: Boolean
+    ) = withContext(Dispatchers.IO) {
+        val prefsMirror = LinkedHashMap<String, Any>()
         runInTransaction {
-            val now = clock.nowMillis()
-            val today = CycleResetHelper.currentDayKey(now)
-            val week = CycleResetHelper.currentWeekKey(now)
-            val tasks = dao.getAllTasksOnce()
-            val completed = tasks.filter { it.isCompleted }
-            val existing = dao.getWeeklyRecordByDate(today)
-            val prevFloorXp = manualFloorXpForDate(today)
-            val prevFloorTasks = manualFloorTasksForDate(today)
-            val newFloorXp = maxOf(prevFloorXp + completed.sumOf { it.xp }, existing?.xpGained ?: 0)
-            val newFloorTasks = maxOf(prevFloorTasks + completed.size, existing?.tasksCompleted ?: 0)
-
-            prefs.edit()
-                .putString(KEY_MANUAL_RESET_FLOOR_DATE, today)
-                .putInt(KEY_MANUAL_RESET_FLOOR_XP, newFloorXp)
-                .putInt(KEY_MANUAL_RESET_FLOOR_TASKS, newFloorTasks)
-                .commit()
-
-            val completedNormal = tasks.filter { it.routineId == null && it.isCompleted }
-            if (completedNormal.isNotEmpty()) {
-                dao.insertTaskArchives(
-                    completedNormal.map { task ->
-                        TaskArchiveEntity(
-                            originalTaskId = task.id,
-                            dateKey = today,
-                            weekKey = week,
-                            title = task.title,
-                            sourceLabel = "Normal Tasks",
-                            xp = task.xp,
-                            recordedFocusSeconds = task.recordedFocusSeconds,
-                            completedAt = task.completedAt,
-                            archivedAt = now
-                        )
-                    }
-                )
+            dao.upsertDailyEvaluation(evaluation)
+            if (resetCheckboxesAfter) {
+                resetTasksOnManualDayResetInternal(prefsMirror)
             }
-            dao.deleteAllNormalTasks()
-            dao.resetRoutineTaskCompletions()
-            syncTodayWeeklyRecordInternal(now, preserveFloor = true)
         }
+        flushPrefsMirror(prefsMirror)
+    }
+
+    suspend fun resetTasksOnManualDayReset() = withContext(Dispatchers.IO) {
+        val prefsMirror = LinkedHashMap<String, Any>()
+        runInTransaction {
+            resetTasksOnManualDayResetInternal(prefsMirror)
+        }
+        flushPrefsMirror(prefsMirror)
+    }
+
+    private suspend fun resetTasksOnManualDayResetInternal(prefsMirror: MutableMap<String, Any>) {
+        val now = clock.nowMillis()
+        val today = CycleResetHelper.currentDayKey(now)
+        val week = CycleResetHelper.currentWeekKey(now)
+        val tasks = dao.getAllTasksOnce()
+        val completed = tasks.filter { it.isCompleted }
+        val existing = dao.getWeeklyRecordByDate(today)
+        val prevFloorXp = manualFloorXpForDate(today, now)
+        val prevFloorTasks = manualFloorTasksForDate(today, now)
+        val newFloorXp = maxOf(prevFloorXp + completed.sumOf { it.xp }, existing?.xpGained ?: 0)
+        val newFloorTasks = maxOf(prevFloorTasks + completed.size, existing?.tasksCompleted ?: 0)
+
+        writeResetState(KEY_MANUAL_RESET_FLOOR_DATE, today, now, prefsMirror)
+        writeResetInt(KEY_MANUAL_RESET_FLOOR_XP, newFloorXp, now, prefsMirror)
+        writeResetInt(KEY_MANUAL_RESET_FLOOR_TASKS, newFloorTasks, now, prefsMirror)
+
+        val completedNormal = tasks.filter { it.routineId == null && it.isCompleted }
+        if (completedNormal.isNotEmpty()) {
+            dao.insertTaskArchives(
+                completedNormal.map { task ->
+                    TaskArchiveEntity(
+                        originalTaskId = task.id,
+                        dateKey = today,
+                        weekKey = week,
+                        title = task.title,
+                        sourceLabel = "Normal Tasks",
+                        xp = task.xp,
+                        recordedFocusSeconds = task.recordedFocusSeconds,
+                        completedAt = task.completedAt,
+                        archivedAt = now
+                    )
+                }
+            )
+        }
+        dao.deleteAllNormalTasks()
+        dao.resetRoutineTaskCompletions()
+        syncTodayWeeklyRecordInternal(now, preserveFloor = true)
     }
 
     suspend fun setAppBlocked(packageName: String, appName: String, blocked: Boolean) {
@@ -549,12 +631,32 @@ class MonoliteRepository(
         sessionTitle: String,
         targetSeconds: Long,
         actualFocusedSeconds: Long,
-        completeTask: Boolean
+        completeTask: Boolean,
+        completionToken: String? = null
     ): Long = withContext(Dispatchers.IO) {
-        runInTransaction {
+        val allowance = allowanceStoreOverride ?: ScreenAllowanceStore.getInstance(context)
+        val snap = allowance.readSnapshot()
+        val computedGranted = ScreenAllowanceMath.computeGrantedUnlockSeconds(
+            actualFocusedSeconds = actualFocusedSeconds,
+            focusUnits = snap.ratioFocusUnits,
+            appUnits = snap.ratioAppUnits
+        )
+
+        val recordedNew = runInTransaction {
             val now = clock.nowMillis()
-            val allowance = allowanceStoreOverride ?: ScreenAllowanceStore.getInstance(context)
-            val grantedUnlockSeconds = allowance.grantFocusReward(actualFocusedSeconds)
+            if (!completionToken.isNullOrBlank()) {
+                val ledgerKey = "POMO:$completionToken"
+                val inserted = dao.insertCompletedActionIgnore(
+                    CompletedActionLedgerEntity(
+                        actionKey = ledgerKey,
+                        actionType = "POMODORO",
+                        createdAt = now
+                    )
+                )
+                if (inserted == -1L) {
+                    return@runInTransaction false
+                }
+            }
 
             if (taskId != null) {
                 val existingTask = dao.getTaskById(taskId)
@@ -577,7 +679,7 @@ class MonoliteRepository(
                     taskTitle = sessionTitle,
                     targetSeconds = targetSeconds,
                     actualFocusedSeconds = actualFocusedSeconds,
-                    unlockSecondsEarned = grantedUnlockSeconds,
+                    unlockSecondsEarned = computedGranted,
                     completedTask = completeTask && taskId != null,
                     completedAt = now
                 )
@@ -588,8 +690,8 @@ class MonoliteRepository(
             val existing = dao.getWeeklyRecordByDate(today)
             val tasks = dao.getAllTasksOnce()
             val completed = tasks.filter { it.isCompleted }
-            val floorXp = manualFloorXpForDate(today)
-            val floorTasks = manualFloorTasksForDate(today)
+            val floorXp = manualFloorXpForDate(today, now)
+            val floorTasks = manualFloorTasksForDate(today, now)
             dao.upsertWeeklyDayRecord(
                 WeeklyDayRecordEntity(
                     id = existing?.id ?: 0L,
@@ -601,29 +703,55 @@ class MonoliteRepository(
                     focusSeconds = (existing?.focusSeconds ?: 0L) + actualFocusedSeconds
                 )
             )
-            grantedUnlockSeconds
+            true
+        }
+
+        if (recordedNew) {
+            allowance.grantFocusReward(actualFocusedSeconds)
+        } else {
+            0L
         }
     }
 
-    suspend fun recordRestDisciplineBonus(restSeconds: Long): Long {
-        if (restSeconds <= 0L) return 0L
-        val now = clock.nowMillis()
+    suspend fun recordRestDisciplineBonus(
+        restSeconds: Long,
+        completionToken: String? = null
+    ): Long = withContext(Dispatchers.IO) {
+        if (restSeconds <= 0L) return@withContext 0L
         val allowance = allowanceStoreOverride ?: ScreenAllowanceStore.getInstance(context)
-        val granted = allowance.grantRestDisciplineBonus(restSeconds)
-        if (granted > 0L) {
+        val recordedNew = runInTransaction {
+            val now = clock.nowMillis()
+            if (!completionToken.isNullOrBlank()) {
+                val ledgerKey = "REST:$completionToken"
+                val inserted = dao.insertCompletedActionIgnore(
+                    CompletedActionLedgerEntity(
+                        actionKey = ledgerKey,
+                        actionType = "REST_BONUS",
+                        createdAt = now
+                    )
+                )
+                if (inserted == -1L) {
+                    return@runInTransaction false
+                }
+            }
             dao.insertPomodoroSession(
                 PomodoroSessionEntity(
                     taskId = null,
                     taskTitle = "Rest Bonus • Skipped Distractions",
                     targetSeconds = restSeconds,
                     actualFocusedSeconds = restSeconds,
-                    unlockSecondsEarned = granted,
+                    unlockSecondsEarned = restSeconds,
                     completedTask = false,
                     completedAt = now
                 )
             )
+            true
         }
-        return granted
+        if (recordedNew) {
+            allowance.grantRestDisciplineBonus(restSeconds)
+        } else {
+            0L
+        }
     }
 
     // --- Money Management CRUD ---
@@ -993,10 +1121,11 @@ class MonoliteRepository(
         deltaValue: Double,
         dateKey: String = CycleResetHelper.currentDayKey(clock.nowMillis()),
         note: String = ""
-    ) = withContext(Dispatchers.IO) {
+    ): HabitProgressUpdateResult? = withContext(Dispatchers.IO) {
         runInTransaction {
-            val habit = dao.getHabitById(habitId) ?: return@runInTransaction
-            if (habit.habitType != HabitType.QUANTITY.storageValue) return@runInTransaction
+            val habit = dao.getHabitById(habitId) ?: return@runInTransaction null
+            if (habit.habitType != HabitType.QUANTITY.storageValue) return@runInTransaction null
+            val previousEarnedXp = dao.getHabitOccurrence(habitId, dateKey)?.earnedXp ?: 0
             val now = clock.nowMillis()
 
             dao.insertHabitProgressEntry(
@@ -1010,7 +1139,13 @@ class MonoliteRepository(
             )
 
             val totalActual = dao.sumHabitProgressEntriesForDate(habitId, dateKey).coerceAtLeast(0.0)
-            upsertHabitOccurrenceFromTotal(habit, dateKey, totalActual, now)
+            val newEarnedXp = upsertHabitOccurrenceFromTotal(habit, dateKey, totalActual, now)
+            HabitProgressUpdateResult(
+                dateKey = dateKey,
+                previousEarnedXp = previousEarnedXp,
+                newEarnedXp = newEarnedXp,
+                actualTotal = totalActual
+            )
         }
     }
 
@@ -1051,13 +1186,27 @@ class MonoliteRepository(
         source: String = "TIMER",
         dateKey: String = CycleResetHelper.currentDayKey(clock.nowMillis()),
         startedAt: Long = clock.nowMillis() - durationSeconds.coerceAtLeast(0L) * 1000L,
-        endedAt: Long = clock.nowMillis()
-    ) = withContext(Dispatchers.IO) {
+        endedAt: Long = clock.nowMillis(),
+        sessionId: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
         runInTransaction {
             val safeDuration = durationSeconds.coerceAtLeast(0L)
-            if (safeDuration <= 0L) return@runInTransaction
-            val habit = dao.getHabitById(habitId) ?: return@runInTransaction
-            if (habit.habitType != HabitType.TIME.storageValue) return@runInTransaction
+            if (safeDuration <= 0L) return@runInTransaction false
+            val habit = dao.getHabitById(habitId) ?: return@runInTransaction false
+            if (habit.habitType != HabitType.TIME.storageValue) return@runInTransaction false
+
+            if (!sessionId.isNullOrBlank()) {
+                val inserted = dao.insertCompletedActionIgnore(
+                    CompletedActionLedgerEntity(
+                        actionKey = "HABIT_SESSION:$sessionId",
+                        actionType = "HABIT_SESSION",
+                        createdAt = endedAt
+                    )
+                )
+                if (inserted == -1L) {
+                    return@runInTransaction true // Already persisted idempotently
+                }
+            }
 
             dao.insertHabitTimeSession(
                 HabitTimeSessionEntity(
@@ -1072,6 +1221,7 @@ class MonoliteRepository(
 
             val totalSeconds = dao.sumHabitTimeSessionsForDate(habitId, dateKey).coerceAtLeast(0L)
             upsertHabitOccurrenceFromTotal(habit, dateKey, totalSeconds.toDouble(), endedAt)
+            true
         }
     }
 
@@ -1080,7 +1230,7 @@ class MonoliteRepository(
         dateKey: String,
         actualTotal: Double,
         nowMillis: Long
-    ) {
+    ): Int {
         val existing = dao.getHabitOccurrence(habit.id, dateKey)
         val expected = existing?.expectedValueSnapshot ?: habit.expectedValue
         val maxXp = existing?.maxXpSnapshot ?: habit.maxXp
@@ -1107,6 +1257,7 @@ class MonoliteRepository(
                 updatedAt = nowMillis
             )
         )
+        return earnedXp
     }
 
     // --- Website Blocker Domain Rules ---
@@ -1166,3 +1317,12 @@ data class ResetOutcome(
     val didWeeklyReset: Boolean,
     val monthEndFailureReview: MonthEndReviewEntity? = null
 )
+
+data class HabitProgressUpdateResult(
+    val dateKey: String,
+    val previousEarnedXp: Int,
+    val newEarnedXp: Int,
+    val actualTotal: Double
+) {
+    val earnedXpDelta: Int get() = (newEarnedXp - previousEarnedXp).coerceAtLeast(0)
+}

@@ -36,7 +36,10 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -113,15 +116,25 @@ fun LuminousProgressRing(
 
     val animatedPercentLabel = RingPortionCalculator.formatPercentLabel(animatedFraction * 100f)
 
-    // Cinematic ring expansion pulse whenever progress changes or view enters
-    val expansionScale = remember { Animatable(0.92f) }
+    // Pulse when progress changes after initial mount rather than bouncing unnecessarily on screen entry
+    val expansionScale = remember { Animatable(1f) }
     val haloBoost = remember { Animatable(0f) }
+    var hasMounted by remember { mutableStateOf(false) }
+    var previousTarget by remember { mutableFloatStateOf(clampedTarget) }
 
     LaunchedEffect(clampedTarget, animationTriggerKey) {
-        expansionScale.snapTo(0.96f)
+        if (!hasMounted) {
+            hasMounted = true
+            previousTarget = clampedTarget
+            return@LaunchedEffect
+        }
+        val increased = clampedTarget > previousTarget
+        previousTarget = clampedTarget
+        if (!increased && animationTriggerKey == null) return@LaunchedEffect
+        expansionScale.snapTo(0.965f)
         expansionScale.animateTo(
-            targetValue = 1.055f,
-            animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing)
+            targetValue = 1.05f,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
         )
         expansionScale.animateTo(
             targetValue = 1.0f,
@@ -132,7 +145,12 @@ fun LuminousProgressRing(
         )
     }
 
+    var haloMounted by remember { mutableStateOf(false) }
     LaunchedEffect(clampedTarget) {
+        if (!haloMounted) {
+            haloMounted = true
+            return@LaunchedEffect
+        }
         haloBoost.snapTo(1f)
         haloBoost.animateTo(0f, animationSpec = tween(durationMillis = 1000))
     }
@@ -147,15 +165,20 @@ fun LuminousProgressRing(
         ),
         label = "ambient_glow"
     )
-    val orbitalRotation by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 22000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "orbital_ticks"
-    )
+    val orbitalRotation = if (!showPhoto) {
+        val rot by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 22000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "orbital_ticks"
+        )
+        rot
+    } else {
+        0f
+    }
 
     val bwMatrix = remember {
         ColorMatrix().apply { setToSaturation(0f) }
@@ -283,63 +306,93 @@ fun LuminousProgressRing(
                         if (task.isCompleted && arcCursor < maxAnimatedSweep) {
                             val fullSlice = 360f * portionFraction
                             val visibleSlice = minOf(fullSlice, maxAnimatedSweep - arcCursor)
-                            val drawSweep = (visibleSlice - gapDeg).coerceAtLeast(1.2f)
-                            val startDeg = -90f + arcCursor + (gapDeg * 0.5f)
+                            val drawSweep = visibleSlice - gapDeg
+                            if (drawSweep > 0.25f) {
+                                val startDeg = -90f + arcCursor + (gapDeg * 0.5f)
 
-                            // Wide bloom pass
-                            drawArc(
-                                color = PureLumen.copy(alpha = 0.14f + haloBoost.value * 0.14f),
-                                startAngle = startDeg,
-                                sweepAngle = drawSweep,
-                                useCenter = false,
-                                topLeft = arcTopLeft,
-                                size = arcSize,
-                                style = Stroke(width = strokePx * 1.95f, cap = StrokeCap.Round)
-                            )
-                            // Mid bloom pass
-                            drawArc(
-                                color = PureLumen.copy(alpha = 0.34f + haloBoost.value * 0.16f),
-                                startAngle = startDeg,
-                                sweepAngle = drawSweep,
-                                useCenter = false,
-                                topLeft = arcTopLeft,
-                                size = arcSize,
-                                style = Stroke(width = strokePx * 1.22f, cap = StrokeCap.Round)
-                            )
-                            // Core crisp luminous white portion slice
-                            drawArc(
-                                color = PureLumen,
-                                startAngle = startDeg,
-                                sweepAngle = drawSweep,
-                                useCenter = false,
-                                topLeft = arcTopLeft,
-                                size = arcSize,
-                                style = Stroke(width = strokePx * 0.66f, cap = StrokeCap.Round)
-                            )
+                                // Wide bloom pass
+                                drawArc(
+                                    color = PureLumen.copy(alpha = 0.14f + haloBoost.value * 0.14f),
+                                    startAngle = startDeg,
+                                    sweepAngle = drawSweep,
+                                    useCenter = false,
+                                    topLeft = arcTopLeft,
+                                    size = arcSize,
+                                    style = Stroke(width = strokePx * 1.95f, cap = StrokeCap.Round)
+                                )
+                                // Mid bloom pass
+                                drawArc(
+                                    color = PureLumen.copy(alpha = 0.34f + haloBoost.value * 0.16f),
+                                    startAngle = startDeg,
+                                    sweepAngle = drawSweep,
+                                    useCenter = false,
+                                    topLeft = arcTopLeft,
+                                    size = arcSize,
+                                    style = Stroke(width = strokePx * 1.22f, cap = StrokeCap.Round)
+                                )
+                                // Core crisp luminous white portion slice
+                                drawArc(
+                                    color = PureLumen,
+                                    startAngle = startDeg,
+                                    sweepAngle = drawSweep,
+                                    useCenter = false,
+                                    topLeft = arcTopLeft,
+                                    size = arcSize,
+                                    style = Stroke(width = strokePx * 0.66f, cap = StrokeCap.Round)
+                                )
+                            }
 
-                            arcCursor += fullSlice
+                            arcCursor += visibleSlice
                         }
                     }
 
-                    // Leading luminous spark at the head of the accumulated arc
-                    val headAngleRad = (-90f + maxAnimatedSweep) * (PI / 180.0)
-                    val headCenter = Offset(
-                        x = center.x + (ringRadius * cos(headAngleRad)).toFloat(),
-                        y = center.y + (ringRadius * sin(headAngleRad)).toFloat()
-                    )
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                PureLumen.copy(alpha = 0.95f),
-                                PureLumen.copy(alpha = 0.28f),
-                                Color.Transparent
+                    // Smooth receding tail arc when a task is unchecked so progress visually drains back cleanly
+                    val recedingTailSweep = maxAnimatedSweep - arcCursor
+                    if (recedingTailSweep > 0.25f) {
+                        val tailStartDeg = -90f + arcCursor + (gapDeg * 0.5f)
+                        val tailDrawSweep = (recedingTailSweep - gapDeg * 0.5f).coerceAtLeast(0.25f)
+                        drawArc(
+                            color = PureLumen.copy(alpha = 0.16f),
+                            startAngle = tailStartDeg,
+                            sweepAngle = tailDrawSweep,
+                            useCenter = false,
+                            topLeft = arcTopLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokePx * 1.2f, cap = StrokeCap.Round)
+                        )
+                        drawArc(
+                            color = PureLumen.copy(alpha = 0.58f),
+                            startAngle = tailStartDeg,
+                            sweepAngle = tailDrawSweep,
+                            useCenter = false,
+                            topLeft = arcTopLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokePx * 0.58f, cap = StrokeCap.Round)
+                        )
+                    }
+
+                    // Leading luminous spark stays attached to the actual rendered arc tip
+                    val renderedTipSweep = if (recedingTailSweep > 0.25f) maxAnimatedSweep else arcCursor
+                    if (renderedTipSweep > 0.4f) {
+                        val headAngleRad = (-90f + renderedTipSweep) * (PI / 180.0)
+                        val headCenter = Offset(
+                            x = center.x + (ringRadius * cos(headAngleRad)).toFloat(),
+                            y = center.y + (ringRadius * sin(headAngleRad)).toFloat()
+                        )
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    PureLumen.copy(alpha = 0.95f),
+                                    PureLumen.copy(alpha = 0.28f),
+                                    Color.Transparent
+                                ),
+                                center = headCenter,
+                                radius = strokePx * 1.3f
                             ),
-                            center = headCenter,
-                            radius = strokePx * 1.3f
-                        ),
-                        radius = strokePx * 1.3f,
-                        center = headCenter
-                    )
+                            radius = strokePx * 1.3f,
+                            center = headCenter
+                        )
+                    }
                 }
             }
 
@@ -359,7 +412,7 @@ fun LuminousProgressRing(
                     contentAlignment = Alignment.Center
                 ) {
                     val customFile = remember(photoPath) {
-                        photoPath?.let { File(it) }?.takeIf { it.exists() }
+                        photoPath?.takeIf { isReadableRoutinePhotoFile(it) }?.let { File(it) }
                     }
                     if (customFile != null) {
                         val context = LocalContext.current
@@ -572,7 +625,7 @@ fun MiniRoutineRing(
                 .background(ObsidianVoid)
         ) {
             val customFile = remember(photoPath) {
-                photoPath?.let { File(it) }?.takeIf { it.exists() }
+                photoPath?.takeIf { isReadableRoutinePhotoFile(it) }?.let { File(it) }
             }
             if (customFile != null) {
                 val context = LocalContext.current
@@ -604,4 +657,12 @@ fun MiniRoutineRing(
             }
         }
     }
+}
+
+internal fun isReadableRoutinePhotoFile(path: String?): Boolean {
+    if (path.isNullOrBlank()) return false
+    return runCatching {
+        val file = File(path)
+        file.isFile && file.length() > 0L
+    }.getOrDefault(false)
 }

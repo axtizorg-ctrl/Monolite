@@ -14,7 +14,12 @@ object PhotoStorage {
     private const val MAX_PHOTO_DIMENSION_PX = 1024
     private const val JPEG_QUALITY = 85
 
-    suspend fun saveRoutinePhoto(context: Context, routineId: Long, sourceUri: Uri): String? =
+    suspend fun saveRoutinePhoto(
+        context: Context,
+        routineId: Long,
+        sourceUri: Uri,
+        clock: MonoliteClock = SystemMonoliteClock
+    ): String? =
         withContext(Dispatchers.IO) {
             runCatching {
                 val resolver = context.contentResolver
@@ -53,7 +58,7 @@ object PhotoStorage {
                 val finalBitmap = applyExifAndScale(decoded, orientation, MAX_PHOTO_DIMENSION_PX)
 
                 val dir = File(context.filesDir, "routine_photos").apply { mkdirs() }
-                val destination = File(dir, "routine_${routineId}_${System.currentTimeMillis()}.jpg")
+                val destination = File(dir, "routine_${routineId}_${clock.nowMillis()}.jpg")
                 val writeSuccess = runCatching {
                     destination.outputStream().use { output ->
                         finalBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)
@@ -95,11 +100,12 @@ object PhotoStorage {
         return inSampleSize.coerceAtLeast(1)
     }
 
-    private fun applyExifAndScale(
-        bitmap: Bitmap,
+    internal fun buildExifTransformMatrix(
         orientation: Int,
+        width: Int,
+        height: Int,
         maxDimension: Int
-    ): Bitmap {
+    ): Matrix {
         val matrix = Matrix()
         when (orientation) {
             ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
@@ -107,12 +113,34 @@ object PhotoStorage {
             ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
             ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
             ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
         }
-        val maxSide = maxOf(bitmap.width, bitmap.height)
+        val maxSide = maxOf(width, height)
         if (maxSide > maxDimension && maxSide > 0) {
             val scale = maxDimension.toFloat() / maxSide.toFloat()
             matrix.postScale(scale, scale)
         }
+        return matrix
+    }
+
+    private fun applyExifAndScale(
+        bitmap: Bitmap,
+        orientation: Int,
+        maxDimension: Int
+    ): Bitmap {
+        val matrix = buildExifTransformMatrix(
+            orientation = orientation,
+            width = bitmap.width,
+            height = bitmap.height,
+            maxDimension = maxDimension
+        )
         return if (matrix.isIdentity) {
             bitmap
         } else {

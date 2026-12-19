@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.data.GoalEntity
 import com.example.data.MilestoneRecordEntity
@@ -114,6 +115,8 @@ fun NormalTasksScreen(
     var editingTask by remember { mutableStateOf<TaskEntity?>(null) }
     var addingGoalPeriod by remember { mutableStateOf<String?>(null) }
     var editingGoal by remember { mutableStateOf<GoalEntity?>(null) }
+    var pendingDeleteGoal by remember { mutableStateOf<GoalEntity?>(null) }
+    var pendingDeleteMilestone by remember { mutableStateOf<MilestoneRecordEntity?>(null) }
 
     val completedCount = uiState.normalTasks.count { it.isCompleted }
     val milestoneCount = uiState.goals.milestones.size
@@ -318,7 +321,7 @@ fun NormalTasksScreen(
                             onToggleGoal(goal)
                         },
                         onEditGoal = { editingGoal = it },
-                        onDeleteGoal = onDeleteGoal,
+                        onDeleteGoal = { pendingDeleteGoal = it },
                         onTriggerMonthEndCheck = null,
                         modifier = Modifier
                             .weight(1f)
@@ -338,7 +341,7 @@ fun NormalTasksScreen(
                             onToggleGoal(goal)
                         },
                         onEditGoal = { editingGoal = it },
-                        onDeleteGoal = onDeleteGoal,
+                        onDeleteGoal = { pendingDeleteGoal = it },
                         onTriggerMonthEndCheck = onTriggerMonthEndCheck,
                         modifier = Modifier
                             .weight(1f)
@@ -352,7 +355,7 @@ fun NormalTasksScreen(
                         milestones = uiState.goals.milestones,
                         monthEndReviews = uiState.goals.monthEndReviews,
                         onReplayMilestone = onReplayMilestone,
-                        onDeleteMilestone = onDeleteMilestone,
+                        onDeleteMilestone = { pendingDeleteMilestone = it },
                         onReplayMonthEndReview = onReplayMonthEndReview,
                         modifier = Modifier
                             .weight(1f)
@@ -444,6 +447,102 @@ fun NormalTasksScreen(
             }
         )
     }
+
+    pendingDeleteGoal?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteGoal = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 460.dp),
+            containerColor = ObsidianCard,
+            titleContentColor = PureLumen,
+            textContentColor = SilverText,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = "Delete Goal?",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = "Permanently remove \"${target.title}\"?",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = SilverText
+                    )
+                }
+            },
+            confirmButton = {
+                MonolitePillButton(
+                    text = "Delete",
+                    filled = true,
+                    onClick = {
+                        pendingDeleteGoal = null
+                        onDeleteGoal(target.id)
+                    },
+                    modifier = Modifier.testTag("confirm_delete_goal_button")
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteGoal = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel", color = SilverText)
+                }
+            }
+        )
+    }
+
+    pendingDeleteMilestone?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteMilestone = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 460.dp),
+            containerColor = ObsidianCard,
+            titleContentColor = PureLumen,
+            textContentColor = SilverText,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = "Delete Milestone?",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = "Permanently remove milestone record \"${target.goalTitle}\"?",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = SilverText
+                    )
+                }
+            },
+            confirmButton = {
+                MonolitePillButton(
+                    text = "Delete",
+                    filled = true,
+                    onClick = {
+                        pendingDeleteMilestone = null
+                        onDeleteMilestone(target.id)
+                    },
+                    modifier = Modifier.testTag("confirm_delete_milestone_button")
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteMilestone = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel", color = SilverText)
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -510,7 +609,7 @@ private fun GoalsSectionList(
     goals: List<GoalEntity>,
     onToggleGoal: (GoalEntity) -> Unit,
     onEditGoal: (GoalEntity) -> Unit,
-    onDeleteGoal: (Long) -> Unit,
+    onDeleteGoal: (GoalEntity) -> Unit,
     onTriggerMonthEndCheck: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
@@ -605,7 +704,7 @@ private fun GoalsSectionList(
                     goal = goal,
                     onToggle = { onToggleGoal(goal) },
                     onEdit = { onEditGoal(goal) },
-                    onDelete = { onDeleteGoal(goal.id) }
+                    onDelete = { onDeleteGoal(goal) }
                 )
             }
         }
@@ -693,7 +792,10 @@ private fun GoalItemCard(
                 modifier = Modifier.size(18.dp)
             )
         }
-        IconButton(onClick = onDelete) {
+        IconButton(
+            onClick = onDelete,
+            modifier = Modifier.testTag("goal_delete_button_${goal.id}")
+        ) {
             Icon(
                 imageVector = Icons.Outlined.DeleteOutline,
                 contentDescription = "Delete goal",
@@ -709,7 +811,7 @@ private fun MilestonesTrackList(
     milestones: List<MilestoneRecordEntity>,
     monthEndReviews: List<MonthEndReviewEntity>,
     onReplayMilestone: (MilestoneRecordEntity) -> Unit,
-    onDeleteMilestone: (Long) -> Unit,
+    onDeleteMilestone: (MilestoneRecordEntity) -> Unit,
     onReplayMonthEndReview: (MonthEndReviewEntity) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -794,7 +896,10 @@ private fun MilestonesTrackList(
                             modifier = Modifier.size(20.dp)
                         )
                     }
-                    IconButton(onClick = { onDeleteMilestone(record.id) }) {
+                    IconButton(
+                        onClick = { onDeleteMilestone(record) },
+                        modifier = Modifier.testTag("milestone_delete_button_${record.id}")
+                    ) {
                         Icon(
                             imageVector = Icons.Outlined.DeleteOutline,
                             contentDescription = "Delete milestone record",
@@ -894,6 +999,10 @@ private fun GoalEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .padding(horizontal = 20.dp)
+            .widthIn(max = 460.dp),
         containerColor = ObsidianCard,
         titleContentColor = PureLumen,
         textContentColor = SilverText,
@@ -957,7 +1066,10 @@ private fun GoalEditorDialog(
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
                 Text("Cancel", color = SilverText)
             }
         }

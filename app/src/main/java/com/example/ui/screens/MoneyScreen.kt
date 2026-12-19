@@ -8,6 +8,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -60,12 +62,14 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import com.example.data.MoneyAllocationEntity
 import com.example.ui.MoneyUiState
 import com.example.ui.MonoliteUiState
@@ -83,7 +87,10 @@ import com.example.ui.theme.SilverText
 import com.example.ui.theme.SoftLumen
 import java.text.NumberFormat
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private val AllocationLuminancePalette = listOf(
@@ -136,6 +143,7 @@ fun MoneyScreen(
     var showBudgetDialog by remember { mutableStateOf(false) }
     var showAddAllocationDialog by remember { mutableStateOf(false) }
     var editingAllocation by remember { mutableStateOf<MoneyAllocationEntity?>(null) }
+    var pendingDeleteAllocation by remember { mutableStateOf<MoneyAllocationEntity?>(null) }
     var selectedSliceIndex by remember { mutableStateOf<Int?>(null) }
 
     Box(modifier = modifier.fillMaxSize()) {
@@ -182,7 +190,7 @@ fun MoneyScreen(
                         },
                         onAddEmpty = { showAddAllocationDialog = true },
                         onEditAllocation = { editingAllocation = it },
-                        onDeleteAllocation = onDeleteAllocation,
+                        onDeleteAllocation = { pendingDeleteAllocation = it },
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
@@ -267,7 +275,7 @@ fun MoneyScreen(
                                     selectedSliceIndex = if (selectedSliceIndex == idx) null else idx
                                 },
                                 onEdit = { editingAllocation = allocation },
-                                onDelete = { onDeleteAllocation(allocation.id) }
+                                onDelete = { pendingDeleteAllocation = allocation }
                             )
                         }
                     }
@@ -332,6 +340,54 @@ fun MoneyScreen(
             onConfirm = { category, amount, note ->
                 onUpdateAllocation(target, category, amount, note)
                 editingAllocation = null
+            }
+        )
+    }
+
+    pendingDeleteAllocation?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteAllocation = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 460.dp),
+            containerColor = ObsidianCard,
+            titleContentColor = PureLumen,
+            textContentColor = SilverText,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = "Delete Allocation?",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = "Permanently remove \"${target.category}\" (${formatMoney(target.amount, money.currencySymbol)})?",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = SilverText
+                    )
+                }
+            },
+            confirmButton = {
+                MonolitePillButton(
+                    text = "Delete",
+                    filled = true,
+                    onClick = {
+                        pendingDeleteAllocation = null
+                        onDeleteAllocation(target.id)
+                    },
+                    modifier = Modifier.testTag("confirm_delete_allocation_button")
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteAllocation = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel", color = SilverText)
+                }
             }
         )
     }
@@ -502,9 +558,8 @@ private fun MoneyDistributionGraphCard(
     val unallocated = (money.totalAmount - money.allocatedTotal).coerceAtLeast(0.0)
 
     val sweepProgress = remember { Animatable(0f) }
-    LaunchedEffect(allocations.size, money.totalAmount, money.allocatedTotal) {
-        sweepProgress.snapTo(0f)
-        sweepProgress.animateTo(1f, tween(800, easing = FastOutSlowInEasing))
+    LaunchedEffect(Unit) {
+        sweepProgress.animateTo(1f, tween(700, easing = FastOutSlowInEasing))
     }
 
     val selectedAlloc = selectedIndex?.let { allocations.getOrNull(it) }
@@ -546,16 +601,22 @@ private fun MoneyDistributionGraphCard(
                 )
             }
             if (selectedAlloc != null) {
-                Text(
-                    text = "Clear focus",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = SilverText,
+                Box(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(50))
                         .background(ObsidianElevated)
                         .clickable { onSelectSlice(selectedIndex) }
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                )
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Clear focus",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SilverText,
+                        maxLines = 1
+                    )
+                }
             }
         }
 
@@ -592,16 +653,33 @@ private fun MoneyDistributionGraphCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(210.dp)
-                    .clickable {
-                        if (allocations.isNotEmpty()) {
-                            val next = if (selectedIndex == null) 0 else (selectedIndex + 1) % allocations.size
-                            onSelectSlice(next)
-                        }
-                    },
+                    .height(210.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Canvas(modifier = Modifier.size(186.dp)) {
+                val sliceAmounts = remember(allocations) { allocations.map { it.amount } }
+                Canvas(
+                    modifier = Modifier
+                        .size(186.dp)
+                        .pointerInput(sliceAmounts, totalBase, selectedIndex) {
+                            detectTapGestures { tapOffset ->
+                                val hit = hitTestDonutSliceIndex(
+                                    tapX = tapOffset.x,
+                                    tapY = tapOffset.y,
+                                    canvasWidth = size.width.toFloat(),
+                                    canvasHeight = size.height.toFloat(),
+                                    sliceAmounts = sliceAmounts,
+                                    totalBase = totalBase,
+                                    innerRadiusFraction = 0.42f,
+                                    outerRadiusFraction = 1.0f
+                                )
+                                if (hit != null) {
+                                    onSelectSlice(hit)
+                                } else if (selectedIndex != null) {
+                                    onSelectSlice(selectedIndex)
+                                }
+                            }
+                        }
+                ) {
                     val strokePx = 24.dp.toPx()
                     val selectedStrokePx = 30.dp.toPx()
                     val pad = selectedStrokePx / 2f + 2.dp.toPx()
@@ -623,43 +701,49 @@ private fun MoneyDistributionGraphCard(
                     val gapDegrees = if (allocations.size > 1 || unallocated > 0.0) 2.5f else 0f
 
                     allocations.forEachIndexed { idx, alloc ->
-                        val rawSweep = ((alloc.amount / totalBase).toFloat() * 360f) * sweepProgress.value
-                        val drawSweep = (rawSweep - gapDegrees).coerceAtLeast(1.5f)
-                        val isSel = selectedIndex == idx
-                        val alpha = if (selectedIndex == null || isSel) 1f else 0.34f
-                        drawArc(
-                            color = sliceColorForIndex(idx).copy(alpha = alpha),
-                            startAngle = currentAngle,
-                            sweepAngle = drawSweep,
-                            useCenter = false,
-                            topLeft = topLeft,
-                            size = arcSize,
-                            style = Stroke(
-                                width = if (isSel) selectedStrokePx else strokePx,
-                                cap = StrokeCap.Butt
+                        val rawSweep = if (totalBase > 0.0) {
+                            ((alloc.amount / totalBase).toFloat() * 360f) * sweepProgress.value
+                        } else 0f
+                        val drawSweep = rawSweep - gapDegrees
+                        if (drawSweep > 0.25f) {
+                            val isSel = selectedIndex == idx
+                            val alpha = if (selectedIndex == null || isSel) 1f else 0.34f
+                            drawArc(
+                                color = sliceColorForIndex(idx).copy(alpha = alpha),
+                                startAngle = currentAngle,
+                                sweepAngle = drawSweep,
+                                useCenter = false,
+                                topLeft = topLeft,
+                                size = arcSize,
+                                style = Stroke(
+                                    width = if (isSel) selectedStrokePx else strokePx,
+                                    cap = StrokeCap.Butt
+                                )
                             )
-                        )
+                        }
                         currentAngle += rawSweep
                     }
 
-                    if (unallocated > 0.0) {
+                    if (unallocated > 0.0 && totalBase > 0.0) {
                         val rawSweep = ((unallocated / totalBase).toFloat() * 360f) * sweepProgress.value
-                        val drawSweep = (rawSweep - gapDegrees).coerceAtLeast(1f)
-                        drawArc(
-                            color = DimGraphite.copy(alpha = 0.5f),
-                            startAngle = currentAngle,
-                            sweepAngle = drawSweep,
-                            useCenter = false,
-                            topLeft = topLeft,
-                            size = arcSize,
-                            style = Stroke(width = strokePx * 0.72f, cap = StrokeCap.Butt)
-                        )
+                        val drawSweep = rawSweep - gapDegrees
+                        if (drawSweep > 0.25f) {
+                            drawArc(
+                                color = DimGraphite.copy(alpha = 0.5f),
+                                startAngle = currentAngle,
+                                sweepAngle = drawSweep,
+                                useCenter = false,
+                                topLeft = topLeft,
+                                size = arcSize,
+                                style = Stroke(width = strokePx * 0.72f, cap = StrokeCap.Butt)
+                            )
+                        }
                     }
                 }
 
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(horizontal = 28.dp)
+                    modifier = Modifier.padding(horizontal = 32.dp)
                 ) {
                     Text(
                         text = centerTitle.uppercase(Locale.US),
@@ -673,12 +757,15 @@ private fun MoneyDistributionGraphCard(
                         text = centerAmount,
                         style = MaterialTheme.typography.titleLarge.copy(fontFamily = MonoFontFamily),
                         color = PureLumen,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = centerSub,
                         style = MaterialTheme.typography.labelSmall,
-                        color = SilverText
+                        color = SilverText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -762,7 +849,7 @@ private fun AllocationsColumn(
     onSelectSlice: (Int) -> Unit,
     onAddEmpty: () -> Unit,
     onEditAllocation: (MoneyAllocationEntity) -> Unit,
-    onDeleteAllocation: (Long) -> Unit,
+    onDeleteAllocation: (MoneyAllocationEntity) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val baseTotal = maxOf(money.totalAmount, money.allocatedTotal, 1.0)
@@ -786,7 +873,7 @@ private fun AllocationsColumn(
                     isSelected = selectedIndex == idx,
                     onSelect = { onSelectSlice(idx) },
                     onEdit = { onEditAllocation(item) },
-                    onDelete = { onDeleteAllocation(item.id) }
+                    onDelete = { onDeleteAllocation(item) }
                 )
             }
         }
@@ -861,7 +948,10 @@ private fun AllocationRowCard(
                 modifier = Modifier.size(18.dp)
             )
         }
-        IconButton(onClick = onDelete) {
+        IconButton(
+            onClick = onDelete,
+            modifier = Modifier.testTag("allocation_delete_button_${allocation.id}")
+        ) {
             Icon(
                 imageVector = Icons.Outlined.DeleteOutline,
                 contentDescription = "Delete allocation",
@@ -935,6 +1025,10 @@ private fun BudgetEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .padding(horizontal = 20.dp)
+            .widthIn(max = 460.dp),
         containerColor = ObsidianCard,
         titleContentColor = PureLumen,
         textContentColor = SilverText,
@@ -1019,7 +1113,10 @@ private fun BudgetEditorDialog(
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
                 Text("Cancel", color = SilverText)
             }
         }
@@ -1052,6 +1149,10 @@ private fun AllocationEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .padding(horizontal = 20.dp)
+            .widthIn(max = 460.dp),
         containerColor = ObsidianCard,
         titleContentColor = PureLumen,
         textContentColor = SilverText,
@@ -1158,9 +1259,51 @@ private fun AllocationEditorDialog(
             )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
                 Text("Cancel", color = SilverText)
             }
         }
     )
+}
+
+internal fun hitTestDonutSliceIndex(
+    tapX: Float,
+    tapY: Float,
+    canvasWidth: Float,
+    canvasHeight: Float,
+    sliceAmounts: List<Double>,
+    totalBase: Double,
+    innerRadiusFraction: Float = 0.42f,
+    outerRadiusFraction: Float = 1.0f
+): Int? {
+    if (sliceAmounts.isEmpty() || totalBase <= 0.0 || canvasWidth <= 0f || canvasHeight <= 0f) {
+        return null
+    }
+    val cx = canvasWidth / 2f
+    val cy = canvasHeight / 2f
+    val maxRadius = minOf(cx, cy)
+    val dx = tapX - cx
+    val dy = tapY - cy
+    val dist = hypot(dx, dy)
+    if (dist < maxRadius * innerRadiusFraction || dist > maxRadius * outerRadiusFraction) {
+        return null
+    }
+    // Convert angle so 0° is at 12 o'clock (-90° canvas angle) and increases clockwise in [0, 360).
+    var angleFromTop = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())) + 90.0
+    if (angleFromTop < 0.0) angleFromTop += 360.0
+    if (angleFromTop >= 360.0) angleFromTop -= 360.0
+
+    var cursor = 0.0
+    sliceAmounts.forEachIndexed { idx, amount ->
+        if (amount <= 0.0) return@forEachIndexed
+        val sweep = (amount / totalBase) * 360.0
+        if (angleFromTop >= cursor && angleFromTop < cursor + sweep) {
+            return idx
+        }
+        cursor += sweep
+    }
+    return null
 }

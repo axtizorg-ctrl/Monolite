@@ -11,20 +11,27 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -40,6 +47,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PureLumen
 import com.example.ui.theme.SilverText
 import kotlin.math.PI
@@ -62,8 +70,11 @@ fun AnimatedXpBottle(
         label = "bottle_fill"
     )
 
-    val bottleScale = remember { Animatable(0.95f) }
+    val bottleScale = remember { Animatable(1f) }
+    var lastObservedXp by remember { mutableIntStateOf(earnedXp) }
     LaunchedEffect(earnedXp) {
+        if (earnedXp == lastObservedXp) return@LaunchedEffect
+        lastObservedXp = earnedXp
         bottleScale.snapTo(0.97f)
         bottleScale.animateTo(
             targetValue = 1.035f,
@@ -297,25 +308,32 @@ fun AnimatedXpBottle(
             )
         }
 
-        // Floating glass readout centered cleanly
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally
+        // Floating glass readout inside subtle dark scrim pill for consistent contrast over moving waves
+        Box(
+            modifier = Modifier
+                .padding(top = 22.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(ObsidianVoid.copy(alpha = 0.74f))
+                .border(1.dp, PureLumen.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
         ) {
-            Spacer(modifier = Modifier.height(22.dp))
-            val pct = (animatedFill * 100f).roundToInt()
-            Text(
-                text = "$pct%",
-                style = MaterialTheme.typography.displaySmall.copy(
-                    fontFamily = MonoFontFamily,
-                    fontSize = 30.sp
-                ),
-                color = if (animatedFill > 0.52f) Color(0xFF060608) else PureLumen
-            )
-            Text(
-                text = "$earnedXp / $totalXp XP",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (animatedFill > 0.44f) Color(0xFF1A1A22) else SilverText
-            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                val pct = (animatedFill * 100f).roundToInt()
+                Text(
+                    text = "$pct%",
+                    style = MaterialTheme.typography.displaySmall.copy(
+                        fontFamily = MonoFontFamily,
+                        fontSize = 30.sp
+                    ),
+                    color = PureLumen
+                )
+                Text(
+                    text = "$earnedXp / $totalXp XP",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SilverText
+                )
+            }
         }
     }
 }

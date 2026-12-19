@@ -20,6 +20,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -88,6 +90,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -183,13 +186,16 @@ fun FocusScreen(
     val focusState = uiState.focusBlocker
     val allowance = focusState.allowance
 
-    var selectedSubTab by remember { mutableIntStateOf(0) } // 0 = Pomodoro, 1 = Blocker
-    var blockerModeTab by remember { mutableIntStateOf(0) } // 0 = Apps, 1 = Websites
+    var selectedSubTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Pomodoro, 1 = Blocker
+    var blockerModeTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Apps, 1 = Websites
     var showTaskPicker by remember { mutableStateOf(false) }
     var showCustomPresetDialog by remember { mutableStateOf(false) }
     var showCustomRatioDialog by remember { mutableStateOf(false) }
     var showSpendBankDialog by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var customDomainInput by rememberSaveable { mutableStateOf("") }
+    var customIncludeSubdomains by rememberSaveable { mutableStateOf(true) }
+    var customDomainError by rememberSaveable { mutableStateOf<String?>(null) }
     var hasNotificationPermission by remember {
         mutableStateOf(PomodoroAlertNotifier.hasNotificationPermission(context))
     }
@@ -536,6 +542,15 @@ fun FocusScreen(
                         },
                         searchQuery = searchQuery,
                         onSearchQueryChange = { searchQuery = it },
+                        customDomainInput = customDomainInput,
+                        onCustomDomainInputChange = {
+                            customDomainInput = it
+                            customDomainError = null
+                        },
+                        customIncludeSubdomains = customIncludeSubdomains,
+                        onCustomIncludeSubdomainsChange = { customIncludeSubdomains = it },
+                        customDomainError = customDomainError,
+                        onCustomDomainErrorChange = { customDomainError = it },
                         onOpenAccessibilitySettings = openAccessibilitySettings,
                         onOpenAppInfoSettings = openAppInfoSettings,
                         onOpenBatterySettings = openBatterySettings,
@@ -1392,10 +1407,15 @@ private fun WhiteNoisePlayerCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = 48.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(ObsidianElevated)
                 .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(12.dp))
-                .clickable { onSetAutoPlay(!whiteNoise.autoPlayWithTimer) }
+                .toggleable(
+                    value = whiteNoise.autoPlayWithTimer,
+                    role = Role.Switch,
+                    onValueChange = onSetAutoPlay
+                )
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
@@ -1414,7 +1434,7 @@ private fun WhiteNoisePlayerCard(
             }
             Switch(
                 checked = whiteNoise.autoPlayWithTimer,
-                onCheckedChange = onSetAutoPlay,
+                onCheckedChange = null,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = ObsidianVoid,
                     checkedTrackColor = PureLumen,
@@ -1484,6 +1504,12 @@ private fun AppBlockerTabContent(
     onRequestNotificationPermission: () -> Unit,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
+    customDomainInput: String,
+    onCustomDomainInputChange: (String) -> Unit,
+    customIncludeSubdomains: Boolean,
+    onCustomIncludeSubdomainsChange: (Boolean) -> Unit,
+    customDomainError: String?,
+    onCustomDomainErrorChange: (String?) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
@@ -1514,10 +1540,6 @@ private fun AppBlockerTabContent(
             }
         }
     }
-
-    var customDomainInput by remember { mutableStateOf("") }
-    var customIncludeSubdomains by remember { mutableStateOf(true) }
-    var customDomainError by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = Modifier
@@ -1978,9 +2000,13 @@ private fun AppBlockerTabContent(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
-                                .clickable {
-                                    onTogglePredefinedDomain(preset.domain, preset.displayName, !enabled)
-                                }
+                                .toggleable(
+                                    value = enabled,
+                                    role = Role.Switch,
+                                    onValueChange = { checked ->
+                                        onTogglePredefinedDomain(preset.domain, preset.displayName, checked)
+                                    }
+                                )
                                 .padding(vertical = 4.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
@@ -1999,9 +2025,7 @@ private fun AppBlockerTabContent(
                             }
                             Switch(
                                 checked = enabled,
-                                onCheckedChange = { checked ->
-                                    onTogglePredefinedDomain(preset.domain, preset.displayName, checked)
-                                },
+                                onCheckedChange = null,
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = ObsidianVoid,
                                     checkedTrackColor = PureLumen,
@@ -2038,10 +2062,7 @@ private fun AppBlockerTabContent(
                     ) {
                         OutlinedTextField(
                             value = customDomainInput,
-                            onValueChange = {
-                                customDomainInput = it
-                                customDomainError = null
-                            },
+                            onValueChange = onCustomDomainInputChange,
                             placeholder = { Text("e.g. news.ycombinator.com", color = MutedAsh) },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
@@ -2066,10 +2087,10 @@ private fun AppBlockerTabContent(
                                 .clickable {
                                     val added = onAddCustomDomain(customDomainInput, customIncludeSubdomains)
                                     if (added) {
-                                        customDomainInput = ""
-                                        customDomainError = null
+                                        onCustomDomainInputChange("")
+                                        onCustomDomainErrorChange(null)
                                     } else {
-                                        customDomainError = "Enter a valid domain like example.com (not an IP)."
+                                        onCustomDomainErrorChange("Enter a valid domain like example.com (not an IP).")
                                     }
                                 }
                                 .padding(horizontal = 16.dp),
@@ -2086,7 +2107,12 @@ private fun AppBlockerTabContent(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { customIncludeSubdomains = !customIncludeSubdomains },
+                            .heightIn(min = 48.dp)
+                            .toggleable(
+                                value = customIncludeSubdomains,
+                                role = Role.Switch,
+                                onValueChange = onCustomIncludeSubdomainsChange
+                            ),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -2098,7 +2124,7 @@ private fun AppBlockerTabContent(
                         )
                         Switch(
                             checked = customIncludeSubdomains,
-                            onCheckedChange = { customIncludeSubdomains = it },
+                            onCheckedChange = null,
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = ObsidianVoid,
                                 checkedTrackColor = PureLumen,
@@ -2109,9 +2135,9 @@ private fun AppBlockerTabContent(
                         )
                     }
 
-                    if (customDomainError != null) {
+                    customDomainError?.let { errorText ->
                         Text(
-                            text = customDomainError!!,
+                            text = errorText,
                             style = MaterialTheme.typography.labelSmall,
                             color = PureLumen
                         )
@@ -2277,6 +2303,7 @@ private fun InstalledAppBlockerRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(if (app.isBlocked) ObsidianElevated else ObsidianCard)
             .border(
@@ -2284,7 +2311,11 @@ private fun InstalledAppBlockerRow(
                 color = if (app.isBlocked) PureLumen.copy(alpha = 0.35f) else ObsidianBorderSubtle,
                 shape = RoundedCornerShape(16.dp)
             )
-            .clickable { onToggle(!app.isBlocked) }
+            .toggleable(
+                value = app.isBlocked,
+                role = Role.Switch,
+                onValueChange = onToggle
+            )
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -2335,7 +2366,7 @@ private fun InstalledAppBlockerRow(
 
         Switch(
             checked = app.isBlocked,
-            onCheckedChange = onToggle,
+            onCheckedChange = null,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = ObsidianVoid,
                 checkedTrackColor = PureLumen,
@@ -2513,6 +2544,7 @@ private fun CustomPomodoroDialog(
                 .padding(horizontal = 24.dp)
                 .fillMaxWidth()
                 .widthIn(max = 460.dp)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .clip(RoundedCornerShape(24.dp))
                 .background(ObsidianElevated)
@@ -2616,6 +2648,18 @@ private fun CustomPomodoroDialog(
     }
 }
 
+internal fun computeSpendSliderSeconds(rawSeconds: Float, safeBankedSeconds: Long): Long {
+    if (safeBankedSeconds <= 0L || !rawSeconds.isFinite()) return 0L
+    if (safeBankedSeconds < 60L) return safeBankedSeconds
+    val clamped = rawSeconds.coerceIn(60f, safeBankedSeconds.toFloat())
+    // Preserve exact remainder seconds when dragged near the maximum.
+    if (clamped >= safeBankedSeconds - 30f) {
+        return safeBankedSeconds
+    }
+    val roundedMinute = (clamped / 60f).roundToInt().coerceAtLeast(1)
+    return (roundedMinute * 60L).coerceIn(60L, safeBankedSeconds)
+}
+
 @Composable
 private fun SpendStackedTimeDialog(
     bankedSeconds: Long,
@@ -2645,6 +2689,7 @@ private fun SpendStackedTimeDialog(
                 .padding(horizontal = 24.dp)
                 .fillMaxWidth()
                 .widthIn(max = 460.dp)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .clip(RoundedCornerShape(24.dp))
                 .background(ObsidianElevated)
@@ -2723,13 +2768,15 @@ private fun SpendStackedTimeDialog(
                 }
 
                 if (bankedMins > 1) {
-                    val sliderMins = (selectedSecs / 60L).toInt().coerceIn(1, bankedMins)
+                    val sliderValueSeconds = selectedSecs.coerceIn(60L, safeBanked)
+                    val sliderSteps = if (bankedMins in 2..120) bankedMins - 2 else 0
                     Slider(
-                        value = sliderMins.toFloat(),
-                        onValueChange = {
-                            selectedSecs = (it.roundToInt().coerceIn(1, bankedMins)) * 60L
+                        value = sliderValueSeconds.toFloat(),
+                        onValueChange = { raw ->
+                            selectedSecs = computeSpendSliderSeconds(raw, safeBanked)
                         },
-                        valueRange = 1f..bankedMins.toFloat(),
+                        valueRange = 60f..safeBanked.toFloat(),
+                        steps = sliderSteps,
                         colors = SliderDefaults.colors(
                             thumbColor = PureLumen,
                             activeTrackColor = PureLumen,
@@ -2950,6 +2997,7 @@ private fun CustomRatioDialog(
                 .padding(horizontal = 24.dp)
                 .fillMaxWidth()
                 .widthIn(max = 460.dp)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .clip(RoundedCornerShape(24.dp))
                 .background(ObsidianElevated)

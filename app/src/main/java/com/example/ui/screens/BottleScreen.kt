@@ -13,12 +13,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Schedule
@@ -39,6 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.data.DailyEvaluationEntity
 import com.example.ui.MonoliteUiState
@@ -64,6 +68,7 @@ fun BottleScreen(
 ) {
     var showEvaluateDialog by remember { mutableStateOf(false) }
     var showResetConfirmDialog by remember { mutableStateOf(false) }
+    var pendingDeleteEvaluation by remember { mutableStateOf<DailyEvaluationEntity?>(null) }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -246,7 +251,7 @@ fun BottleScreen(
                 ) { entry ->
                     DailyEvaluationCard(
                         entry = entry,
-                        onDelete = { onDeleteEvaluation(entry.id) }
+                        onDelete = { pendingDeleteEvaluation = entry }
                     )
                 }
             }
@@ -268,6 +273,10 @@ fun BottleScreen(
     if (showResetConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showResetConfirmDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 460.dp),
             containerColor = ObsidianCard,
             titleContentColor = PureLumen,
             textContentColor = SilverText,
@@ -279,11 +288,13 @@ fun BottleScreen(
                 )
             },
             text = {
-                Text(
-                    text = "This clears today's standalone Daily Tasks and unchecks Routine tasks. Logged evaluations and weekly streaks stay saved.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = SilverText
-                )
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = "This clears today's standalone Daily Tasks and unchecks Routine tasks. Logged evaluations and weekly streaks stay saved.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = SilverText
+                    )
+                }
             },
             confirmButton = {
                 MonolitePillButton(
@@ -297,7 +308,58 @@ fun BottleScreen(
                 )
             },
             dismissButton = {
-                TextButton(onClick = { showResetConfirmDialog = false }) {
+                TextButton(
+                    onClick = { showResetConfirmDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel", color = SilverText)
+                }
+            }
+        )
+    }
+
+    pendingDeleteEvaluation?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteEvaluation = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 460.dp),
+            containerColor = ObsidianCard,
+            titleContentColor = PureLumen,
+            textContentColor = SilverText,
+            shape = RoundedCornerShape(24.dp),
+            title = {
+                Text(
+                    text = "Delete Evaluation?",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = "Permanently remove the evaluation entry for ${target.dateKey} (${target.rankTitle})?",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = SilverText
+                    )
+                }
+            },
+            confirmButton = {
+                MonolitePillButton(
+                    text = "Delete",
+                    filled = true,
+                    onClick = {
+                        pendingDeleteEvaluation = null
+                        onDeleteEvaluation(target.id)
+                    },
+                    modifier = Modifier.testTag("confirm_delete_evaluation_button")
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteEvaluation = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
                     Text("Cancel", color = SilverText)
                 }
             }
@@ -350,7 +412,10 @@ private fun DailyEvaluationCard(
                         color = SilverText
                     )
                 }
-                IconButton(onClick = onDelete) {
+                IconButton(
+                    onClick = onDelete,
+                    modifier = Modifier.testTag("evaluation_delete_button_${entry.id}")
+                ) {
                     Icon(
                         imageVector = Icons.Outlined.DeleteOutline,
                         contentDescription = "Delete evaluation",

@@ -171,6 +171,11 @@ jobs:
       - name: Grant execute permission to Gradle wrapper
         run: chmod +x gradlew
 
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8"
+
       - name: Build signed Release APK and AAB
         if: ${{ (inputs.variant || 'release') == 'release' }}
         env:

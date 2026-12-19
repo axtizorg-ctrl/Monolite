@@ -57,6 +57,9 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 data class VpnBlockerStatus(
@@ -76,9 +79,10 @@ class MonoliteDnsVpnService : VpnService() {
         Thread(r, "monolite-vpn-control").apply { isDaemon = true }
     }
     private val vpnControlDispatcher = vpnControlExecutor.asCoroutineDispatcher()
-    private val dnsExecutor = Executors.newCachedThreadPool()
+    internal val dnsExecutor = createBoundedDnsExecutor()
     private val tunGeneration = AtomicInteger(0)
     private val writeLock = Any()
+    private val statsLock = Any()
 
     private data class TcpFlowKey(
         val isIpv6: Boolean,
@@ -87,7 +91,7 @@ class MonoliteDnsVpnService : VpnService() {
         val dstPort: Int
     )
 
-    private class TcpDnsSession(
+    internal class TcpDnsSession(
         var clientNextSeq: Long,
         var serverSeq: Long,
         val requestBuffer: ByteArrayOutputStream = ByteArrayOutputStream(),
@@ -176,14 +180,16 @@ class MonoliteDnsVpnService : VpnService() {
             activeInstance = null
         }
         ScreenAllowanceStore.getInstance(this).setOnPassBecameLockedListener(null)
-        unregisterNetworkMonitor()
         tickerJob?.cancel()
-        tcpSessions.clear()
-        closeTunInterface()
-        dnsExecutor.shutdownNow()
-        vpnControlDispatcher.close()
-        vpnControlExecutor.shutdownNow()
+        tickerJob = null
         serviceScope.cancel()
+        tunGeneration.incrementAndGet()
+        closeTunInterface()
+        unregisterNetworkMonitor()
+        tcpSessions.clear()
+        runCatching { dnsExecutor.shutdownNow() }
+        runCatching { vpnControlDispatcher.close() }
+        runCatching { vpnControlExecutor.shutdownNow() }
         isForegroundPromoted = false
         _status.update { it.copy(isRunning = false) }
         super.onDestroy()
@@ -254,11 +260,6 @@ class MonoliteDnsVpnService : VpnService() {
     @Synchronized
     private fun reestablishTunInterfaceInternal() {
         if (prepare(this) != null) return
-        val nextGen = tunGeneration.incrementAndGet()
-        tcpSessions.clear()
-        val oldTun = tunInterface
-        tunInterface = null
-        runCatching { oldTun?.close() }
 
         val builder = Builder()
             .setSession("Monolite Website Blocker")
@@ -274,13 +275,22 @@ class MonoliteDnsVpnService : VpnService() {
 
         runCatching { builder.addDisallowedApplication(packageName) }
 
+        // M3: Establish the new TUN BEFORE closing the existing interface so a transient failure
+        // or rebuild never leaves a traffic-leaking gap.
+        val oldTun = tunInterface
         val newTun = runCatching { builder.establish() }.getOrNull()
         if (newTun == null) {
-            _status.update { it.copy(isRunning = false) }
+            if (oldTun == null) {
+                _status.update { it.copy(isRunning = false) }
+            }
             return
         }
 
+        val nextGen = tunGeneration.incrementAndGet()
+        tcpSessions.clear()
         tunInterface = newTun
+        runCatching { oldTun?.close() }
+
         _status.update {
             it.copy(
                 isRunning = true,
@@ -317,16 +327,20 @@ class MonoliteDnsVpnService : VpnService() {
             val packetCopy = buffer.copyOf(readLen)
             val parsedUdp = DnsPacketCodec.parseIpUdpDnsPacket(packetCopy, readLen)
             if (parsedUdp != null) {
-                dnsExecutor.execute {
-                    handleUdpDnsPacket(parsedUdp, output, generation, pfd)
+                runCatching {
+                    dnsExecutor.execute {
+                        handleUdpDnsPacket(parsedUdp, output, generation, pfd)
+                    }
                 }
                 continue
             }
 
             val parsedTcp = DnsPacketCodec.parseIpTcpDnsPacket(packetCopy, readLen)
             if (parsedTcp != null) {
-                dnsExecutor.execute {
-                    handleTcpDnsPacket(parsedTcp, output, generation, pfd)
+                runCatching {
+                    dnsExecutor.execute {
+                        handleTcpDnsPacket(parsedTcp, output, generation, pfd)
+                    }
                 }
             }
         }
@@ -517,15 +531,8 @@ class MonoliteDnsVpnService : VpnService() {
     }
 
     private fun evictStaleTcpSessions() {
-        if (tcpSessions.size < 32) return
         val now = clock.elapsedRealtimeMillis()
-        val iterator = tcpSessions.entries.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            if (now - entry.value.lastTouchedElapsedMs > 10_000L) {
-                iterator.remove()
-            }
-        }
+        evictStaleTcpSessionsFromMap(tcpSessions, now)
     }
 
     private fun resolveDnsQueryPayload(
@@ -661,20 +668,22 @@ class MonoliteDnsVpnService : VpnService() {
 
     private fun recordBlockedAttempt(domain: String) {
         val today = CycleResetHelper.currentDayKey(clock.nowMillis())
-        if (today != currentStatsDayKey) {
-            currentStatsDayKey = today
-            _status.update {
-                it.copy(
-                    blockedAttemptsToday = 1,
-                    lastBlockedDomain = domain
-                )
-            }
-        } else {
-            _status.update {
-                it.copy(
-                    blockedAttemptsToday = it.blockedAttemptsToday + 1,
-                    lastBlockedDomain = domain
-                )
+        synchronized(statsLock) {
+            if (today != currentStatsDayKey) {
+                currentStatsDayKey = today
+                _status.update {
+                    it.copy(
+                        blockedAttemptsToday = 1,
+                        lastBlockedDomain = domain
+                    )
+                }
+            } else {
+                _status.update {
+                    it.copy(
+                        blockedAttemptsToday = it.blockedAttemptsToday + 1,
+                        lastBlockedDomain = domain
+                    )
+                }
             }
         }
     }
@@ -682,8 +691,13 @@ class MonoliteDnsVpnService : VpnService() {
     private fun startSharedWebsiteSessionTicker() {
         tickerJob?.cancel()
         tickerJob = serviceScope.launch {
+            var tickCount = 0
             while (isActive) {
                 delay(1_000L)
+                tickCount++
+                if (tickCount % 10 == 0) {
+                    evictStaleTcpSessions()
+                }
                 if (tunInterface == null) continue
                 if (!isDeviceAwakeAndUnlocked()) continue
 
@@ -712,6 +726,7 @@ class MonoliteDnsVpnService : VpnService() {
         val now = clock.elapsedRealtimeMillis()
         if (now - lastShieldLaunchAtMs < 4_000L) return
         lastShieldLaunchAtMs = now
+
         val intent = Intent(this, BlockShieldActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -723,7 +738,40 @@ class MonoliteDnsVpnService : VpnService() {
             putExtra(BlockShieldActivity.EXTRA_BLOCKED_PACKAGE, domain)
             putExtra(BlockShieldActivity.EXTRA_IS_WEBSITE, true)
         }
-        runCatching { startActivity(intent) }
+
+        // M6: Prefer the active AccessibilityService context when available (exempt from BAL).
+        val launchedViaA11y = MonoliteBlockerService.launchWebsiteShieldFromAccessibility(domain)
+        if (launchedViaA11y) return
+
+        // On Android 10+ background VpnService startActivity() may be suppressed by BAL restrictions,
+        // so also post a high-priority heads-up / full-screen-intent alert notification as reliable fallback.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val started = runCatching { startActivity(intent) }.isSuccess
+            if (started) return
+        }
+        postWebsiteBlockedNotification(domain, intent)
+    }
+
+    private fun postWebsiteBlockedNotification(domain: String, shieldIntent: Intent) {
+        ensureShieldAlertChannel(this)
+        val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val contentPi = PendingIntent.getActivity(this, SHIELD_ALERT_NOTIFICATION_ID, shieldIntent, piFlags)
+        val notification = NotificationCompat.Builder(this, SHIELD_ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_monolite)
+            .setContentTitle("$domain is blocked")
+            .setContentText("Tap to open Monolite Shield or spend Screentime Bank time.")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setAutoCancel(true)
+            .setContentIntent(contentPi)
+            .setFullScreenIntent(contentPi, true)
+            .build()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        runCatching { nm.notify(SHIELD_ALERT_NOTIFICATION_ID, notification) }
     }
 
     private fun registerNetworkMonitor() {
@@ -755,11 +803,9 @@ class MonoliteDnsVpnService : VpnService() {
 
     private fun detectCurrentNetworkDnsState() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val active = cm.activeNetwork
-        val lp = active?.let { cm.getLinkProperties(it) }
-        if (lp != null) {
-            updateDnsStateFromLinkProperties(cm, active, lp)
-        }
+        val underlying = findUnderlyingNonVpnNetwork(cm) ?: return
+        val lp = cm.getLinkProperties(underlying) ?: return
+        updateDnsStateFromLinkProperties(cm, underlying, lp)
     }
 
     private fun updateDnsStateFromLinkProperties(
@@ -767,20 +813,23 @@ class MonoliteDnsVpnService : VpnService() {
         network: Network,
         linkProperties: LinkProperties
     ) {
+        // M5: Ignore our own (or any) VPN transport LinkProperties for both upstream DNS and Private DNS.
         val caps = cm.getNetworkCapabilities(network)
-        val isOwnVpnTransport = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-        if (!isOwnVpnTransport) {
-            val nonTunServers = linkProperties.dnsServers
-                .filter { addr ->
-                    !addr.isLoopbackAddress &&
-                        !addr.isAnyLocalAddress &&
-                        !addr.address.contentEquals(tunIpv4DnsBytes) &&
-                        !addr.address.contentEquals(tunIpv6DnsBytes)
-                }
-                .sortedBy { if (it is Inet4Address) 0 else 1 }
-            if (nonTunServers.isNotEmpty()) {
-                upstreamDnsServers = nonTunServers
+        val isVpnTransport = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        if (isVpnTransport) {
+            return
+        }
+
+        val nonTunServers = linkProperties.dnsServers
+            .filter { addr ->
+                !addr.isLoopbackAddress &&
+                    !addr.isAnyLocalAddress &&
+                    !addr.address.contentEquals(tunIpv4DnsBytes) &&
+                    !addr.address.contentEquals(tunIpv6DnsBytes)
             }
+            .sortedBy { if (it is Inet4Address) 0 else 1 }
+        if (nonTunServers.isNotEmpty()) {
+            upstreamDnsServers = nonTunServers
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -895,6 +944,76 @@ class MonoliteDnsVpnService : VpnService() {
     companion object {
         private const val CHANNEL_ID = "monolite_website_blocker_v1"
         private const val NOTIFICATION_ID = 4208
+        private const val SHIELD_ALERT_CHANNEL_ID = "monolite_website_shield_alert_v1"
+        private const val SHIELD_ALERT_NOTIFICATION_ID = 4209
+        internal const val DNS_CORE_THREADS = 4
+        internal const val DNS_MAX_THREADS = 8
+        internal const val DNS_QUEUE_CAPACITY = 64
+        internal const val MAX_TCP_SESSIONS = 256
+        internal const val TCP_SESSION_IDLE_TIMEOUT_MS = 10_000L
+
+        internal fun <K> evictStaleTcpSessionsFromMap(
+            sessions: MutableMap<K, TcpDnsSession>,
+            nowElapsedMs: Long,
+            idleTimeoutMs: Long = TCP_SESSION_IDLE_TIMEOUT_MS,
+            maxSessions: Int = MAX_TCP_SESSIONS
+        ): Int {
+            var removed = 0
+            val iterator = sessions.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (nowElapsedMs - entry.value.lastTouchedElapsedMs > idleTimeoutMs) {
+                    iterator.remove()
+                    removed++
+                }
+            }
+            if (sessions.size > maxSessions) {
+                val excess = sessions.size - maxSessions
+                val oldestKeys = sessions.entries
+                    .sortedBy { it.value.lastTouchedElapsedMs }
+                    .take(excess)
+                    .map { it.key }
+                oldestKeys.forEach { key ->
+                    if (sessions.remove(key) != null) removed++
+                }
+            }
+            return removed
+        }
+
+        internal fun createBoundedDnsExecutor(): ThreadPoolExecutor {
+            val counter = AtomicInteger(1)
+            return ThreadPoolExecutor(
+                DNS_CORE_THREADS,
+                DNS_MAX_THREADS,
+                30L,
+                TimeUnit.SECONDS,
+                LinkedBlockingQueue(DNS_QUEUE_CAPACITY),
+                { r -> Thread(r, "monolite-dns-worker-${counter.getAndIncrement()}").apply { isDaemon = true } },
+                ThreadPoolExecutor.DiscardOldestPolicy()
+            )
+        }
+
+        @Suppress("DEPRECATION")
+        private fun findUnderlyingNonVpnNetwork(cm: ConnectivityManager): Network? {
+            val active = cm.activeNetwork
+            if (active != null) {
+                val activeCaps = cm.getNetworkCapabilities(active)
+                if (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) {
+                    return active
+                }
+            }
+            val candidates = runCatching { cm.allNetworks }.getOrDefault(emptyArray())
+            return candidates.firstOrNull { net ->
+                val caps = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            } ?: candidates.firstOrNull { net ->
+                val caps = cm.getNetworkCapabilities(net) ?: return@firstOrNull false
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }
+        }
 
         private const val TUN_IPV4_CLIENT = "10.111.222.1"
         private const val TUN_IPV4_DNS = "10.111.222.2"
@@ -929,14 +1048,30 @@ class MonoliteDnsVpnService : VpnService() {
         fun refreshPrivateDnsObservation(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            val active = cm.activeNetwork ?: return
-            val lp = cm.getLinkProperties(active) ?: return
+            // M5: Observe Private DNS strictly from the underlying non-VPN network.
+            val underlying = findUnderlyingNonVpnNetwork(cm) ?: return
+            val lp = cm.getLinkProperties(underlying) ?: return
             _status.update {
                 it.copy(
                     isPrivateDnsActive = lp.isPrivateDnsActive,
                     privateDnsServerName = lp.privateDnsServerName
                 )
             }
+        }
+
+        private fun ensureShieldAlertChannel(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (nm.getNotificationChannel(SHIELD_ALERT_CHANNEL_ID) != null) return
+            val channel = NotificationChannel(
+                SHIELD_ALERT_CHANNEL_ID,
+                "Blocked Website Alerts",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "High-priority alerts when a blocked website is accessed while locked."
+                setShowBadge(false)
+            }
+            nm.createNotificationChannel(channel)
         }
 
         fun start(context: Context) {

@@ -478,8 +478,10 @@ fun HabitDetailScreen(
                                             HabitOccurrenceStatus.PAUSED -> "PAUS"
                                             else -> "REST"
                                         },
-                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.5.sp),
-                                        color = if (cell.status == HabitOccurrenceStatus.COMPLETED) ObsidianVoid else MutedAsh
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = if (cell.status == HabitOccurrenceStatus.COMPLETED) ObsidianVoid else MutedAsh,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }

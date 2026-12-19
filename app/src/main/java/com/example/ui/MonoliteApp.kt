@@ -181,6 +181,19 @@ fun MonoliteApp(
         MonoliteRoutes.STREAK
     )
 
+    val safeNavigate: (String) -> Unit = { route ->
+        if (navController.currentBackStackEntry?.lifecycle?.currentState == Lifecycle.State.RESUMED) {
+            navController.navigate(route)
+        }
+    }
+
+    val safePopBackStack: () -> Unit = {
+        val currentState = navController.currentBackStackEntry?.lifecycle?.currentState
+        if (currentState == Lifecycle.State.RESUMED && navController.previousBackStackEntry != null) {
+            navController.popBackStack()
+        }
+    }
+
     val navigateToTab: (String) -> Unit = { route ->
         if (currentRoute != route) {
             navController.navigate(route) {
@@ -253,7 +266,7 @@ fun MonoliteApp(
                         RoutinesScreen(
                             uiState = uiState,
                             onOpenRoutine = { id ->
-                                navController.navigate(MonoliteRoutes.routineDetail(id))
+                                safeNavigate(MonoliteRoutes.routineDetail(id))
                             },
                             onCreateRoutineClick = { showCreateRoutineDialog = true },
                             onOpenBottle = {
@@ -284,7 +297,7 @@ fun MonoliteApp(
                         HabitsScreen(
                             uiState = uiState,
                             onOpenHabitDetail = { habitId ->
-                                navController.navigate(MonoliteRoutes.habitDetail(habitId))
+                                safeNavigate(MonoliteRoutes.habitDetail(habitId))
                             },
                             onCreateHabit = { title, desc, type, expected, unit, maxXp, schedType, mask, interval, startKey, endKey ->
                                 viewModel.createHabit(
@@ -332,7 +345,7 @@ fun MonoliteApp(
                             progressEntries = progressEntries,
                             timeSessions = timeSessions,
                             todayDateKey = uiState.todayDateKey,
-                            onBack = { navController.popBackStack() },
+                            onBack = safePopBackStack,
                             onUpdateForwardOnly = { existing, title, desc, expected, unit, maxXp, schedType, mask, interval, startKey, endKey ->
                                 viewModel.updateHabitForwardOnly(
                                     existing = existing,
@@ -434,7 +447,7 @@ fun MonoliteApp(
                         val routineProgress = uiState.routines.find { it.routine.id == routineId }
                         RoutineDetailScreen(
                             routineProgress = routineProgress,
-                            onBack = { navController.popBackStack() },
+                            onBack = safePopBackStack,
                             onUploadPhoto = { id, uri -> viewModel.uploadRoutinePhoto(id, uri) },
                             onRemovePhoto = { routine -> viewModel.removeRoutinePhoto(routine) },
                             onUpdateRoutine = { routine, title, subtitle -> viewModel.updateRoutine(routine, title, subtitle) },
@@ -478,7 +491,7 @@ fun MonoliteApp(
             onConfirm = { title, subtitle, artKey ->
                 showCreateRoutineDialog = false
                 viewModel.createRoutine(title, subtitle, artKey) { newId ->
-                    navController.navigate(MonoliteRoutes.routineDetail(newId))
+                    safeNavigate(MonoliteRoutes.routineDetail(newId))
                 }
             }
         )
@@ -567,7 +580,7 @@ private fun MonoliteNavigationRail(
 }
 
 @Composable
-private fun MonoliteMainBottomBar(
+internal fun MonoliteMainBottomBar(
     currentRoute: String,
     onNavigate: (String) -> Unit
 ) {
@@ -585,7 +598,7 @@ private fun MonoliteMainBottomBar(
             .padding(horizontal = 6.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
-        val fitAllWithoutScroll = maxWidth >= 336.dp && fontScale <= 1.25f
+        val fitAllWithoutScroll = maxWidth >= 368.dp && fontScale <= 1.15f
         if (fitAllWithoutScroll) {
             Row(
                 modifier = Modifier
@@ -668,7 +681,7 @@ private fun BottomNavTabItem(
         Spacer(modifier = Modifier.height(2.dp))
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge.copy(fontSize = 8.5.sp),
+            style = MaterialTheme.typography.labelLarge.copy(fontSize = 10.sp),
             color = if (selected) ObsidianVoid else SilverText,
             maxLines = 1,
             softWrap = false,
