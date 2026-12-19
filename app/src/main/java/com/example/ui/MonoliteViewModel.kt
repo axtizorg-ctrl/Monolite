@@ -13,6 +13,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.blocker.MonoliteBlockerService
 import com.example.blocker.MonoliteDnsVpnService
 import com.example.blocker.VpnBlockerStatus
+import com.example.data.AlarmSoundMode
+import com.example.data.AlarmSoundPreference
 import com.example.data.BlockedAppEntity
 import com.example.data.BlockedDomainEntity
 import com.example.data.CycleResetHelper
@@ -47,6 +49,8 @@ import com.example.data.PomodoroPresetEntity
 import com.example.data.PomodoroSessionEntity
 import com.example.data.PomodoroTimerStore
 import com.example.data.RoutineEntity
+import com.example.data.RoutineFolderEntity
+import com.example.data.RoutineScheduleHelper
 import com.example.data.ScreenAllowanceSnapshot
 import com.example.data.ScreenAllowanceStore
 import com.example.data.ScreenExchangeMode
@@ -119,8 +123,21 @@ data class RoutineProgress(
     val completionFraction: Float,
     val completionPercent: Int,
     val completionPercentFormatted: String,
-    val completedCount: Int
+    val completedCount: Int,
+    val folderName: String? = null,
+    val scheduleSummary: String = "Every day",
+    val isScheduledToday: Boolean = true
 )
+
+data class RoutineFolderGroupUi(
+    val folder: RoutineFolderEntity?, // null represents Unscheduled / Ungrouped routines
+    val routines: List<RoutineProgress>,
+    val isScheduledToday: Boolean = true,
+    val scheduleSummary: String = "Every day"
+) {
+    val groupKey: String
+        get() = folder?.id?.let { "folder_$it" } ?: "ungrouped"
+}
 
 data class XpBottleState(
     val earnedXpToday: Int,
@@ -245,7 +262,13 @@ data class FocusBlockerUiState(
     val isAccessibilityEnabled: Boolean = false,
     val isLoadingApps: Boolean = true,
     val whiteNoise: WhiteNoiseUiState = WhiteNoiseUiState(),
-    val oemGuidance: OemCompatibilityGuidance = OemCompatibilityGuidance()
+    val oemGuidance: OemCompatibilityGuidance = OemCompatibilityGuidance(),
+    val isStartingVpn: Boolean = false,
+    val alarmSound: AlarmSoundPreference = AlarmSoundPreference(),
+    val isAlarmRinging: Boolean = false,
+    val isAlarmPreviewPlaying: Boolean = false,
+    val canUseFullScreenAlarm: Boolean = true,
+    val canScheduleExactAlarms: Boolean = true
 )
 
 data class XpPulseEvent(
@@ -259,15 +282,18 @@ data class MoneyUiState(
     val currencySymbol: String = "$",
     val allocations: List<MoneyAllocationEntity> = emptyList()
 ) {
+    val safeTotalDecimal: BigDecimal
+        get() = com.example.data.MoneyMath.toSafeDecimal(totalAmount)
     val allocatedTotalDecimal: BigDecimal
         get() = allocations.fold(BigDecimal.ZERO) { acc, item ->
-            acc.add(BigDecimal.valueOf(item.amount))
+            acc.add(com.example.data.MoneyMath.toSafeDecimal(item.amount))
         }.stripTrailingZeros()
     val allocatedTotal: Double get() = allocatedTotalDecimal.toDouble()
     val remainingAmountDecimal: BigDecimal
-        get() = BigDecimal.valueOf(totalAmount).subtract(allocatedTotalDecimal).stripTrailingZeros()
+        get() = safeTotalDecimal.subtract(allocatedTotalDecimal).stripTrailingZeros()
     val remainingAmount: Double get() = remainingAmountDecimal.toDouble()
-    val isOverAllocated: Boolean get() = totalAmount > 0.0 && allocatedTotalDecimal > BigDecimal.valueOf(totalAmount)
+    val isOverAllocated: Boolean
+        get() = safeTotalDecimal > BigDecimal.ZERO && allocatedTotalDecimal > safeTotalDecimal
 }
 
 data class GoalsUiState(
@@ -281,6 +307,9 @@ data class GoalsUiState(
 
 data class MonoliteUiState(
     val isLoading: Boolean = true,
+    val routineFolders: List<RoutineFolderEntity> = emptyList(),
+    val todayRoutineGroups: List<RoutineFolderGroupUi> = emptyList(),
+    val allRoutineGroups: List<RoutineFolderGroupUi> = emptyList(),
     val routines: List<RoutineProgress> = emptyList(),
     val normalTasks: List<TaskEntity> = emptyList(),
     val normalTasksEarnedXp: Int = 0,
@@ -329,7 +358,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     private val allowanceStore = ScreenAllowanceStore.getInstance(application)
     private val timerStore = PomodoroTimerStore.getInstance(application)
     private val habitTimerStore = HabitTimerStore.getInstance(application)
-    private val whiteNoisePlayer = WhiteNoisePlayer(application)
+    private val whiteNoisePlayer = WhiteNoisePlayer.getInstance(application)
     internal var clock: MonoliteClock = SystemMonoliteClock
 
     private val _xpPulse = MutableStateFlow<XpPulseEvent?>(null)
@@ -348,6 +377,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     private val initialA11yEnabled = MonoliteBlockerService.isAccessibilityServiceEnabled(application)
     private val _isAccessibilityEnabled = MutableStateFlow(initialA11yEnabled)
     private val _isVpnPermissionGranted = MutableStateFlow(MonoliteDnsVpnService.isVpnConsentGranted(application))
+    private val _canUseFullScreenAlarm = MutableStateFlow(PomodoroAlertNotifier.canUseFullScreenIntentCompat(application))
+    private val _canScheduleExactAlarms = MutableStateFlow(PomodoroAlertNotifier.canScheduleExactAlarmsCompat(application))
     private val _oemGuidance = MutableStateFlow(
         OemCompatibilityHelper.buildGuidance(application, initialA11yEnabled)
     )
@@ -356,14 +387,16 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     private var timerJob: Job? = null
     private var habitTimerJob: Job? = null
     private var vpnStartTimeoutJob: Job? = null
+    @Volatile
+    private var isUiActive: Boolean = true
     private val habitRolloverFlushMutex = Mutex()
     private val habitTimerMutex = Mutex()
     private val habitTimerOpToken = AtomicLong(0L)
     private val isManualCompleteInFlight = AtomicBoolean(false)
     private val awaitingVpnStartConfirmation = MutableStateFlow(false)
-    private val _currentDayKey = MutableStateFlow(CycleResetHelper.currentDayKey())
-    private val _currentWeekKey = MutableStateFlow(CycleResetHelper.currentWeekKey())
-    private val _currentMonthKey = MutableStateFlow(CycleResetHelper.currentMonthKey())
+    private val _currentDayKey = MutableStateFlow(CycleResetHelper.currentDayKey(clock.nowMillis()))
+    private val _currentWeekKey = MutableStateFlow(CycleResetHelper.currentWeekKey(clock.nowMillis()))
+    private val _currentMonthKey = MutableStateFlow(CycleResetHelper.currentMonthKey(clock.nowMillis()))
 
     private val dateKeysFlow = combine(
         _currentDayKey,
@@ -382,14 +415,21 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
-    private val baseDataFlow = combine(
+    private val routineCoreFlow = combine(
+        repository.routineFolders,
         repository.routines,
-        repository.allTasks,
+        repository.allTasks
+    ) { folders, routines, allTasks ->
+        Triple(folders, routines, allTasks)
+    }
+
+    private val baseDataFlow = combine(
+        routineCoreFlow,
         repository.dailyEvaluations,
         weeklyPairFlow,
         repository.allWeeklyRecords
-    ) { routines, allTasks, evaluations, (weeklyRecords, missedTasks), allHistoricalRecords ->
-        BaseSnapshot(routines, allTasks, evaluations, weeklyRecords, missedTasks, allHistoricalRecords)
+    ) { (folders, routines, allTasks), evaluations, (weeklyRecords, missedTasks), allHistoricalRecords ->
+        BaseSnapshot(folders, routines, allTasks, evaluations, weeklyRecords, missedTasks, allHistoricalRecords)
     }
 
     private val moneyGoalsFlow = combine(
@@ -405,9 +445,10 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     private val websiteBlockerFlow = combine(
         repository.blockedDomains,
         MonoliteDnsVpnService.status,
-        _isVpnPermissionGranted
-    ) { domains, vpnStatus, vpnGranted ->
-        WebsiteBlockerSnapshot(domains, vpnStatus, vpnGranted)
+        _isVpnPermissionGranted,
+        awaitingVpnStartConfirmation
+    ) { domains, vpnStatus, vpnGranted, startingVpn ->
+        WebsiteBlockerSnapshot(domains, vpnStatus, vpnGranted, startingVpn)
     }
 
     private val habitsDataFlow = combine(
@@ -417,6 +458,16 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         _habitTimerState
     ) { habits, occurrences, pauseIntervals, timerSnap ->
         HabitsRawSnapshot(habits, occurrences, pauseIntervals, timerSnap)
+    }
+
+    private val alarmSettingsFlow = combine(
+        PomodoroAlertNotifier.soundPreference,
+        PomodoroAlertNotifier.isAlarmRinging,
+        PomodoroAlertNotifier.isPreviewPlaying,
+        _canUseFullScreenAlarm,
+        _canScheduleExactAlarms
+    ) { pref, ringing, previewing, fullScreenAllowed, exactAllowed ->
+        AlarmStatusSnapshot(pref, ringing, previewing, fullScreenAllowed, exactAllowed)
     }
 
     private val focusDataFlow = combine(
@@ -430,7 +481,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         _isLoadingApps,
         whiteNoisePlayer.state,
         _oemGuidance,
-        websiteBlockerFlow
+        websiteBlockerFlow,
+        alarmSettingsFlow
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val pom = values[0] as PomodoroUiState
@@ -448,6 +500,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         val whiteNoise = values[8] as WhiteNoiseUiState
         val guidance = values[9] as OemCompatibilityGuidance
         val webBlocker = values[10] as WebsiteBlockerSnapshot
+        val alarmStatus = values[11] as AlarmStatusSnapshot
 
         val blockedSet = blocked.map { it.packageName }.toSet()
         val mergedApps = rawApps.map { it.copy(isBlocked = blockedSet.contains(it.packageName)) }
@@ -466,7 +519,13 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
             isAccessibilityEnabled = a11yEnabled,
             isLoadingApps = loadingApps,
             whiteNoise = whiteNoise,
-            oemGuidance = guidance
+            oemGuidance = guidance,
+            isStartingVpn = webBlocker.isStartingVpn,
+            alarmSound = alarmStatus.soundPref,
+            isAlarmRinging = alarmStatus.isAlarmRinging,
+            isAlarmPreviewPlaying = alarmStatus.isPreviewPlaying,
+            canUseFullScreenAlarm = alarmStatus.canUseFullScreenAlarm,
+            canScheduleExactAlarms = alarmStatus.canScheduleExactAlarms
         )
     }
 
@@ -477,12 +536,15 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         habitsDataFlow,
         dateKeysFlow
     ) { base, focusState, moneyGoals, habitsRaw, (todayDateKey, currentWeek, currentMonth) ->
+        val folders = base.routineFolders
+        val foldersById = folders.associateBy { it.id }
         val routines = base.routines
         val allTasks = base.allTasks
         val evaluations = base.dailyEvaluations
         val weeklyRecords = base.weeklyRecords
         val missedTasks = base.missedTasks
         val tasksByRoutine = allTasks.groupBy { it.routineId }
+        val todayIndex = CycleResetHelper.dayOfWeekIndexForDateKey(todayDateKey)
 
         val routineProgressList = routines.map { routine ->
             val rTasks = tasksByRoutine[routine.id].orEmpty()
@@ -490,6 +552,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
             val earnedXp = rTasks.filter { it.isCompleted }.sumOf { it.xp }
             val percentSum = RingPortionCalculator.completedPercentSum(rTasks)
             val fraction = (percentSum / 100f).coerceIn(0f, 1f)
+            val folder = routine.folderId?.let { foldersById[it] }
+            val scheduledToday = RoutineScheduleHelper.isRoutineScheduledOnDay(routine, folder, todayIndex)
             RoutineProgress(
                 routine = routine,
                 tasks = rTasks,
@@ -498,8 +562,67 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                 completionFraction = fraction,
                 completionPercent = percentSum.roundToInt(),
                 completionPercentFormatted = RingPortionCalculator.formatPercentLabel(percentSum),
-                completedCount = rTasks.count { it.isCompleted }
+                completedCount = rTasks.count { it.isCompleted },
+                folderName = folder?.name,
+                scheduleSummary = RoutineScheduleHelper.formatDaysSummary(routine.weekdaysMask),
+                isScheduledToday = scheduledToday
             )
+        }
+
+        val todayRoutineGroups = buildList {
+            val todayUngrouped = routineProgressList.filter { it.routine.folderId == null && it.isScheduledToday }
+            if (todayUngrouped.isNotEmpty()) {
+                add(
+                    RoutineFolderGroupUi(
+                        folder = null,
+                        routines = todayUngrouped,
+                        isScheduledToday = true,
+                        scheduleSummary = "Every day"
+                    )
+                )
+            }
+            folders.forEach { folder ->
+                val folderScheduled = RoutineScheduleHelper.isMaskScheduledOnDay(folder.weekdaysMask, todayIndex)
+                if (folderScheduled) {
+                    val children = routineProgressList.filter { it.routine.folderId == folder.id && it.isScheduledToday }
+                    if (children.isNotEmpty()) {
+                        add(
+                            RoutineFolderGroupUi(
+                                folder = folder,
+                                routines = children,
+                                isScheduledToday = true,
+                                scheduleSummary = RoutineScheduleHelper.formatDaysSummary(folder.weekdaysMask)
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        val allRoutineGroups = buildList {
+            val allUngrouped = routineProgressList.filter { it.routine.folderId == null || !foldersById.containsKey(it.routine.folderId) }
+            if (allUngrouped.isNotEmpty()) {
+                add(
+                    RoutineFolderGroupUi(
+                        folder = null,
+                        routines = allUngrouped,
+                        isScheduledToday = true,
+                        scheduleSummary = "Every day"
+                    )
+                )
+            }
+            folders.forEach { folder ->
+                val folderScheduled = RoutineScheduleHelper.isMaskScheduledOnDay(folder.weekdaysMask, todayIndex)
+                val children = routineProgressList.filter { it.routine.folderId == folder.id }
+                add(
+                    RoutineFolderGroupUi(
+                        folder = folder,
+                        routines = children,
+                        isScheduledToday = folderScheduled,
+                        scheduleSummary = RoutineScheduleHelper.formatDaysSummary(folder.weekdaysMask)
+                    )
+                )
+            }
         }
 
         val normalTasks = tasksByRoutine[null].orEmpty()
@@ -508,16 +631,20 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         val normalPercentSum = RingPortionCalculator.completedPercentSum(normalTasks)
         val normalFraction = (normalPercentSum / 100f).coerceIn(0f, 1f)
 
-        // XP Bottle strictly reflects Routines + Normal Tasks (Habit XP stays separate)
-        val totalPlannedToday = allTasks.sumOf { it.xp }
-        val earnedToday = allTasks.filter { it.isCompleted }.sumOf { it.xp }
-        val bottlePercentSum = RingPortionCalculator.completedPercentSum(allTasks)
+        // XP Bottle reflects today's scheduled Routines (plus any task completed today) + Normal Tasks
+        val scheduledRoutineIdsToday = routineProgressList
+            .filter { it.isScheduledToday || it.completedCount > 0 }
+            .map { it.routine.id }
+            .toSet()
+        val todayBottleTasks = allTasks.filter { it.routineId == null || scheduledRoutineIdsToday.contains(it.routineId) }
+        val totalPlannedToday = todayBottleTasks.sumOf { it.xp }
+        val earnedToday = todayBottleTasks.filter { it.isCompleted }.sumOf { it.xp }
+        val bottlePercentSum = RingPortionCalculator.completedPercentSum(todayBottleTasks)
         val bottleFraction = (bottlePercentSum / 100f).coerceIn(0f, 1f)
         val bottlePercent = bottlePercentSum.roundToInt()
-        val (rank, verdict) = rankForPercent(bottlePercent, allTasks.isNotEmpty())
+        val (rank, verdict) = rankForPercent(bottlePercent, todayBottleTasks.isNotEmpty())
 
         val dayLabels = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-        val todayIndex = CycleResetHelper.dayOfWeekIndexForDateKey(todayDateKey)
         val recordsByDay = weeklyRecords.associateBy { it.dayOfWeekIndex }
 
         val focusDoneToday = allTasks.count { it.isCompleted }
@@ -654,6 +781,9 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
         MonoliteUiState(
             isLoading = false,
+            routineFolders = folders,
+            todayRoutineGroups = todayRoutineGroups,
+            allRoutineGroups = allRoutineGroups,
             routines = routineProgressList,
             normalTasks = normalTasks,
             normalTasksEarnedXp = normalEarnedXp,
@@ -667,8 +797,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                 totalPlannedXpToday = totalPlannedToday,
                 fillFraction = bottleFraction,
                 completionPercent = bottlePercent,
-                completedTasksCount = allTasks.count { it.isCompleted },
-                totalTasksCount = allTasks.size,
+                completedTasksCount = todayBottleTasks.count { it.isCompleted },
+                totalTasksCount = todayBottleTasks.size,
                 rankTitle = rank,
                 rankVerdict = verdict
             ),
@@ -698,6 +828,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     init {
         PomodoroAlertNotifier.ensureChannel(application)
+        PomodoroAlertNotifier.getSoundPreference(application)
         viewModelScope.launch {
             repository.seedStarterDataIfNeeded()
             repository.ensureDefaultPomodoroPresetsIfNeeded()
@@ -714,17 +845,17 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
             }
         }
         viewModelScope.launch {
-            while (isActive) {
-                delay(30_000L)
-                checkAutoResetIfNeeded()
-            }
-        }
-        viewModelScope.launch {
             MonoliteDnsVpnService.status.collect { status ->
-                if (awaitingVpnStartConfirmation.value && status.isRunning) {
-                    awaitingVpnStartConfirmation.value = false
-                    vpnStartTimeoutJob?.cancel()
-                    _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Website Blocker VPN active")
+                if (awaitingVpnStartConfirmation.value) {
+                    if (status.isRunning) {
+                        awaitingVpnStartConfirmation.value = false
+                        vpnStartTimeoutJob?.cancel()
+                        _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Website Blocker VPN active")
+                    } else if (status.wasRevokedBySystem) {
+                        awaitingVpnStartConfirmation.value = false
+                        vpnStartTimeoutJob?.cancel()
+                        _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Website Blocker VPN consent was revoked")
+                    }
                 }
             }
         }
@@ -758,6 +889,9 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         val a11y = MonoliteBlockerService.isAccessibilityServiceEnabled(app)
         _isAccessibilityEnabled.value = a11y
         _isVpnPermissionGranted.value = MonoliteDnsVpnService.isVpnConsentGranted(app)
+        _canUseFullScreenAlarm.value = PomodoroAlertNotifier.canUseFullScreenIntentCompat(app)
+        _canScheduleExactAlarms.value = PomodoroAlertNotifier.canScheduleExactAlarmsCompat(app)
+        PomodoroAlertNotifier.getSoundPreference(app)
         MonoliteDnsVpnService.refreshPrivateDnsObservation(app)
         _oemGuidance.value = OemCompatibilityHelper.buildGuidance(app, a11y)
         allowanceStore.refreshState()
@@ -765,6 +899,24 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         syncHabitTimerFromStore()
         if (_rawInstalledApps.value.isEmpty()) {
             loadInstalledApps()
+        }
+    }
+
+    /**
+     * Battery optimization: pause 1Hz UI-only timer ticker coroutines when MainActivity leaves foreground
+     * because authoritative countdowns rely on elapsedRealtime timestamps + AlarmManager.setAlarmClock.
+     */
+    fun setUiActive(active: Boolean) {
+        if (isUiActive == active) return
+        isUiActive = active
+        if (!active) {
+            timerJob?.cancel()
+            timerJob = null
+            habitTimerJob?.cancel()
+            habitTimerJob = null
+        } else {
+            syncTimerFromStore()
+            syncHabitTimerFromStore()
         }
     }
 
@@ -798,7 +950,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                 if (snap.uiState.isBreakPhase) {
                     whiteNoisePlayer.stopIfAutoStartedByFocus()
                 }
-                if (timerJob?.isActive != true) {
+                if (isUiActive && timerJob?.isActive != true) {
                     startTickerLoop()
                 }
             } else {
@@ -813,7 +965,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         _habitTimerState.value = snap
         flushPendingHabitRollovers()
         if (snap.isRunning && snap.activeHabitId != null) {
-            if (habitTimerJob?.isActive != true) {
+            if (isUiActive && habitTimerJob?.isActive != true) {
                 startHabitTimerTicker()
             }
         } else {
@@ -822,9 +974,10 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun startHabitTimerTicker() {
+        if (!isUiActive) return
         habitTimerJob?.cancel()
         habitTimerJob = viewModelScope.launch {
-            while (isActive) {
+            while (isActive && isUiActive) {
                 delay(1_000L)
                 val snap = habitTimerStore.readSnapshot()
                 _habitTimerState.value = snap
@@ -993,28 +1146,26 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     fun toggleHabitPaused(habit: HabitEntity) {
         viewModelScope.launch {
-            val nextPaused = !habit.isPaused
-            if (nextPaused && habitTimerStore.readSnapshot().activeHabitId == habit.id) {
+            val updated = repository.toggleHabitPaused(habit.id) ?: return@launch
+            if (updated.isPaused && habitTimerStore.readSnapshot().activeHabitId == updated.id) {
                 stopAndSaveHabitTimerInternal()
             }
-            repository.setHabitPaused(habit, nextPaused)
             _xpPulse.value = XpPulseEvent(
                 xpDelta = 0,
-                label = if (nextPaused) "${habit.title} paused" else "${habit.title} resumed"
+                label = if (updated.isPaused) "${updated.title} paused" else "${updated.title} resumed"
             )
         }
     }
 
     fun toggleHabitArchived(habit: HabitEntity) {
         viewModelScope.launch {
-            val nextArchived = !habit.isArchived
-            if (nextArchived && habitTimerStore.readSnapshot().activeHabitId == habit.id) {
+            val updated = repository.toggleHabitArchived(habit.id) ?: return@launch
+            if (updated.isArchived && habitTimerStore.readSnapshot().activeHabitId == updated.id) {
                 stopAndSaveHabitTimerInternal()
             }
-            repository.setHabitArchived(habit, nextArchived)
             _xpPulse.value = XpPulseEvent(
                 xpDelta = 0,
-                label = if (nextArchived) "${habit.title} archived • History kept" else "${habit.title} restored"
+                label = if (updated.isArchived) "${updated.title} archived • History kept" else "${updated.title} restored"
             )
         }
     }
@@ -1035,7 +1186,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun logHabitQuantityDelta(
         habitId: Long,
         deltaValue: Double,
-        dateKey: String = CycleResetHelper.currentDayKey(),
+        dateKey: String = CycleResetHelper.currentDayKey(clock.nowMillis()),
         note: String = ""
     ) {
         if (abs(deltaValue) < 1e-6) return
@@ -1055,7 +1206,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun setHabitDailyQuantityExact(
         habitId: Long,
         exactValue: Double,
-        dateKey: String = CycleResetHelper.currentDayKey()
+        dateKey: String = CycleResetHelper.currentDayKey(clock.nowMillis())
     ) {
         viewModelScope.launch {
             repository.setHabitDailyQuantityExact(habitId, exactValue, dateKey)
@@ -1140,7 +1291,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun logHabitManualDuration(
         habitId: Long,
         durationSeconds: Long,
-        dateKey: String = CycleResetHelper.currentDayKey()
+        dateKey: String = CycleResetHelper.currentDayKey(clock.nowMillis())
     ) {
         if (durationSeconds <= 0L) return
         viewModelScope.launch {
@@ -1309,9 +1460,10 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun startTickerLoop() {
+        if (!isUiActive) return
         timerJob?.cancel()
         timerJob = viewModelScope.launch {
-            while (isActive) {
+            while (isActive && isUiActive) {
                 delay(1_000L)
                 val snap = timerStore.readSnapshot()
                 if (snap.hasExpiredJustNow) {
@@ -1341,6 +1493,11 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun resetPomodoro() {
+        val snap = timerStore.readSnapshot()
+        if (snap.hasExpiredJustNow) {
+            finishPomodoroInterval()
+            return
+        }
         timerJob?.cancel()
         allowanceStore.setFocusSessionActive(false)
         whiteNoisePlayer.stop()
@@ -1362,7 +1519,6 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         val token = snap.completionToken.ifBlank { timerStore.ensureSessionToken() }
         val focused = snap.uiState.elapsedSeconds
         val uiSnap = snap.uiState
-        timerJob?.cancel()
 
         viewModelScope.launch {
             try {
@@ -1375,6 +1531,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                     completeTask = uiSnap.linkedTaskId != null,
                     completionToken = token
                 )
+                timerJob?.cancel()
                 timerStore.clearTaskAndResetToIdle()
                 allowanceStore.setFocusSessionActive(false)
                 whiteNoisePlayer.stop()
@@ -1392,6 +1549,11 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun skipRestToFocus() {
+        val snap = timerStore.readSnapshot()
+        if (snap.hasExpiredJustNow) {
+            finishPomodoroInterval()
+            return
+        }
         timerJob?.cancel()
         allowanceStore.setFocusSessionActive(false)
         whiteNoisePlayer.stop()
@@ -1400,7 +1562,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     private fun finishPomodoroInterval() {
         timerJob?.cancel()
-        whiteNoisePlayer.stop()
+        whiteNoisePlayer.stopBlocking()
         viewModelScope.launch {
             val result = PomodoroCompletionCoordinator.completeExpiredIfNeeded(getApplication())
             if (result != null) {
@@ -1427,6 +1589,22 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun selectAlarmSoundMode(mode: AlarmSoundMode) {
+        PomodoroAlertNotifier.setSoundMode(getApplication(), mode)
+    }
+
+    fun setCustomAlarmSound(uri: String, title: String?) {
+        PomodoroAlertNotifier.setCustomAlarmSound(getApplication(), uri, title)
+    }
+
+    fun togglePreviewAlarmSound() {
+        PomodoroAlertNotifier.previewAlarmSound(getApplication())
+    }
+
+    fun acceptActiveAlarm() {
+        PomodoroAlertNotifier.acceptAndStopAlarm(getApplication())
+    }
+
     fun toggleWhiteNoiseManual() {
         whiteNoisePlayer.toggleManual()
     }
@@ -1444,7 +1622,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
-        whiteNoisePlayer.release()
+        timerJob?.cancel()
+        habitTimerJob?.cancel()
         super.onCleared()
     }
 
@@ -1506,20 +1685,83 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         return if (mins >= 1L) "${mins}m" else "${seconds}s"
     }
 
-    // --- Routines & Tasks ---
+    // --- Routines & Folders ---
 
-    fun createRoutine(title: String, subtitle: String, artKey: String = "mountain", onCreated: (Long) -> Unit = {}) {
-        if (title.isBlank()) return
+    fun createRoutineFolder(
+        name: String,
+        weekdaysMask: Int = RoutineScheduleHelper.EVERY_DAY_MASK,
+        onCreated: (Long) -> Unit = {}
+    ) {
+        if (name.isBlank()) return
         viewModelScope.launch {
-            val id = repository.createRoutine(title, subtitle, artKey)
+            val id = repository.createRoutineFolder(name, weekdaysMask)
+            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Folder created: ${name.trim()}")
             onCreated(id)
         }
     }
 
-    fun updateRoutine(routine: RoutineEntity, title: String, subtitle: String) {
+    fun updateRoutineFolder(
+        folder: RoutineFolderEntity,
+        name: String,
+        weekdaysMask: Int
+    ) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            repository.updateRoutineFolder(
+                folder.copy(
+                    name = name.trim(),
+                    weekdaysMask = RoutineScheduleHelper.normalizeMask(weekdaysMask)
+                )
+            )
+            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Folder updated: ${name.trim()}")
+        }
+    }
+
+    fun deleteRoutineFolder(folderId: Long) {
+        viewModelScope.launch {
+            repository.deleteRoutineFolder(folderId)
+            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Folder removed • Routines kept")
+        }
+    }
+
+    fun assignRoutineToFolder(routineId: Long, folderId: Long?) {
+        viewModelScope.launch {
+            repository.assignRoutineToFolder(routineId, folderId)
+        }
+    }
+
+    fun createRoutine(
+        title: String,
+        subtitle: String,
+        artKey: String = "mountain",
+        folderId: Long? = null,
+        weekdaysMask: Int = RoutineScheduleHelper.EVERY_DAY_MASK,
+        onCreated: (Long) -> Unit = {}
+    ) {
         if (title.isBlank()) return
         viewModelScope.launch {
-            repository.updateRoutine(routine.copy(title = title.trim(), subtitle = subtitle.trim()))
+            val id = repository.createRoutine(title, subtitle, artKey, folderId, weekdaysMask)
+            onCreated(id)
+        }
+    }
+
+    fun updateRoutine(
+        routine: RoutineEntity,
+        title: String,
+        subtitle: String,
+        folderId: Long? = routine.folderId,
+        weekdaysMask: Int = routine.weekdaysMask
+    ) {
+        if (title.isBlank()) return
+        viewModelScope.launch {
+            repository.updateRoutine(
+                routine.copy(
+                    title = title.trim(),
+                    subtitle = subtitle.trim(),
+                    folderId = folderId,
+                    weekdaysMask = RoutineScheduleHelper.normalizeMask(weekdaysMask)
+                )
+            )
         }
     }
 
@@ -1573,9 +1815,9 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     fun toggleTask(task: TaskEntity) {
         viewModelScope.launch {
-            repository.toggleTask(task)
-            if (!task.isCompleted) {
-                _xpPulse.value = XpPulseEvent(xpDelta = task.xp, label = "+${task.xp} XP poured")
+            val updated = repository.toggleTask(task)
+            if (updated?.isCompleted == true) {
+                _xpPulse.value = XpPulseEvent(xpDelta = updated.xp, label = "+${updated.xp} XP poured")
             }
         }
     }
@@ -1591,20 +1833,9 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun evaluateDay(note: String, resetCheckboxesAfter: Boolean) {
-        val current = uiState.value
         viewModelScope.launch {
-            repository.evaluateDayAndOptionallyReset(
-                evaluation = DailyEvaluationEntity(
-                    dateKey = current.todayDateKey,
-                    earnedXp = current.bottle.earnedXpToday,
-                    totalPlannedXp = current.bottle.totalPlannedXpToday,
-                    completionPercent = current.bottle.completionPercent,
-                    completedTasksCount = current.bottle.completedTasksCount,
-                    totalTasksCount = current.bottle.totalTasksCount,
-                    rankTitle = current.bottle.rankTitle,
-                    note = note.trim(),
-                    evaluatedAt = clock.nowMillis()
-                ),
+            repository.evaluateCurrentDayAuthoritative(
+                note = note,
                 resetCheckboxesAfter = resetCheckboxesAfter
             )
         }
@@ -1625,23 +1856,27 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     // --- Money Management Actions ---
 
     fun saveMoneyBudget(totalAmount: Double, currencySymbol: String) {
+        if (!totalAmount.isFinite() || totalAmount < 0.0) return
+        val safeTotal = com.example.data.MoneyMath.sanitizeAmount(totalAmount)
         viewModelScope.launch {
-            repository.saveMoneyBudget(totalAmount, currencySymbol)
+            repository.saveMoneyBudget(safeTotal, currencySymbol)
             _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Total money updated")
         }
     }
 
     fun addMoneyAllocation(category: String, amount: Double, note: String) {
-        if (category.isBlank() || amount <= 0.0) return
+        val safeAmount = com.example.data.MoneyMath.sanitizeAmount(amount)
+        if (category.isBlank() || safeAmount <= 0.0) return
         viewModelScope.launch {
-            repository.addMoneyAllocation(category, amount, note)
+            repository.addMoneyAllocation(category, safeAmount, note)
         }
     }
 
     fun updateMoneyAllocation(allocation: MoneyAllocationEntity, category: String, amount: Double, note: String) {
-        if (category.isBlank() || amount <= 0.0) return
+        val safeAmount = com.example.data.MoneyMath.sanitizeAmount(amount)
+        if (category.isBlank() || safeAmount <= 0.0) return
         viewModelScope.launch {
-            repository.updateMoneyAllocation(allocation, category, amount, note)
+            repository.updateMoneyAllocation(allocation, category, safeAmount, note)
         }
     }
 
@@ -1729,6 +1964,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 }
 
 private data class BaseSnapshot(
+    val routineFolders: List<RoutineFolderEntity>,
     val routines: List<RoutineEntity>,
     val allTasks: List<TaskEntity>,
     val dailyEvaluations: List<DailyEvaluationEntity>,
@@ -1748,7 +1984,8 @@ private data class MoneyGoalsSnapshot(
 private data class WebsiteBlockerSnapshot(
     val domains: List<BlockedDomainEntity>,
     val vpnStatus: VpnBlockerStatus,
-    val isVpnPermissionGranted: Boolean
+    val isVpnPermissionGranted: Boolean,
+    val isStartingVpn: Boolean = false
 )
 
 private data class HabitsRawSnapshot(
@@ -1756,4 +1993,12 @@ private data class HabitsRawSnapshot(
     val allOccurrences: List<HabitOccurrenceEntity>,
     val allPauseIntervals: List<HabitPauseIntervalEntity>,
     val timerSnap: HabitTimerSnapshot
+)
+
+private data class AlarmStatusSnapshot(
+    val soundPref: AlarmSoundPreference,
+    val isAlarmRinging: Boolean,
+    val isPreviewPlaying: Boolean,
+    val canUseFullScreenAlarm: Boolean,
+    val canScheduleExactAlarms: Boolean
 )

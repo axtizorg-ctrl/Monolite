@@ -53,6 +53,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -62,6 +63,7 @@ import com.example.data.ScreenAllowanceStore
 import com.example.ui.components.MonolitePillButton
 import com.example.ui.components.ObsidianAtmosphere
 import com.example.ui.components.formatCompactDuration
+import com.example.ui.screens.computeSpendSliderSeconds
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.MonoliteTheme
 import com.example.ui.theme.MutedAsh
@@ -232,7 +234,7 @@ class BlockShieldActivity : ComponentActivity() {
 
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         quickOptionsSecs.forEach { optionSecs ->
                                             val sel = selectedSpendSecs == optionSecs
@@ -249,7 +251,7 @@ class BlockShieldActivity : ComponentActivity() {
                                             }
                                             Box(
                                                 modifier = Modifier
-                                                    .weight(1f)
+                                                    .weight(if (isAll && hasRemainderSeconds) 1.35f else 1f)
                                                     .heightIn(min = 48.dp)
                                                     .testTag(chipTag)
                                                     .clip(RoundedCornerShape(12.dp))
@@ -267,20 +269,24 @@ class BlockShieldActivity : ComponentActivity() {
                                                     text = chipLabel,
                                                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
                                                     color = if (sel) ObsidianVoid else PureLumen,
-                                                    maxLines = 1
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                             }
                                         }
                                     }
 
                                     if (bankedMins > 1) {
-                                        val sliderMinutes = (selectedSpendSecs / 60L).toInt().coerceIn(1, bankedMins)
+                                        val sliderValueSeconds = selectedSpendSecs.coerceIn(60L, bankedSeconds)
+                                        val sliderSteps = if (bankedMins in 2..120 && !hasRemainderSeconds) bankedMins - 2 else 0
                                         Slider(
-                                            value = sliderMinutes.toFloat(),
-                                            onValueChange = {
-                                                selectedSpendSecs = (it.roundToInt().coerceIn(1, bankedMins)) * 60L
+                                            value = sliderValueSeconds.toFloat(),
+                                            onValueChange = { raw ->
+                                                selectedSpendSecs = computeSpendSliderSeconds(raw, bankedSeconds)
                                             },
-                                            valueRange = 1f..bankedMins.toFloat(),
+                                            valueRange = 60f..bankedSeconds.toFloat(),
+                                            steps = sliderSteps,
                                             colors = SliderDefaults.colors(
                                                 thumbColor = PureLumen,
                                                 activeTrackColor = PureLumen,

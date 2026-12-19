@@ -39,16 +39,18 @@ object DomainMatcher {
         if (schemeIdx >= 0) {
             cleaned = cleaned.substring(schemeIdx + 3)
         }
-        // Strip leading slashes or userinfo@
+        // Strip leading slashes first
         cleaned = cleaned.trimStart('/')
-        val atIdx = cleaned.indexOf('@')
-        if (atIdx >= 0) {
-            cleaned = cleaned.substring(atIdx + 1)
-        }
-        // Strip path, query, fragment
+        // Strip path, query, fragment BEFORE checking '@' so URLs like youtube.com/@handle
+        // or reddit.com/r/sub?ref=@evil.com do not treat path/query '@' as userinfo.
         val cutIdx = cleaned.indexOfFirst { it == '/' || it == '?' || it == '#' }
         if (cutIdx >= 0) {
             cleaned = cleaned.substring(0, cutIdx)
+        }
+        // Strip optional userinfo@ strictly within the authority segment
+        val atIdx = cleaned.indexOf('@')
+        if (atIdx >= 0) {
+            cleaned = cleaned.substring(atIdx + 1)
         }
         // Strip port
         val colonIdx = cleaned.indexOf(':')

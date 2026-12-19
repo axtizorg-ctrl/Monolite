@@ -49,6 +49,7 @@ import com.example.ui.MonoliteUiState
 import com.example.ui.components.AnimatedXpBottle
 import com.example.ui.components.EvaluateDayDialog
 import com.example.ui.components.MonolitePillButton
+import com.example.ui.components.styledNumbers
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.MutedAsh
 import com.example.ui.theme.ObsidianBorder
@@ -89,7 +90,7 @@ fun BottleScreen(
                 ) {
                     Column {
                         Text(
-                            text = "XP BOTTLE • ${uiState.todayDateKey}",
+                            text = styledNumbers("XP BOTTLE • ${uiState.todayDateKey}"),
                             style = MaterialTheme.typography.labelSmall,
                             color = MutedAsh
                         )
@@ -118,7 +119,7 @@ fun BottleScreen(
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = "Resets 12 AM",
+                            text = styledNumbers("Resets 12 AM"),
                             style = MaterialTheme.typography.labelSmall,
                             color = SilverText
                         )
@@ -213,7 +214,7 @@ fun BottleScreen(
                         color = MutedAsh
                     )
                     Text(
-                        text = "${uiState.dailyEvaluations.size} entries",
+                        text = styledNumbers("${uiState.dailyEvaluations.size} entries"),
                         style = MaterialTheme.typography.labelSmall,
                         color = SilverText
                     )
@@ -387,7 +388,7 @@ private fun DailyEvaluationCard(
         ) {
             Column {
                 Text(
-                    text = entry.dateKey,
+                    text = styledNumbers(entry.dateKey),
                     style = MaterialTheme.typography.labelSmall,
                     color = MutedAsh
                 )
@@ -407,7 +408,7 @@ private fun DailyEvaluationCard(
                         color = PureLumen
                     )
                     Text(
-                        text = "${entry.earnedXp}/${entry.totalPlannedXp} XP",
+                        text = styledNumbers("${entry.earnedXp}/${entry.totalPlannedXp} XP"),
                         style = MaterialTheme.typography.labelSmall,
                         color = SilverText
                     )

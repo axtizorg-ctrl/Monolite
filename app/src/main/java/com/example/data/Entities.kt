@@ -5,13 +5,28 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "routines")
+@Entity(tableName = "routine_folders")
+data class RoutineFolderEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val name: String,
+    val weekdaysMask: Int = 127, // bit 0 = Mon .. bit 6 = Sun; 127 = Every day
+    val isExpandedByDefault: Boolean = true,
+    val sortOrder: Int = 0,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "routines",
+    indices = [Index(value = ["folderId"])]
+)
 data class RoutineEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val folderId: Long? = null,
     val title: String,
     val subtitle: String = "",
     val photoPath: String? = null,
     val defaultArtKey: String = "mountain",
+    val weekdaysMask: Int = 127, // bit 0 = Mon .. bit 6 = Sun; 127 = Every day
     val createdAt: Long = System.currentTimeMillis()
 )
 

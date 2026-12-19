@@ -9,6 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
+        RoutineFolderEntity::class,
         RoutineEntity::class,
         TaskEntity::class,
         DailyEvaluationEntity::class,
@@ -32,7 +33,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AppStateEntryEntity::class,
         CompletedActionLedgerEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = true
 )
 abstract class MonoliteDatabase : RoomDatabase() {
@@ -165,6 +166,17 @@ abstract class MonoliteDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `routine_folders` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `weekdaysMask` INTEGER NOT NULL, `isExpandedByDefault` INTEGER NOT NULL, `sortOrder` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)"
+                )
+                db.execSQL("ALTER TABLE `routines` ADD COLUMN `folderId` INTEGER")
+                db.execSQL("ALTER TABLE `routines` ADD COLUMN `weekdaysMask` INTEGER NOT NULL DEFAULT 127")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_routines_folderId` ON `routines` (`folderId`)")
+            }
+        }
+
         fun getInstance(context: Context): MonoliteDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -179,7 +191,8 @@ abstract class MonoliteDatabase : RoomDatabase() {
                         MIGRATION_7_8,
                         MIGRATION_8_9,
                         MIGRATION_9_10,
-                        MIGRATION_10_11
+                        MIGRATION_10_11,
+                        MIGRATION_11_12
                     )
                     .build()
                     .also { INSTANCE = it }

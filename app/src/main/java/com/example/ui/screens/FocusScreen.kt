@@ -3,8 +3,11 @@ package com.example.ui.screens
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.media.RingtoneManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
+import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,6 +29,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -55,6 +60,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.GraphicEq
@@ -62,6 +68,7 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.LockOpen
+import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
@@ -114,6 +121,8 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.data.AlarmSoundMode
+import com.example.data.AlarmSoundPreference
 import com.example.data.BlockedDomainEntity
 import com.example.data.DomainMatcher
 import com.example.data.OemCompatibilityHelper
@@ -164,6 +173,10 @@ fun FocusScreen(
     onSetWhiteNoiseAutoPlay: (Boolean) -> Unit = {},
     onSetWhiteNoiseVolume: (Float) -> Unit = {},
     onSetWhiteNoiseProfile: (WhiteNoiseProfile) -> Unit = {},
+    onSelectAlarmSoundMode: (AlarmSoundMode) -> Unit = {},
+    onSetCustomAlarmSound: (uri: String, title: String?) -> Unit = { _, _ -> },
+    onTogglePreviewAlarmSound: () -> Unit = {},
+    onAcceptActiveAlarm: () -> Unit = {},
     onToggleBlockedApp: (InstalledAppInfo, Boolean) -> Unit,
     onSetExchangeMode: (ScreenExchangeMode) -> Unit,
     onSetCustomRatio: (focusUnits: Int, appUnits: Int) -> Unit = { _, _ -> },
@@ -211,6 +224,40 @@ fun FocusScreen(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         onVpnConsentResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    val ringtonePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            @Suppress("DEPRECATION")
+            val pickedUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                result.data?.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI, Uri::class.java)
+            } else {
+                result.data?.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+            }
+            if (pickedUri != null) {
+                val title = PomodoroAlertNotifier.resolveRingtoneTitle(context, pickedUri.toString())
+                onSetCustomAlarmSound(pickedUri.toString(), title)
+            } else {
+                onSelectAlarmSoundMode(AlarmSoundMode.BUILTIN_CHIME)
+            }
+        }
+    }
+
+    val audioFilePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            val displayName = resolveDocumentAudioName(context, uri)
+            onSetCustomAlarmSound(uri.toString(), displayName)
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -527,7 +574,46 @@ fun FocusScreen(
                         onToggleWhiteNoise = onToggleWhiteNoise,
                         onSetWhiteNoiseAutoPlay = onSetWhiteNoiseAutoPlay,
                         onSetWhiteNoiseVolume = onSetWhiteNoiseVolume,
-                        onSetWhiteNoiseProfile = onSetWhiteNoiseProfile
+                        onSetWhiteNoiseProfile = onSetWhiteNoiseProfile,
+                        onSelectAlarmSoundMode = onSelectAlarmSoundMode,
+                        onOpenPhoneSoundPicker = {
+                            val existingUri = focusState.alarmSound.customUri?.let {
+                                runCatching { Uri.parse(it) }.getOrNull()
+                            } ?: PomodoroAlertNotifier.resolveAlarmUri(context, focusState.alarmSound)
+                            val pickerIntent = Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALL)
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Choose Pomodoro Alarm Sound")
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false)
+                                if (existingUri != null) {
+                                    putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, existingUri)
+                                }
+                            }
+                            runCatching { ringtonePickerLauncher.launch(pickerIntent) }
+                        },
+                        onPickAudioFile = {
+                            runCatching { audioFilePickerLauncher.launch(arrayOf("audio/*")) }
+                        },
+                        onTogglePreviewAlarmSound = onTogglePreviewAlarmSound,
+                        onAcceptActiveAlarm = onAcceptActiveAlarm,
+                        onOpenFullScreenIntentSettings = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                val intent = Intent(
+                                    Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                    Uri.parse("package:${context.packageName}")
+                                )
+                                runCatching { context.startActivity(intent) }.onFailure { openAppInfoSettings() }
+                            }
+                        },
+                        onOpenExactAlarmSettings = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                val intent = Intent(
+                                    Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                    Uri.parse("package:${context.packageName}")
+                                )
+                                runCatching { context.startActivity(intent) }.onFailure { openAppInfoSettings() }
+                            }
+                        }
                     )
                 } else {
                     AppBlockerTabContent(
@@ -678,13 +764,25 @@ private fun PomodoroTabContent(
     onToggleWhiteNoise: () -> Unit,
     onSetWhiteNoiseAutoPlay: (Boolean) -> Unit,
     onSetWhiteNoiseVolume: (Float) -> Unit,
-    onSetWhiteNoiseProfile: (WhiteNoiseProfile) -> Unit
+    onSetWhiteNoiseProfile: (WhiteNoiseProfile) -> Unit,
+    onSelectAlarmSoundMode: (AlarmSoundMode) -> Unit,
+    onOpenPhoneSoundPicker: () -> Unit,
+    onPickAudioFile: () -> Unit,
+    onTogglePreviewAlarmSound: () -> Unit,
+    onAcceptActiveAlarm: () -> Unit,
+    onOpenFullScreenIntentSettings: () -> Unit,
+    onOpenExactAlarmSettings: () -> Unit
 ) {
     val pom = uiState.focusBlocker.pomodoro
     val presets = uiState.focusBlocker.presets
     val sessions = uiState.focusBlocker.pomodoroSessions
     val whiteNoise = uiState.focusBlocker.whiteNoise
     val allowance = uiState.focusBlocker.allowance
+    val alarmSound = uiState.focusBlocker.alarmSound
+    val isAlarmRinging = uiState.focusBlocker.isAlarmRinging
+    val isAlarmPreviewPlaying = uiState.focusBlocker.isAlarmPreviewPlaying
+    val canUseFullScreenAlarm = uiState.focusBlocker.canUseFullScreenAlarm
+    val canScheduleExactAlarms = uiState.focusBlocker.canScheduleExactAlarms
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -748,6 +846,7 @@ private fun PomodoroTabContent(
         }
         item {
             // Daily Task Link Selector Pill (Strictly Daily Tasks like "Study Science")
+            val canChangeLinkedTask = !pom.isRunning && !pom.isBreakPhase && pom.elapsedSeconds == 0L
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -755,7 +854,7 @@ private fun PomodoroTabContent(
                     .clip(RoundedCornerShape(16.dp))
                     .background(ObsidianCard)
                     .border(1.dp, ObsidianBorder, RoundedCornerShape(16.dp))
-                    .clickable(onClick = onOpenTaskPicker)
+                    .clickable(enabled = canChangeLinkedTask, onClick = onOpenTaskPicker)
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -768,7 +867,7 @@ private fun PomodoroTabContent(
                     Icon(
                         imageVector = Icons.Outlined.Link,
                         contentDescription = "Link daily task",
-                        tint = PureLumen,
+                        tint = if (canChangeLinkedTask) PureLumen else MutedAsh,
                         modifier = Modifier.size(18.dp)
                     )
                     Column {
@@ -780,10 +879,10 @@ private fun PomodoroTabContent(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (pom.linkedTaskSource != null) {
-                                "Recording time for ${pom.linkedTaskSource}"
-                            } else {
-                                "Tap to link a Daily Task (e.g. Study Science)"
+                            text = when {
+                                !canChangeLinkedTask -> "Task locked while timer session is in progress"
+                                pom.linkedTaskSource != null -> "Recording time for ${pom.linkedTaskSource}"
+                                else -> "Tap to link a Daily Task (e.g. Study Science)"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = SilverText,
@@ -793,9 +892,13 @@ private fun PomodoroTabContent(
                     }
                 }
                 Text(
-                    text = if (pom.linkedTaskId != null) "Change" else "Link",
+                    text = when {
+                        !canChangeLinkedTask -> "Locked"
+                        pom.linkedTaskId != null -> "Change"
+                        else -> "Link"
+                    },
                     style = MaterialTheme.typography.labelMedium,
-                    color = PureLumen
+                    color = if (canChangeLinkedTask) PureLumen else MutedAsh
                 )
             }
         }
@@ -1028,6 +1131,23 @@ private fun PomodoroTabContent(
                 onSetAutoPlay = onSetWhiteNoiseAutoPlay,
                 onSetVolume = onSetWhiteNoiseVolume,
                 onSetProfile = onSetWhiteNoiseProfile
+            )
+        }
+
+        item {
+            LockScreenAlarmCard(
+                alarmSound = alarmSound,
+                isAlarmRinging = isAlarmRinging,
+                isPreviewPlaying = isAlarmPreviewPlaying,
+                canUseFullScreenAlarm = canUseFullScreenAlarm,
+                canScheduleExactAlarms = canScheduleExactAlarms,
+                onSelectMode = onSelectAlarmSoundMode,
+                onChoosePhoneSound = onOpenPhoneSoundPicker,
+                onChooseAudioFile = onPickAudioFile,
+                onTogglePreview = onTogglePreviewAlarmSound,
+                onAcceptActiveAlarm = onAcceptActiveAlarm,
+                onOpenFullScreenSettings = onOpenFullScreenIntentSettings,
+                onOpenExactAlarmSettings = onOpenExactAlarmSettings
             )
         }
 
@@ -1448,9 +1568,290 @@ private fun WhiteNoisePlayerCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PomodoroRecordCard(session: PomodoroSessionEntity) {
+private fun LockScreenAlarmCard(
+    alarmSound: AlarmSoundPreference,
+    isAlarmRinging: Boolean,
+    isPreviewPlaying: Boolean,
+    canUseFullScreenAlarm: Boolean,
+    canScheduleExactAlarms: Boolean,
+    onSelectMode: (AlarmSoundMode) -> Unit,
+    onChoosePhoneSound: () -> Unit,
+    onChooseAudioFile: () -> Unit,
+    onTogglePreview: () -> Unit,
+    onAcceptActiveAlarm: () -> Unit,
+    onOpenFullScreenSettings: () -> Unit,
+    onOpenExactAlarmSettings: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("pomodoro_alarm_card")
+            .clip(RoundedCornerShape(18.dp))
+            .background(ObsidianCard)
+            .border(
+                width = 1.dp,
+                color = if (isAlarmRinging || isPreviewPlaying) PureLumen.copy(alpha = 0.55f) else ObsidianBorderSubtle,
+                shape = RoundedCornerShape(18.dp)
+            )
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(if (isAlarmRinging || isPreviewPlaying) PureLumen else ObsidianElevated)
+                        .border(1.dp, ObsidianBorder, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Alarm,
+                        contentDescription = "Lock screen alarm status",
+                        tint = if (isAlarmRinging || isPreviewPlaying) ObsidianVoid else PureLumen,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "LOCK-SCREEN ALARM",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MutedAsh
+                    )
+                    Text(
+                        text = alarmSound.customTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = PureLumen,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("alarm_selected_sound_title")
+                    )
+                    Text(
+                        text = "Stops white/brown noise first before ringing",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SilverText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("alarm_preview_button")
+                    .clip(RoundedCornerShape(50))
+                    .background(if (isPreviewPlaying) PureLumen else ObsidianElevated)
+                    .border(1.dp, PureLumen.copy(alpha = 0.45f), RoundedCornerShape(50))
+                    .clickable(onClick = onTogglePreview)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (isPreviewPlaying) "Stop" else "Test Ring",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isPreviewPlaying) ObsidianVoid else PureLumen
+                )
+            }
+        }
+
+        if (isAlarmRinging) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("alarm_inline_accept_button")
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(PureLumen)
+                    .clickable(onClick = onAcceptActiveAlarm)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Alarm Ringing • Tap to Accept & Stop",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ObsidianVoid
+                )
+            }
+        }
+
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(
+                AlarmSoundMode.PHONE_ALARM to "Phone Alarm",
+                AlarmSoundMode.PHONE_RINGTONE to "Ringtone",
+                AlarmSoundMode.BUILTIN_CHIME to "Monolite Chime"
+            ).forEach { (mode, label) ->
+                val selected = alarmSound.mode == mode
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("alarm_mode_${mode.name.lowercase()}")
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) PureLumen else ObsidianElevated)
+                        .border(
+                            width = 1.dp,
+                            color = if (selected) PureLumen else ObsidianBorder,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        .clickable { onSelectMode(mode) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (selected) ObsidianVoid else PureLumen,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("alarm_choose_phone_sound")
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (alarmSound.mode == AlarmSoundMode.CUSTOM_URI) PureLumen else ObsidianElevated)
+                    .border(
+                        width = 1.dp,
+                        color = if (alarmSound.mode == AlarmSoundMode.CUSTOM_URI) PureLumen else ObsidianBorder,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    .clickable(onClick = onChoosePhoneSound)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.MusicNote,
+                        contentDescription = null,
+                        tint = if (alarmSound.mode == AlarmSoundMode.CUSTOM_URI) ObsidianVoid else PureLumen,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = "Phone Sounds",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (alarmSound.mode == AlarmSoundMode.CUSTOM_URI) ObsidianVoid else PureLumen,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("alarm_pick_audio_file")
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ObsidianElevated)
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(12.dp))
+                    .clickable(onClick = onChooseAudioFile)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "Pick Audio File",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = PureLumen,
+                    maxLines = 1
+                )
+            }
+        }
+
+        if (!canUseFullScreenAlarm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ObsidianElevated)
+                    .border(1.dp, PureLumen.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenFullScreenSettings)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Allow Lock-Screen Full-Screen Alarm",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = PureLumen,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "Grant",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SilverText
+                )
+            }
+        }
+
+        if (!canScheduleExactAlarms && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ObsidianElevated)
+                    .border(1.dp, ObsidianBorder, RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenExactAlarmSettings)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Allow Exact Alarms for zero Doze delay",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SilverText,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "Allow",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = PureLumen
+                )
+            }
+        }
+    }
+}
+
+private fun resolveDocumentAudioName(context: android.content.Context, uri: Uri): String? {
+    return runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) cursor.getString(idx) else null
+            } else null
+        }
+    }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/')
+}
+
+@Composable
+internal fun PomodoroRecordCard(session: PomodoroSessionEntity) {
     val timeFormatter = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
+    val isRestBonus = session.actualFocusedSeconds == 0L && session.unlockSecondsEarned > 0L
+    val tag = when {
+        session.completedTask -> "Daily Task Completed"
+        isRestBonus -> "Rest Discipline Bonus"
+        else -> "Focus Session"
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1470,11 +1871,12 @@ private fun PomodoroRecordCard(session: PomodoroSessionEntity) {
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(2.dp))
-            val tag = if (session.completedTask) "Daily Task Completed" else "Focus Session"
             Text(
                 text = "$tag • ${timeFormatter.format(Date(session.completedAt))}",
                 style = MaterialTheme.typography.labelSmall,
-                color = SilverText
+                color = SilverText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
@@ -1482,7 +1884,11 @@ private fun PomodoroRecordCard(session: PomodoroSessionEntity) {
 
         Column(horizontalAlignment = Alignment.End) {
             Text(
-                text = formatCompactDuration(session.actualFocusedSeconds),
+                text = if (isRestBonus) {
+                    "${formatCompactDuration(session.targetSeconds)} rest"
+                } else {
+                    formatCompactDuration(session.actualFocusedSeconds)
+                },
                 style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
                 color = PureLumen
             )
@@ -1845,11 +2251,15 @@ private fun AppBlockerTabContent(
                                 .clip(RoundedCornerShape(50))
                                 .background(if (vpnStatus.isRunning) ObsidianCard else PureLumen)
                                 .border(1.dp, PureLumen.copy(alpha = 0.45f), RoundedCornerShape(50))
-                                .clickable(onClick = onToggleWebsiteVpn)
+                                .clickable(enabled = !focusState.isStartingVpn, onClick = onToggleWebsiteVpn)
                                 .padding(horizontal = 14.dp, vertical = 10.dp)
                         ) {
                             Text(
-                                text = if (vpnStatus.isRunning) "Pause VPN" else "Enable VPN",
+                                text = when {
+                                    focusState.isStartingVpn && !vpnStatus.isRunning -> "Starting…"
+                                    vpnStatus.isRunning -> "Pause VPN"
+                                    else -> "Enable VPN"
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if (vpnStatus.isRunning) PureLumen else ObsidianVoid
                             )
@@ -2512,9 +2922,9 @@ private fun CustomPomodoroDialog(
     onDismiss: () -> Unit,
     onConfirm: (name: String, focusMinutes: Int, restMinutes: Int) -> Unit
 ) {
-    var name by remember { mutableStateOf("") }
-    var focusText by remember { mutableStateOf(initialFocus.toString()) }
-    var restText by remember { mutableStateOf(initialRest.toString()) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var focusText by rememberSaveable(initialFocus) { mutableStateOf(initialFocus.toString()) }
+    var restText by rememberSaveable(initialRest) { mutableStateOf(initialRest.toString()) }
 
     val rawFocus = focusText.toIntOrNull()
     val rawRest = restText.toIntOrNull()
@@ -2731,7 +3141,7 @@ private fun SpendStackedTimeDialog(
                 if (quickChoicesSecs.isNotEmpty()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         quickChoicesSecs.forEach { optionSecs ->
                             val selected = selectedSecs == optionSecs
@@ -2743,7 +3153,7 @@ private fun SpendStackedTimeDialog(
                             }
                             Box(
                                 modifier = Modifier
-                                    .weight(1f)
+                                    .weight(if (isAll && hasRemainder) 1.35f else 1f)
                                     .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(if (selected) PureLumen else ObsidianCard)
@@ -2760,7 +3170,9 @@ private fun SpendStackedTimeDialog(
                                     text = label,
                                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
                                     color = if (selected) ObsidianVoid else PureLumen,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -2964,8 +3376,10 @@ private fun CustomRatioDialog(
     onDismiss: () -> Unit,
     onConfirm: (focusUnits: Int, appUnits: Int) -> Unit
 ) {
-    var focusText by remember { mutableStateOf(initialFocusUnits.coerceIn(1, 180).toString()) }
-    var appText by remember { mutableStateOf(initialAppUnits.coerceIn(1, initialFocusUnits.coerceAtLeast(1)).toString()) }
+    var focusText by rememberSaveable(initialFocusUnits) { mutableStateOf(initialFocusUnits.coerceIn(1, 180).toString()) }
+    var appText by rememberSaveable(initialAppUnits, initialFocusUnits) {
+        mutableStateOf(initialAppUnits.coerceIn(1, initialFocusUnits.coerceAtLeast(1)).toString())
+    }
 
     val rawFocus = focusText.toIntOrNull()
     val rawApp = appText.toIntOrNull()

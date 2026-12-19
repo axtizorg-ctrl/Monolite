@@ -115,7 +115,14 @@ object DnsPacketCodec {
         )
     }
 
-    fun parseIpTcpDnsPacket(rawPacket: ByteArray, length: Int = rawPacket.size): ParsedTcpPacket? {
+    fun parseIpTcpDnsPacket(rawPacket: ByteArray, length: Int = rawPacket.size): ParsedTcpPacket? =
+        parseIpTcpPacket(rawPacket = rawPacket, length = length, dnsPortOnly = true)
+
+    fun parseIpTcpPacket(
+        rawPacket: ByteArray,
+        length: Int = rawPacket.size,
+        dnsPortOnly: Boolean = false
+    ): ParsedTcpPacket? {
         if (length < 40 || length > rawPacket.size) return null
         val version = (rawPacket[0].toInt() ushr 4) and 0x0F
 
@@ -155,7 +162,7 @@ object DnsPacketCodec {
 
         val srcPort = readUInt16(rawPacket, ipHeaderLen)
         val dstPort = readUInt16(rawPacket, ipHeaderLen + 2)
-        if (dstPort != DEFAULT_DNS_PORT) return null
+        if (dnsPortOnly && dstPort != DEFAULT_DNS_PORT) return null
 
         val seqNumber = readUInt32(rawPacket, ipHeaderLen + 4)
         val ackNumber = readUInt32(rawPacket, ipHeaderLen + 8)
@@ -292,6 +299,41 @@ object DnsPacketCodec {
                 out.array()
             }
         }
+    }
+
+    /**
+     * Synthesizes a compact RFC-compliant TC=1 (Truncated) UDP DNS header + question reply
+     * whenever an upstream DNS response would exceed the TUN MTU, forcing the OS/browser resolver
+     * to retry immediately over TCP port 53 rather than silently dropping oversized packets.
+     */
+    fun buildTruncatedDnsPayload(request: ParsedDnsPacket): ByteArray {
+        val questionSection = request.dnsPayload.copyOfRange(12, request.questionEndOffset)
+        return buildTruncatedDnsPayload(
+            transactionId = request.transactionId,
+            flags = request.flags,
+            questionSection = questionSection
+        )
+    }
+
+    fun buildTruncatedDnsPayload(
+        transactionId: Int,
+        flags: Int,
+        questionSection: ByteArray
+    ): ByteArray {
+        val rdFlag = flags and 0x0100
+        val out = ByteBuffer.allocate(12 + questionSection.size)
+        writeUInt16(out, transactionId)
+        writeUInt16(out, 0x8280 or rdFlag) // QR=1, TC=1 (0x0200), RA=1 (0x0080), RCODE=0
+        writeUInt16(out, 1) // QDCOUNT
+        writeUInt16(out, 0) // ANCOUNT
+        writeUInt16(out, 0) // NSCOUNT
+        writeUInt16(out, 0) // ARCOUNT
+        out.put(questionSection)
+        return out.array()
+    }
+
+    fun readDnsRcode(dnsPayload: ByteArray): Int {
+        return if (dnsPayload.size >= 4) (dnsPayload[3].toInt() and 0x0F) else -1
     }
 
     /**

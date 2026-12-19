@@ -50,6 +50,10 @@ jobs:
           # Use pre-configured GitHub password secrets if present; otherwise generate
           # a strong random alphanumeric password on the runner and mask it from logs.
           USING_SECRET_PASSWORD="false"
+          if [ -z "$EXISTING_STORE_PASSWORD" ] && [ -n "$EXISTING_KEY_PASSWORD" ]; then
+            echo "Error: RELEASE_KEY_PASSWORD is set without RELEASE_STORE_PASSWORD. Set both secrets or leave both unset to auto-generate." >&2
+            exit 1
+          fi
           if [ -n "$EXISTING_STORE_PASSWORD" ]; then
             if [ "${#EXISTING_STORE_PASSWORD}" -lt 6 ]; then
               echo "Error: RELEASE_STORE_PASSWORD must be at least 6 characters long." >&2

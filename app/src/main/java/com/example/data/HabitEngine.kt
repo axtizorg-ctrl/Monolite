@@ -5,6 +5,7 @@ import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.floor
+import kotlin.math.roundToLong
 
 enum class HabitType(val storageValue: String, val displayLabel: String) {
     QUANTITY("QUANTITY", "Quantity"),
@@ -39,7 +40,9 @@ object HabitXpMath {
         expectedValue: Double,
         maxXp: Int
     ): Int {
-        if (actualValue <= 0.0 || expectedValue <= 0.0 || maxXp <= 0) return 0
+        if (!actualValue.isFinite() || !expectedValue.isFinite() ||
+            actualValue <= 0.0 || expectedValue <= 0.0 || maxXp <= 0
+        ) return 0
         val ratio = (actualValue / expectedValue).coerceIn(0.0, 1.0)
         return floor(ratio * maxXp.toDouble()).toInt().coerceIn(0, maxXp)
     }
@@ -48,11 +51,14 @@ object HabitXpMath {
      * Mandatory rule: streak & full completion require 100% of scheduled target.
      */
     fun isTargetCompleted(actualValue: Double, expectedValue: Double): Boolean {
-        return expectedValue > 0.0 && actualValue + 1e-6 >= expectedValue
+        return actualValue.isFinite() && expectedValue.isFinite() &&
+            expectedValue > 0.0 && actualValue + 1e-6 >= expectedValue
     }
 
     fun completionFraction(actualValue: Double, expectedValue: Double): Float {
-        if (expectedValue <= 0.0 || actualValue <= 0.0) return 0f
+        if (!actualValue.isFinite() || !expectedValue.isFinite() ||
+            expectedValue <= 0.0 || actualValue <= 0.0
+        ) return 0f
         return (actualValue / expectedValue).toFloat().coerceIn(0f, 1f)
     }
 }
@@ -103,11 +109,12 @@ object HabitScheduleEngine {
         return fromDayNumber(day + deltaDays)
     }
 
-    fun dateRange(startDateKey: String, endDateKey: String): List<String> {
+    fun dateRange(startDateKey: String, endDateKey: String, maxDays: Long = 3650L): List<String> {
         val start = toDayNumber(startDateKey) ?: return emptyList()
         val end = toDayNumber(endDateKey) ?: return emptyList()
         if (end < start) return emptyList()
-        return (start..end).map { fromDayNumber(it) }
+        val clampedStart = maxOf(start, end - maxDays.coerceAtLeast(1L))
+        return (clampedStart..end).map { fromDayNumber(it) }
     }
 
     fun matchesRuleWithinBounds(habit: HabitEntity, dateKey: String): Boolean {
@@ -232,13 +239,15 @@ object HabitScheduleEngine {
     }
 
     fun formatValueWithUnit(value: Double, habitType: String, unitLabel: String): String {
+        val safeValue = if (value.isFinite() && value >= 0.0) value else 0.0
         return if (habitType == HabitType.TIME.storageValue) {
-            formatDurationBrief(value.toLong().coerceAtLeast(0L))
+            formatDurationBrief(safeValue.roundToLong().coerceAtLeast(0L))
         } else {
-            val formattedNum = if (kotlin.math.abs(value - value.toLong()) < 1e-4) {
-                value.toLong().toString()
+            val nearest = safeValue.roundToLong()
+            val formattedNum = if (kotlin.math.abs(safeValue - nearest) < 1e-4) {
+                nearest.toString()
             } else {
-                String.format(Locale.US, "%.1f", value)
+                String.format(Locale.US, "%.1f", safeValue)
             }
             if (unitLabel.isBlank()) formattedNum else "$formattedNum $unitLabel"
         }

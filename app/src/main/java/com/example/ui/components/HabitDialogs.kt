@@ -30,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,6 +54,7 @@ import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PureLumen
 import com.example.ui.theme.SilverText
+import kotlin.math.roundToLong
 
 @Composable
 private fun habitFieldColors() = OutlinedTextFieldDefaults.colors(
@@ -86,41 +88,43 @@ fun HabitEditorDialog(
     ) -> Unit
 ) {
     val isEditing = existingHabit != null
+    val draftKey = existingHabit?.id ?: -1L
     val initialType = if (existingHabit?.habitType == HabitType.TIME.storageValue) HabitType.TIME else HabitType.QUANTITY
 
-    var title by remember { mutableStateOf(existingHabit?.title ?: "") }
-    var description by remember { mutableStateOf(existingHabit?.description ?: "") }
-    var habitType by remember { mutableStateOf(initialType) }
+    var title by rememberSaveable(draftKey) { mutableStateOf(existingHabit?.title ?: "") }
+    var description by rememberSaveable(draftKey) { mutableStateOf(existingHabit?.description ?: "") }
+    var habitType by rememberSaveable(draftKey) { mutableStateOf(initialType) }
 
     // Quantity target
-    var expectedQtyText by remember {
+    var expectedQtyText by rememberSaveable(draftKey) {
         mutableStateOf(
             if (initialType == HabitType.QUANTITY) {
                 val v = existingHabit?.expectedValue ?: 20.0
-                if (kotlin.math.abs(v - v.toLong()) < 1e-4) v.toLong().toString() else v.toString()
+                val rounded = v.roundToLong()
+                if (kotlin.math.abs(v - rounded) < 1e-4) rounded.toString() else v.toString()
             } else {
                 "20"
             }
         )
     }
-    var unitLabel by remember { mutableStateOf(existingHabit?.unitLabel?.takeIf { it != "sec" } ?: "pages") }
+    var unitLabel by rememberSaveable(draftKey) { mutableStateOf(existingHabit?.unitLabel?.takeIf { it != "sec" } ?: "pages") }
 
     // Time target (hours, minutes & exact seconds -> stored in seconds)
     val initialTotalSec = if (initialType == HabitType.TIME) {
-        (existingHabit?.expectedValue?.toLong() ?: 1800L).coerceAtLeast(1L)
+        (existingHabit?.expectedValue?.roundToLong() ?: 1800L).coerceAtLeast(1L)
     } else {
         1800L
     }
     val initialHrs = initialTotalSec / 3600L
     val initialMins = (initialTotalSec % 3600L) / 60L
     val initialSecs = initialTotalSec % 60L
-    var hoursText by remember { mutableStateOf(initialHrs.toString()) }
-    var minutesText by remember { mutableStateOf(initialMins.toString()) }
-    var secondsText by remember { mutableStateOf(initialSecs.toString()) }
+    var hoursText by rememberSaveable(draftKey) { mutableStateOf(initialHrs.toString()) }
+    var minutesText by rememberSaveable(draftKey) { mutableStateOf(initialMins.toString()) }
+    var secondsText by rememberSaveable(draftKey) { mutableStateOf(initialSecs.toString()) }
     val showSecondsField = isEditing && initialSecs > 0L
 
-    var maxXpText by remember { mutableStateOf((existingHabit?.maxXp ?: 50).toString()) }
-    var scheduleType by remember {
+    var maxXpText by rememberSaveable(draftKey) { mutableStateOf((existingHabit?.maxXp ?: 50).toString()) }
+    var scheduleType by rememberSaveable(draftKey) {
         mutableStateOf(
             when (existingHabit?.scheduleType) {
                 HabitScheduleType.WEEKDAYS.storageValue -> HabitScheduleType.WEEKDAYS
@@ -129,10 +133,14 @@ fun HabitEditorDialog(
             }
         )
     }
-    var weekdaysMask by remember { mutableIntStateOf(existingHabit?.weekdaysMask ?: 127) }
-    var intervalDaysText by remember { mutableStateOf((existingHabit?.intervalDays ?: 2).toString()) }
-    var startDateKey by remember { mutableStateOf(existingHabit?.startDateKey ?: CycleResetHelper.currentDayKey()) }
-    var endDateKey by remember { mutableStateOf(existingHabit?.endDateKey ?: "") }
+    var weekdaysMask by rememberSaveable(draftKey) { mutableIntStateOf(existingHabit?.weekdaysMask ?: 127) }
+    var intervalDaysText by rememberSaveable(draftKey) { mutableStateOf((existingHabit?.intervalDays ?: 2).toString()) }
+    var startDateKey by rememberSaveable(draftKey) {
+        mutableStateOf(
+            existingHabit?.startDateKey ?: CycleResetHelper.currentDayKey(com.example.data.SystemMonoliteClock.nowMillis())
+        )
+    }
+    var endDateKey by rememberSaveable(draftKey) { mutableStateOf(existingHabit?.endDateKey ?: "") }
 
     val parsedExpected: Double? = if (habitType == HabitType.QUANTITY) {
         expectedQtyText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
@@ -543,7 +551,7 @@ fun HabitEditorDialog(
                 enabled = isFormValid,
                 onClick = {
                     val safeInterval = parsedInterval ?: 1
-                    if (isFormValid && parsedExpected != null && parsedMaxXp != null) {
+                    if (isFormValid) {
                         onConfirm(
                             title.trim(),
                             description.trim(),
@@ -580,8 +588,8 @@ fun LogQuantityHabitDialog(
     onAddDelta: (Double) -> Unit,
     onSetExactTotal: (Double) -> Unit
 ) {
-    var inputAmount by remember { mutableStateOf("5") }
-    var replaceMode by remember { mutableStateOf(false) }
+    var inputAmount by rememberSaveable(habitTitle) { mutableStateOf("5") }
+    var replaceMode by rememberSaveable(habitTitle) { mutableStateOf(false) }
     val parsed = inputAmount.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }
     val isValid = parsed != null && (replaceMode || parsed > 0.0)
 
@@ -628,8 +636,9 @@ fun LogQuantityHabitDialog(
                                 .clickable {
                                     replaceMode = isReplace
                                     if (isReplace) {
-                                        inputAmount = if (kotlin.math.abs(currentTotal - currentTotal.toLong()) < 1e-4) {
-                                            currentTotal.toLong().toString()
+                                        val rounded = currentTotal.roundToLong()
+                                        inputAmount = if (kotlin.math.abs(currentTotal - rounded) < 1e-4) {
+                                            rounded.toString()
                                         } else currentTotal.toString()
                                     } else {
                                         inputAmount = "5"
@@ -701,7 +710,7 @@ fun LogQuantityHabitDialog(
                 filled = isValid,
                 enabled = isValid,
                 onClick = {
-                    if (isValid && parsed != null) {
+                    if (isValid) {
                         if (replaceMode) onSetExactTotal(parsed) else onAddDelta(parsed)
                     }
                 },
@@ -725,8 +734,8 @@ fun LogManualDurationDialog(
     onDismiss: () -> Unit,
     onConfirmSeconds: (Long) -> Unit
 ) {
-    var hrsText by remember { mutableStateOf("0") }
-    var minsText by remember { mutableStateOf("15") }
+    var hrsText by rememberSaveable(habitTitle) { mutableStateOf("0") }
+    var minsText by rememberSaveable(habitTitle) { mutableStateOf("15") }
     val hrs = hrsText.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
     val mins = minsText.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
     val totalSeconds = hrs * 3600L + mins * 60L

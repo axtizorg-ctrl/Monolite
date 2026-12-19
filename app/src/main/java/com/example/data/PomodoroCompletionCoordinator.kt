@@ -90,6 +90,9 @@ object PomodoroCompletionCoordinator {
             allowanceStore.setFocusSessionActive(false)
             PomodoroAlarmScheduler.cancel(appContext)
 
+            // Guarantee brown/white noise stops cleanly BEFORE ringing the alarm.
+            WhiteNoisePlayer.getInstance(appContext).stopBlocking()
+
             val chimeDone = if (awaitAlertAudio) CompletableDeferred<Unit>() else null
             PomodoroAlertNotifier.notifyTimerCompleted(
                 context = appContext,
@@ -120,6 +123,7 @@ object PomodoroCompletionCoordinator {
 
 object PomodoroAlarmScheduler {
     private const val REQUEST_CODE_COMPLETION = 4107
+    private const val REQUEST_CODE_SHOW_INFO = 4108
 
     fun schedule(
         context: Context,
@@ -130,10 +134,30 @@ object PomodoroAlarmScheduler {
         val appContext = context.applicationContext
         val alarmManager = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val pendingIntent = buildPendingIntent(appContext) ?: return
-        val triggerAtElapsed = clock.elapsedRealtimeMillis() + (remainingSeconds * 1000L)
+        val durationMs = remainingSeconds * 1000L
+        val triggerAtElapsed = clock.elapsedRealtimeMillis() + durationMs
+        val triggerAtWall = clock.nowMillis() + durationMs
 
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+            if (canExact) {
+                val showIntent = PendingIntent.getActivity(
+                    appContext,
+                    REQUEST_CODE_SHOW_INFO,
+                    Intent(appContext, com.example.MainActivity::class.java).apply {
+                        putExtra(com.example.blocker.BlockShieldActivity.EXTRA_OPEN_FOCUS, true)
+                    },
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    } else {
+                        PendingIntent.FLAG_UPDATE_CURRENT
+                    }
+                )
+                alarmManager.setAlarmClock(
+                    AlarmManager.AlarmClockInfo(triggerAtWall, showIntent),
+                    pendingIntent
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 alarmManager.setAndAllowWhileIdle(
                     AlarmManager.ELAPSED_REALTIME_WAKEUP,
                     triggerAtElapsed,
@@ -184,6 +208,14 @@ class PomodoroCompletionReceiver : BroadcastReceiver() {
         if (intent?.action != ACTION_POMODORO_COMPLETE) return
         val pendingResult = goAsync()
         val appContext = context.applicationContext
+        val wakeLock = runCatching {
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "Monolite:PomodoroAlarm")?.apply {
+                setReferenceCounted(false)
+                acquire(10_000L)
+            }
+        }.getOrNull()
+
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 PomodoroCompletionCoordinator.completeExpiredIfNeeded(
@@ -191,6 +223,9 @@ class PomodoroCompletionReceiver : BroadcastReceiver() {
                     awaitAlertAudio = true
                 )
             } finally {
+                runCatching {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                }
                 pendingResult.finish()
             }
         }

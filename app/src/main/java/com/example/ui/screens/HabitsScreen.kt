@@ -63,6 +63,7 @@ import com.example.ui.components.HabitEditorDialog
 import com.example.ui.components.LogManualDurationDialog
 import com.example.ui.components.LogQuantityHabitDialog
 import com.example.ui.components.formatCompactDuration
+import com.example.ui.components.styledNumbers
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.MutedAsh
 import com.example.ui.theme.ObsidianBorder
@@ -145,7 +146,7 @@ fun HabitsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "DEDICATED HABITS • ${uiState.todayDateKey}",
+                        text = styledNumbers("DEDICATED HABITS • ${uiState.todayDateKey}"),
                         style = MaterialTheme.typography.labelSmall,
                         color = MutedAsh
                     )
@@ -181,17 +182,19 @@ fun HabitsScreen(
                         .testTag("habit_separate_xp_badge")
                 ) {
                     Text(
-                        text = "+${habitsState.todayHabitXpEarned}/${habitsState.todayHabitXpTarget} H-XP",
-                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
+                        text = styledNumbers("+${habitsState.todayHabitXpEarned}/${habitsState.todayHabitXpTarget} H-XP"),
+                        style = MaterialTheme.typography.labelLarge,
                         color = PureLumen,
                         maxLines = 1
                     )
                     Text(
-                        text = if (activeTimerDeltaXp > 0) {
-                            "+$activeTimerDeltaXp live • saved"
-                        } else {
-                            "Separate from Bottle"
-                        },
+                        text = styledNumbers(
+                            if (activeTimerDeltaXp > 0) {
+                                "+$activeTimerDeltaXp live • saved"
+                            } else {
+                                "Separate from Bottle"
+                            }
+                        ),
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                         color = if (activeTimerDeltaXp > 0) SilverText else MutedAsh,
                         maxLines = 1
@@ -219,14 +222,14 @@ fun HabitsScreen(
                         color = MutedAsh
                     )
                     Text(
-                        text = "${habitsState.todayCompletedCount} of ${habitsState.todayScheduledCount} targets hit",
-                        style = MaterialTheme.typography.titleSmall.copy(fontFamily = MonoFontFamily),
+                        text = styledNumbers("${habitsState.todayCompletedCount} of ${habitsState.todayScheduledCount} targets hit"),
+                        style = MaterialTheme.typography.titleSmall,
                         color = PureLumen
                     )
                 }
                 Text(
-                    text = "${habitsState.totalHistoricalHabitXp} total H-XP",
-                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                    text = styledNumbers("${habitsState.totalHistoricalHabitXp} total H-XP"),
+                    style = MaterialTheme.typography.labelMedium,
                     color = SilverText
                 )
             }
@@ -279,7 +282,7 @@ fun HabitsScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "${tab.label} ($count)",
+                            text = styledNumbers("${tab.label} ($count)"),
                             style = MaterialTheme.typography.labelMedium,
                             color = if (selected) ObsidianVoid else SilverText,
                             maxLines = 1
@@ -704,13 +707,13 @@ private fun HabitListCard(
             val actualTxt = HabitScheduleEngine.formatValueWithUnit(displayActualToday, habit.habitType, habit.unitLabel)
             val targetTxt = HabitScheduleEngine.formatValueWithUnit(item.expectedToday, habit.habitType, habit.unitLabel)
             Text(
-                text = "$actualTxt / $targetTxt",
-                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
+                text = styledNumbers("$actualTxt / $targetTxt"),
+                style = MaterialTheme.typography.bodyMedium,
                 color = PureLumen
             )
             Text(
-                text = "+${displayEarnedXpToday}/${item.maxXpToday} H-XP",
-                style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                text = styledNumbers("+${displayEarnedXpToday}/${item.maxXpToday} H-XP"),
+                style = MaterialTheme.typography.labelMedium,
                 color = SilverText
             )
         }

@@ -9,6 +9,9 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <queries>
         <intent>
@@ -57,6 +60,16 @@
             android:taskAffinity="com.aistudio.monolite.kxmzpq.shield"
             android:theme="@style/Theme.MyApplication" />
 
+        <activity
+            android:name=".blocker.PomodoroAlarmActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:showOnLockScreen="true"
+            android:taskAffinity="com.aistudio.monolite.kxmzpq.alarm"
+            android:theme="@style/Theme.MyApplication"
+            android:turnScreenOn="true" />
+
         <service
             android:name=".blocker.MonoliteBlockerService"
             android:exported="false"
@@ -86,6 +99,10 @@
 
         <receiver
             android:name=".data.PomodoroCompletionReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".data.PomodoroAlarmDismissReceiver"
             android:exported="false" />
 
         <receiver

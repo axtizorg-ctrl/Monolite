@@ -105,6 +105,11 @@ class ScreenAllowanceStore(
         Context.MODE_PRIVATE
     )
 
+    data class PendingCreditResult(
+        val creditedSeconds: Long,
+        val isDurableInPrefs: Boolean
+    )
+
     companion object {
         private const val KEY_BANKED_VAULT = "banked_vault_seconds"
         private const val KEY_REMAINING = "remaining_unlock_seconds"
@@ -115,6 +120,8 @@ class ScreenAllowanceStore(
         private const val KEY_RATIO_FOCUS_UNITS = "ratio_focus_units"
         private const val KEY_RATIO_APP_UNITS = "ratio_app_units"
         private const val KEY_DAY = "allowance_day_key"
+        private const val KEY_APPLIED_REWARD_IDS = "applied_reward_ids"
+        private const val MAX_STORED_REWARD_IDS = 250
 
         @Volatile
         private var INSTANCE: ScreenAllowanceStore? = null
@@ -146,16 +153,17 @@ class ScreenAllowanceStore(
         val storedDay = prefs.getString(KEY_DAY, null)
         var dayRolledOver = false
         if (storedDay == null) {
-            prefs.edit().putString(KEY_DAY, today).apply()
+            prefs.edit().putString(KEY_DAY, today).commit()
             dayRolledOver = true
-        } else if (today > storedDay) {
-            // Decision 2 Option A: reset daily counters only; keep bankedVaultSeconds and any
-            // already-paid active unlock pass running uninterrupted across midnight.
+        } else if (today != storedDay) {
+            // Reset daily counters on both forward rollover and backward clock/timezone shifts
+            // while strictly keeping bankedVaultSeconds and any already-paid active unlock pass
+            // running uninterrupted.
             prefs.edit()
                 .putString(KEY_DAY, today)
                 .putLong(KEY_FOCUSED_TODAY, 0L)
                 .putLong(KEY_EARNED_TODAY, 0L)
-                .apply()
+                .commit()
             dayRolledOver = true
         }
         val modeName = prefs.getString(KEY_MODE, ScreenExchangeMode.ONE_TO_ONE.name)
@@ -199,7 +207,7 @@ class ScreenAllowanceStore(
     fun setFocusSessionActive(active: Boolean) {
         val shouldNotify = synchronized(this) {
             val wasLocked = !canOpenBlockedAppNow()
-            prefs.edit().putBoolean(KEY_FOCUS_ACTIVE, active).apply()
+            prefs.edit().putBoolean(KEY_FOCUS_ACTIVE, active).commit()
             val snap = readSnapshotInternal(updateState = false)
             _state.value = snap
             active && !wasLocked
@@ -219,7 +227,7 @@ class ScreenAllowanceStore(
                     putInt(KEY_RATIO_APP_UNITS, mode.defaultAppUnits)
                 }
             }
-            .apply()
+            .commit()
         _state.value = readSnapshot()
     }
 
@@ -238,8 +246,55 @@ class ScreenAllowanceStore(
             .putString(KEY_MODE, matchedPreset.name)
             .putInt(KEY_RATIO_FOCUS_UNITS, safeFocus)
             .putInt(KEY_RATIO_APP_UNITS, safeApp)
-            .apply()
+            .commit()
         _state.value = readSnapshot()
+    }
+
+    private fun readAppliedRewardIds(): List<String> {
+        val raw = prefs.getString(KEY_APPLIED_REWARD_IDS, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.split('|').filter { it.isNotBlank() }
+    }
+
+    @Synchronized
+    fun applyPendingFocusCredit(
+        rewardId: String,
+        grantedSeconds: Long,
+        actualFocusedSeconds: Long
+    ): PendingCreditResult {
+        if (rewardId.isBlank()) return PendingCreditResult(0L, isDurableInPrefs = true)
+        val applied = readAppliedRewardIds()
+        if (rewardId in applied) return PendingCreditResult(0L, isDurableInPrefs = true)
+        val safeGranted = grantedSeconds.coerceAtLeast(0L)
+        val safeFocused = actualFocusedSeconds.coerceAtLeast(0L)
+        val current = readSnapshot()
+        val updatedIds = (applied + rewardId).takeLast(MAX_STORED_REWARD_IDS).joinToString("|")
+        val committed = prefs.edit()
+            .putLong(KEY_BANKED_VAULT, current.bankedVaultSeconds + safeGranted)
+            .putLong(KEY_FOCUSED_TODAY, current.focusedSecondsToday + safeFocused)
+            .putLong(KEY_EARNED_TODAY, current.earnedUnlockSecondsToday + safeGranted)
+            .putString(KEY_APPLIED_REWARD_IDS, updatedIds)
+            .commit()
+        if (!committed) return PendingCreditResult(0L, isDurableInPrefs = false)
+        _state.value = readSnapshot()
+        return PendingCreditResult(safeGranted, isDurableInPrefs = true)
+    }
+
+    @Synchronized
+    fun applyPendingRestCredit(rewardId: String, restSeconds: Long): PendingCreditResult {
+        if (rewardId.isBlank() || restSeconds <= 0L) return PendingCreditResult(0L, isDurableInPrefs = true)
+        val applied = readAppliedRewardIds()
+        if (rewardId in applied) return PendingCreditResult(0L, isDurableInPrefs = true)
+        val current = readSnapshot()
+        val updatedIds = (applied + rewardId).takeLast(MAX_STORED_REWARD_IDS).joinToString("|")
+        val committed = prefs.edit()
+            .putLong(KEY_BANKED_VAULT, current.bankedVaultSeconds + restSeconds)
+            .putLong(KEY_EARNED_TODAY, current.earnedUnlockSecondsToday + restSeconds)
+            .putString(KEY_APPLIED_REWARD_IDS, updatedIds)
+            .commit()
+        if (!committed) return PendingCreditResult(0L, isDurableInPrefs = false)
+        _state.value = readSnapshot()
+        return PendingCreditResult(restSeconds, isDurableInPrefs = true)
     }
 
     /**
@@ -258,7 +313,7 @@ class ScreenAllowanceStore(
             .putLong(KEY_BANKED_VAULT, current.bankedVaultSeconds + granted)
             .putLong(KEY_FOCUSED_TODAY, current.focusedSecondsToday + actualFocusedSeconds)
             .putLong(KEY_EARNED_TODAY, current.earnedUnlockSecondsToday + granted)
-            .apply()
+            .commit()
         _state.value = readSnapshot()
         return granted
     }
@@ -273,7 +328,7 @@ class ScreenAllowanceStore(
         prefs.edit()
             .putLong(KEY_BANKED_VAULT, current.bankedVaultSeconds + restSeconds)
             .putLong(KEY_EARNED_TODAY, current.earnedUnlockSecondsToday + restSeconds)
-            .apply()
+            .commit()
         _state.value = readSnapshot()
         return restSeconds
     }
@@ -294,7 +349,7 @@ class ScreenAllowanceStore(
         prefs.edit()
             .putLong(KEY_BANKED_VAULT, (current.bankedVaultSeconds - spend).coerceAtLeast(0L))
             .putLong(KEY_REMAINING, current.remainingUnlockSeconds + spend)
-            .apply()
+            .commit()
 
         val timerStore = timerStoreOverride ?: PomodoroTimerStore.getInstance(appContext)
         val timerUi = timerStore.readSnapshot(clock.nowMillis()).uiState
@@ -316,7 +371,7 @@ class ScreenAllowanceStore(
             prefs.edit()
                 .putLong(KEY_BANKED_VAULT, current.bankedVaultSeconds + leftover)
                 .putLong(KEY_REMAINING, 0L)
-                .apply()
+                .commit()
             lastWebsiteActivityElapsedMs = Long.MIN_VALUE
             lastActiveBlockedDomain = null
             activeWebsiteBrowserSessionDomain = null
@@ -329,7 +384,7 @@ class ScreenAllowanceStore(
         val (next, becameLocked) = synchronized(this) {
             val current = readSnapshot()
             val nextVal = (current.remainingUnlockSeconds - seconds).coerceAtLeast(0L)
-            prefs.edit().putLong(KEY_REMAINING, nextVal).apply()
+            prefs.edit().putLong(KEY_REMAINING, nextVal).commit()
             _state.value = readSnapshot()
             nextVal to (current.remainingUnlockSeconds > 0L && nextVal <= 0L)
         }
@@ -356,7 +411,7 @@ class ScreenAllowanceStore(
             }
             lastConsumedMonotonicSecond = currentMonotonicSec
             val nextVal = (current.remainingUnlockSeconds - 1L).coerceAtLeast(0L)
-            prefs.edit().putLong(KEY_REMAINING, nextVal).apply()
+            prefs.edit().putLong(KEY_REMAINING, nextVal).commit()
             _state.value = readSnapshot()
             nextVal to (nextVal <= 0L)
         }
@@ -401,7 +456,7 @@ class ScreenAllowanceStore(
 
     fun lockAllImmediately() {
         synchronized(this) {
-            prefs.edit().putLong(KEY_REMAINING, 0L).apply()
+            prefs.edit().putLong(KEY_REMAINING, 0L).commit()
             lastWebsiteActivityElapsedMs = Long.MIN_VALUE
             lastActiveBlockedDomain = null
             activeWebsiteBrowserSessionDomain = null

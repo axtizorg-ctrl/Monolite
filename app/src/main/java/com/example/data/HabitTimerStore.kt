@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -17,16 +18,19 @@ data class HabitTimerSnapshot(
  * Monotonic timer store for time-based Habits.
  * Uses elapsedRealtimeMillis() for accurate background/sleep timing, bridges across reboots,
  * splits elapsed seconds accurately across one or more local midnight boundaries,
- * and persists pending rollover sessions with commit()+peek/ack semantics so crashes or
- * DB write failures never lose logged time.
+ * assigns deterministic per-session tokens persisted atomically with session state,
+ * and uses single-commit pending+active updates + peek/ack semantics so crashes or
+ * DB write failures never lose or duplicate logged time.
  * Independent from PomodoroTimerStore.
  */
 class HabitTimerStore(
     context: Context,
     private val clock: MonoliteClock = SystemMonoliteClock,
-    prefsName: String = "monolite_habit_timer_prefs"
+    prefsName: String = "monolite_habit_timer_prefs",
+    prefsOverride: SharedPreferences? = null
 ) {
-    private val prefs = context.applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+    private val prefs = prefsOverride
+        ?: context.applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
 
     companion object {
         private const val KEY_HABIT_ID = "habit_id"
@@ -35,6 +39,7 @@ class HabitTimerStore(
         private const val KEY_BASE_ELAPSED_SEC = "base_elapsed_sec"
         private const val KEY_STARTED_ELAPSED_MS = "started_elapsed_ms"
         private const val KEY_STARTED_WALL_MS = "started_wall_ms"
+        private const val KEY_ACTIVE_TOKEN = "active_session_token"
         private const val KEY_PENDING_SESSIONS = "pending_rollover_sessions"
 
         @Volatile
@@ -46,13 +51,19 @@ class HabitTimerStore(
             }
         }
 
-        private fun newSessionId(
+        private fun deterministicSessionId(
             habitId: Long,
             dateKey: String,
-            startedAt: Long,
-            endedAt: Long,
-            durationSeconds: Long
-        ): String = "${habitId}_${dateKey}_${startedAt}_${endedAt}_${durationSeconds}_${UUID.randomUUID().toString().take(8)}"
+            sessionToken: String
+        ): String = "${habitId}_${dateKey}_${sessionToken}"
+    }
+
+    private fun readOrInitializeActiveToken(): Pair<String, Boolean> {
+        val existing = prefs.getString(KEY_ACTIVE_TOKEN, null)
+        if (!existing.isNullOrBlank()) return existing to false
+        val generated = UUID.randomUUID().toString().replace("-", "").take(12)
+        prefs.edit().putString(KEY_ACTIVE_TOKEN, generated).commit()
+        return generated to true
     }
 
     @Synchronized
@@ -62,6 +73,7 @@ class HabitTimerStore(
         val storedDateKey = prefs.getString(KEY_DATE_KEY, null) ?: CycleResetHelper.currentDayKey(nowMillis)
         val isRunning = prefs.getBoolean(KEY_IS_RUNNING, false)
         val baseElapsed = prefs.getLong(KEY_BASE_ELAPSED_SEC, 0L).coerceAtLeast(0L)
+        val (activeToken, _) = readOrInitializeActiveToken()
 
         if (!isRunning) {
             return HabitTimerSnapshot(
@@ -98,19 +110,23 @@ class HabitTimerStore(
                 habitId = habitIdRaw,
                 initialDateKey = storedDateKey,
                 totalSeconds = totalSeconds,
-                endedAtMillis = nowMillis
+                endedAtMillis = nowMillis,
+                sessionToken = activeToken
             )
             val priorSlices = split.filter { it.dateKey < todayKey }
             val todaySliceSec = split.firstOrNull { it.dateKey == todayKey }?.durationSeconds ?: 0L
             if (priorSlices.isNotEmpty()) {
-                val queued = appendPendingSessions(priorSlices)
-                if (queued) {
-                    prefs.edit()
-                        .putString(KEY_DATE_KEY, todayKey)
-                        .putLong(KEY_BASE_ELAPSED_SEC, todaySliceSec)
-                        .putLong(KEY_STARTED_ELAPSED_MS, elapsedNow)
-                        .putLong(KEY_STARTED_WALL_MS, nowMillis)
-                        .commit()
+                val combinedPending = mergePendingSessions(priorSlices)
+                // Single atomic commit of both queued prior slices AND today's active rollover cursor
+                val committed = prefs.edit()
+                    .putString(KEY_PENDING_SESSIONS, encodePendingSessions(combinedPending))
+                    .putString(KEY_DATE_KEY, todayKey)
+                    .putLong(KEY_BASE_ELAPSED_SEC, todaySliceSec)
+                    .putLong(KEY_STARTED_ELAPSED_MS, elapsedNow)
+                    .putLong(KEY_STARTED_WALL_MS, nowMillis)
+                    .putString(KEY_ACTIVE_TOKEN, activeToken)
+                    .commit()
+                if (committed) {
                     return HabitTimerSnapshot(
                         activeHabitId = habitIdRaw,
                         dateKey = todayKey,
@@ -135,42 +151,69 @@ class HabitTimerStore(
         val current = readSnapshot(nowWall)
         val elapsedNow = clock.elapsedRealtimeMillis()
 
-        val baseSec = if (current.activeHabitId == habitId) {
+        val existingToken = prefs.getString(KEY_ACTIVE_TOKEN, null)?.takeIf { it.isNotBlank() }
+        val newToken = UUID.randomUUID().toString().replace("-", "").take(12)
+
+        if (current.activeHabitId == habitId) {
             if (current.dateKey != null && current.dateKey != dateKey) {
+                val editor = prefs.edit()
                 if (current.elapsedSeconds > 0L) {
+                    val sliceToken = existingToken ?: newToken
                     val endedAt = nowWall.coerceAtLeast(0L)
                     val startedAt = (endedAt - current.elapsedSeconds * 1000L).coerceAtLeast(0L)
-                    appendPendingSessions(
-                        listOf(
-                            ClaimedHabitSession(
-                                habitId = habitId,
-                                dateKey = current.dateKey,
-                                durationSeconds = current.elapsedSeconds,
-                                startedAt = startedAt,
-                                endedAt = endedAt,
-                                sessionId = newSessionId(habitId, current.dateKey, startedAt, endedAt, current.elapsedSeconds)
-                            )
-                        )
+                    val slice = ClaimedHabitSession(
+                        habitId = habitId,
+                        dateKey = current.dateKey,
+                        durationSeconds = current.elapsedSeconds,
+                        startedAt = startedAt,
+                        endedAt = endedAt,
+                        sessionId = deterministicSessionId(habitId, current.dateKey, sliceToken)
                     )
+                    val combinedPending = mergePendingSessions(listOf(slice))
+                    editor.putString(KEY_PENDING_SESSIONS, encodePendingSessions(combinedPending))
                 }
-                0L
+                val nextToken = UUID.randomUUID().toString().replace("-", "").take(12)
+                val committed = editor
+                    .putLong(KEY_HABIT_ID, habitId)
+                    .putString(KEY_DATE_KEY, dateKey)
+                    .putBoolean(KEY_IS_RUNNING, true)
+                    .putLong(KEY_BASE_ELAPSED_SEC, 0L)
+                    .putLong(KEY_STARTED_ELAPSED_MS, elapsedNow)
+                    .putLong(KEY_STARTED_WALL_MS, nowWall)
+                    .putString(KEY_ACTIVE_TOKEN, nextToken)
+                    .commit()
+                if (!committed) {
+                    // Never discard previous-day elapsed time if persistence failed
+                    return current
+                }
+                return readSnapshot(nowWall)
             } else {
-                current.elapsedSeconds
+                val keepToken = existingToken ?: newToken
+                val committed = prefs.edit()
+                    .putLong(KEY_HABIT_ID, habitId)
+                    .putString(KEY_DATE_KEY, dateKey)
+                    .putBoolean(KEY_IS_RUNNING, true)
+                    .putLong(KEY_BASE_ELAPSED_SEC, current.elapsedSeconds)
+                    .putLong(KEY_STARTED_ELAPSED_MS, elapsedNow)
+                    .putLong(KEY_STARTED_WALL_MS, nowWall)
+                    .putString(KEY_ACTIVE_TOKEN, keepToken)
+                    .commit()
+                if (!committed) return current
+                return readSnapshot(nowWall)
             }
         } else {
-            0L
+            val committed = prefs.edit()
+                .putLong(KEY_HABIT_ID, habitId)
+                .putString(KEY_DATE_KEY, dateKey)
+                .putBoolean(KEY_IS_RUNNING, true)
+                .putLong(KEY_BASE_ELAPSED_SEC, 0L)
+                .putLong(KEY_STARTED_ELAPSED_MS, elapsedNow)
+                .putLong(KEY_STARTED_WALL_MS, nowWall)
+                .putString(KEY_ACTIVE_TOKEN, newToken)
+                .commit()
+            if (!committed) return current
+            return readSnapshot(nowWall)
         }
-
-        prefs.edit()
-            .putLong(KEY_HABIT_ID, habitId)
-            .putString(KEY_DATE_KEY, dateKey)
-            .putBoolean(KEY_IS_RUNNING, true)
-            .putLong(KEY_BASE_ELAPSED_SEC, baseSec)
-            .putLong(KEY_STARTED_ELAPSED_MS, elapsedNow)
-            .putLong(KEY_STARTED_WALL_MS, nowWall)
-            .commit()
-
-        return readSnapshot(nowWall)
     }
 
     @Synchronized
@@ -228,9 +271,9 @@ class HabitTimerStore(
     }
 
     /**
-     * Durably queues the active session into the pending queue FIRST via commit(),
-     * clears the active timer only after the pending queue write succeeds, and returns
-     * all pending sessions (including prior rollover slices) for DB persistence.
+     * Atomically queues the active session into the pending queue AND clears the active timer
+     * in a single SharedPreferences commit() using the session's stable deterministic ID.
+     * If commit() fails, active timer state is retained intact.
      * Callers MUST call [ackPendingRolloverSessions] for each session only after DB commit.
      */
     @Synchronized
@@ -240,7 +283,9 @@ class HabitTimerStore(
         val habitId = snap.activeHabitId
         val duration = snap.elapsedSeconds
         val dateKey = snap.dateKey ?: CycleResetHelper.currentDayKey(nowWall)
+        val (activeToken, _) = readOrInitializeActiveToken()
 
+        val editor = prefs.edit()
         if (habitId != null && duration > 0L) {
             val startedAt = (nowWall - duration * 1000L).coerceAtLeast(0L)
             val activeSession = ClaimedHabitSession(
@@ -249,14 +294,25 @@ class HabitTimerStore(
                 durationSeconds = duration,
                 startedAt = startedAt,
                 endedAt = nowWall,
-                sessionId = newSessionId(habitId, dateKey, startedAt, nowWall, duration)
+                sessionId = deterministicSessionId(habitId, dateKey, activeToken)
             )
-            val queued = appendPendingSessions(listOf(activeSession))
-            if (!queued) {
-                return peekPendingRolloverSessions()
-            }
+            val combinedPending = mergePendingSessions(listOf(activeSession))
+            editor.putString(KEY_PENDING_SESSIONS, encodePendingSessions(combinedPending))
         }
-        clearActiveOnly()
+
+        val committed = editor
+            .remove(KEY_HABIT_ID)
+            .remove(KEY_DATE_KEY)
+            .remove(KEY_IS_RUNNING)
+            .remove(KEY_BASE_ELAPSED_SEC)
+            .remove(KEY_STARTED_ELAPSED_MS)
+            .remove(KEY_STARTED_WALL_MS)
+            .remove(KEY_ACTIVE_TOKEN)
+            .commit()
+
+        if (!committed) {
+            return peekPendingRolloverSessions()
+        }
         return peekPendingRolloverSessions()
     }
 
@@ -288,17 +344,15 @@ class HabitTimerStore(
             .remove(KEY_BASE_ELAPSED_SEC)
             .remove(KEY_STARTED_ELAPSED_MS)
             .remove(KEY_STARTED_WALL_MS)
+            .remove(KEY_ACTIVE_TOKEN)
             .commit()
     }
 
-    private fun appendPendingSessions(sessions: List<ClaimedHabitSession>): Boolean {
-        if (sessions.isEmpty()) return true
+    private fun mergePendingSessions(sessions: List<ClaimedHabitSession>): List<ClaimedHabitSession> {
         val existing = decodePendingSessions(prefs.getString(KEY_PENDING_SESSIONS, null).orEmpty())
+        if (sessions.isEmpty()) return existing
         val existingIds = existing.map { it.sessionId }.toSet()
-        val combined = existing + sessions.filterNot { it.sessionId in existingIds }
-        return prefs.edit()
-            .putString(KEY_PENDING_SESSIONS, encodePendingSessions(combined))
-            .commit()
+        return existing + sessions.filterNot { it.sessionId in existingIds }
     }
 
     private fun encodePendingSessions(sessions: List<ClaimedHabitSession>): String {
@@ -331,7 +385,8 @@ class HabitTimerStore(
         habitId: Long,
         initialDateKey: String,
         totalSeconds: Long,
-        endedAtMillis: Long
+        endedAtMillis: Long,
+        sessionToken: String = "legacy"
     ): List<ClaimedHabitSession> {
         if (totalSeconds <= 0L) return emptyList()
         val currentDayKey = CycleResetHelper.currentDayKey(endedAtMillis)
@@ -347,7 +402,7 @@ class HabitTimerStore(
                     durationSeconds = totalSeconds,
                     startedAt = startedAt,
                     endedAt = endedAtMillis,
-                    sessionId = newSessionId(habitId, initialDateKey, startedAt, endedAtMillis, totalSeconds)
+                    sessionId = deterministicSessionId(habitId, initialDateKey, sessionToken)
                 )
             )
         }
@@ -389,7 +444,7 @@ class HabitTimerStore(
                             durationSeconds = dur,
                             startedAt = sAt,
                             endedAt = segEndMs,
-                            sessionId = newSessionId(habitId, currentDayKey, sAt, segEndMs, dur)
+                            sessionId = deterministicSessionId(habitId, currentDayKey, sessionToken)
                         )
                     )
                 }
@@ -406,7 +461,7 @@ class HabitTimerStore(
                             durationSeconds = dur,
                             startedAt = segStartMs,
                             endedAt = segEndMs,
-                            sessionId = newSessionId(habitId, sliceDateKey, segStartMs, segEndMs, dur)
+                            sessionId = deterministicSessionId(habitId, sliceDateKey, sessionToken)
                         )
                     )
                     remainingSeconds -= dur
@@ -415,7 +470,7 @@ class HabitTimerStore(
             guardDays++
         }
 
-        // Preserve any remainder on initialDateKey if clock skewed strangely
+        // Preserve any remainder on currentDayKey if clock skewed strangely
         if (remainingSeconds > 0L) {
             val sAt = (endedAtMillis - remainingSeconds * 1000L).coerceAtLeast(0L)
             results.add(
@@ -425,7 +480,7 @@ class HabitTimerStore(
                     durationSeconds = remainingSeconds,
                     startedAt = sAt,
                     endedAt = endedAtMillis,
-                    sessionId = newSessionId(habitId, currentDayKey, sAt, endedAtMillis, remainingSeconds)
+                    sessionId = deterministicSessionId(habitId, currentDayKey, sessionToken)
                 )
             )
         }
@@ -441,4 +496,3 @@ data class ClaimedHabitSession(
     val endedAt: Long,
     val sessionId: String = "${habitId}_${dateKey}_${startedAt}_${endedAt}_${durationSeconds}"
 )
-

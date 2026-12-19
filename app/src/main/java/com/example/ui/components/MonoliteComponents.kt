@@ -51,6 +51,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -215,7 +218,7 @@ fun TaskChecklistCard(
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Text(
-                            text = task.scheduledTime,
+                            text = styledNumbers(task.scheduledTime),
                             style = MaterialTheme.typography.labelSmall,
                             color = if (task.isCompleted) MutedAsh else PureLumen,
                             maxLines = 1
@@ -229,7 +232,7 @@ fun TaskChecklistCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "+${task.xp} XP",
+                    text = styledNumbers("+${task.xp} XP"),
                     style = MaterialTheme.typography.labelMedium,
                     color = if (task.isCompleted) SilverText else PureLumen
                 )
@@ -239,7 +242,7 @@ fun TaskChecklistCard(
                     color = MutedAsh
                 )
                 Text(
-                    text = "$portionLabel ring portion",
+                    text = styledNumbers("$portionLabel ring portion"),
                     style = MaterialTheme.typography.labelSmall,
                     color = SilverText
                 )
@@ -250,7 +253,7 @@ fun TaskChecklistCard(
                         color = MutedAsh
                     )
                     Text(
-                        text = formatCompactDuration(task.recordedFocusSeconds),
+                        text = styledNumbers(formatCompactDuration(task.recordedFocusSeconds)),
                         style = MaterialTheme.typography.labelSmall,
                         color = PureLumen
                     )
@@ -387,3 +390,19 @@ fun formatCompactDuration(seconds: Long): String {
     }
 }
 
+private val NUMERIC_RUN_REGEX = Regex("""\d+(?:[.,:/]\d+)*""")
+
+/**
+ * Keeps numeric tokens in Space Grotesk (MonoFontFamily) while surrounding
+ * words stay in JetBrains Mono (DisplayFontFamily/BodyFontFamily).
+ */
+fun styledNumbers(text: String): AnnotatedString = buildAnnotatedString {
+    append(text)
+    NUMERIC_RUN_REGEX.findAll(text).forEach { match ->
+        addStyle(
+            style = SpanStyle(fontFamily = MonoFontFamily),
+            start = match.range.first,
+            end = match.range.last + 1
+        )
+    }
+}

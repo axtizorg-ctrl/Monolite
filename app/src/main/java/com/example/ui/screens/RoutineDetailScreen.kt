@@ -77,6 +77,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.RoutineEntity
+import com.example.data.RoutineFolderEntity
 import com.example.data.TaskEntity
 import com.example.ui.RoutineProgress
 import com.example.ui.components.LuminousProgressRing
@@ -84,6 +85,7 @@ import com.example.ui.components.MonolitePillButton
 import com.example.ui.components.RoutineEditorDialog
 import com.example.ui.components.TaskChecklistCard
 import com.example.ui.components.TaskEditorDialog
+import com.example.ui.components.styledNumbers
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.MutedAsh
 import com.example.ui.theme.ObsidianBorder
@@ -103,10 +105,12 @@ enum class RoutineDetailTab {
 @Composable
 fun RoutineDetailScreen(
     routineProgress: RoutineProgress?,
+    folders: List<RoutineFolderEntity> = emptyList(),
+    onCreateFolder: (String, Int) -> Unit = { _, _ -> },
     onBack: () -> Unit,
     onUploadPhoto: (Long, android.net.Uri) -> Unit,
     onRemovePhoto: (RoutineEntity) -> Unit,
-    onUpdateRoutine: (RoutineEntity, String, String) -> Unit,
+    onUpdateRoutine: (RoutineEntity, String, String, Long?, Int) -> Unit,
     onDeleteRoutine: (RoutineEntity) -> Unit,
     onAddTask: (Long, String, Int, String) -> Unit,
     onUpdateTask: (TaskEntity, String, Int, String) -> Unit,
@@ -171,13 +175,21 @@ fun RoutineDetailScreen(
                 )
                 if (routine.subtitle.isNotBlank()) {
                     Text(
-                        text = routine.subtitle,
+                        text = styledNumbers(routine.subtitle),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MutedAsh,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                val folderLabel = routineProgress.folderName ?: "Unscheduled"
+                Text(
+                    text = "$folderLabel • ${routineProgress.scheduleSummary}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SilverText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             IconButton(onClick = { showEditRoutineDialog = true }) {
@@ -326,7 +338,7 @@ fun RoutineDetailScreen(
                                             color = MutedAsh
                                         )
                                         Text(
-                                            text = "${routineProgress.completionPercent}% • ${routineProgress.earnedXp}/${routineProgress.totalXp} XP",
+                                            text = styledNumbers("${routineProgress.completionPercent}% • ${routineProgress.earnedXp}/${routineProgress.totalXp} XP"),
                                             style = MaterialTheme.typography.labelMedium,
                                             color = PureLumen
                                         )
@@ -497,9 +509,12 @@ fun RoutineDetailScreen(
     if (showEditRoutineDialog) {
         RoutineEditorDialog(
             existingRoutine = routine,
+            folders = folders,
+            initialFolderId = routine.folderId,
+            onCreateFolderInline = onCreateFolder,
             onDismiss = { showEditRoutineDialog = false },
-            onConfirm = { title, subtitle, _ ->
-                onUpdateRoutine(routine, title, subtitle)
+            onConfirm = { title, subtitle, _, folderId, weekdaysMask ->
+                onUpdateRoutine(routine, title, subtitle, folderId, weekdaysMask)
                 showEditRoutineDialog = false
             }
         )
@@ -588,7 +603,7 @@ private fun RoutineSwitcherItem(
         )
         Spacer(modifier = Modifier.width(6.dp))
         Text(
-            text = label,
+            text = styledNumbers(label),
             style = MaterialTheme.typography.labelLarge,
             color = if (selected) ObsidianVoid else SilverText,
             maxLines = 1,

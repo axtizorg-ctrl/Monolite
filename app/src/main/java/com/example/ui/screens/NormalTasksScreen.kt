@@ -47,6 +47,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +73,7 @@ import com.example.ui.components.LuminousProgressRing
 import com.example.ui.components.MonolitePillButton
 import com.example.ui.components.TaskChecklistCard
 import com.example.ui.components.TaskEditorDialog
+import com.example.ui.components.styledNumbers
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.MutedAsh
 import com.example.ui.theme.ObsidianBorder
@@ -110,7 +112,7 @@ fun NormalTasksScreen(
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
-    var activeTab by remember { mutableStateOf(TasksSectionTab.DAILY) }
+    var activeTab by rememberSaveable { mutableStateOf(TasksSectionTab.DAILY) }
     var showAddTaskDialog by remember { mutableStateOf(false) }
     var editingTask by remember { mutableStateOf<TaskEntity?>(null) }
     var addingGoalPeriod by remember { mutableStateOf<String?>(null) }
@@ -637,13 +639,13 @@ private fun GoalsSectionList(
                 ) {
                     Column {
                         Text(
-                            text = if (periodType == "WEEKLY") "WEEK • $periodKey" else "MONTH • $periodKey",
+                            text = styledNumbers(if (periodType == "WEEKLY") "WEEK • $periodKey" else "MONTH • $periodKey"),
                             style = MaterialTheme.typography.labelSmall,
                             color = MutedAsh
                         )
                         Text(
-                            text = "$doneCount / ${goals.size} accomplished",
-                            style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily),
+                            text = styledNumbers("$doneCount / ${goals.size} accomplished"),
+                            style = MaterialTheme.typography.titleMedium,
                             color = PureLumen
                         )
                     }
@@ -946,8 +948,8 @@ private fun MilestonesTrackList(
                                 color = PureLumen
                             )
                             Text(
-                                text = "${review.completedCount}/${review.totalCount} done",
-                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
+                                text = styledNumbers("${review.completedCount}/${review.totalCount} done"),
+                                style = MaterialTheme.typography.labelMedium,
                                 color = SilverText
                             )
                         }
@@ -981,8 +983,9 @@ private fun GoalEditorDialog(
     onDismiss: () -> Unit,
     onConfirm: (title: String, note: String) -> Unit
 ) {
-    var title by remember { mutableStateOf(existingGoal?.title ?: "") }
-    var note by remember { mutableStateOf(existingGoal?.targetNote ?: "") }
+    val draftKey = existingGoal?.id ?: -1L
+    var title by rememberSaveable(draftKey, periodType) { mutableStateOf(existingGoal?.title ?: "") }
+    var note by rememberSaveable(draftKey, periodType) { mutableStateOf(existingGoal?.targetNote ?: "") }
     val valid = title.isNotBlank()
 
     val colors = OutlinedTextFieldDefaults.colors(

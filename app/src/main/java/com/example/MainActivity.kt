@@ -20,6 +20,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (intent?.getBooleanExtra(BlockShieldActivity.EXTRA_OPEN_FOCUS, false) == true) {
+            intent?.removeExtra(BlockShieldActivity.EXTRA_OPEN_FOCUS)
             openFocusTrigger++
         }
         enableEdgeToEdge(
@@ -35,10 +36,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
         if (intent.getBooleanExtra(BlockShieldActivity.EXTRA_OPEN_FOCUS, false)) {
+            intent.removeExtra(BlockShieldActivity.EXTRA_OPEN_FOCUS)
             openFocusTrigger++
         }
+        setIntent(intent)
     }
 }
 

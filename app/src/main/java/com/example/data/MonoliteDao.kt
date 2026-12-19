@@ -9,6 +9,33 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface MonoliteDao {
+    @Query("SELECT * FROM routine_folders ORDER BY sortOrder ASC, createdAt ASC")
+    fun observeRoutineFolders(): Flow<List<RoutineFolderEntity>>
+
+    @Query("SELECT * FROM routine_folders ORDER BY sortOrder ASC, createdAt ASC")
+    suspend fun getRoutineFoldersOnce(): List<RoutineFolderEntity>
+
+    @Query("SELECT * FROM routine_folders WHERE id = :folderId LIMIT 1")
+    suspend fun getRoutineFolderById(folderId: Long): RoutineFolderEntity?
+
+    @Query("SELECT COUNT(*) FROM routine_folders")
+    suspend fun countRoutineFolders(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertRoutineFolder(folder: RoutineFolderEntity): Long
+
+    @Update
+    suspend fun updateRoutineFolder(folder: RoutineFolderEntity)
+
+    @Query("UPDATE routines SET folderId = NULL WHERE folderId = :folderId")
+    suspend fun clearFolderFromRoutines(folderId: Long)
+
+    @Query("UPDATE routines SET folderId = :folderId WHERE id = :routineId")
+    suspend fun assignRoutineToFolder(routineId: Long, folderId: Long?)
+
+    @Query("DELETE FROM routine_folders WHERE id = :folderId")
+    suspend fun deleteRoutineFolder(folderId: Long)
+
     @Query("SELECT * FROM routines ORDER BY createdAt ASC")
     fun observeRoutines(): Flow<List<RoutineEntity>>
 
@@ -295,8 +322,20 @@ interface MonoliteDao {
 
     // --- Atomic App State KV & Idempotent Action Ledger ---
 
+    @Query("SELECT * FROM routines WHERE id = :routineId LIMIT 1")
+    suspend fun getRoutineById(routineId: Long): RoutineEntity?
+
+    @Query("SELECT * FROM goals WHERE id = :goalId LIMIT 1")
+    suspend fun getGoalById(goalId: Long): GoalEntity?
+
     @Query("SELECT value FROM app_state_kv WHERE `key` = :key LIMIT 1")
     suspend fun getAppStateValue(key: String): String?
+
+    @Query("SELECT * FROM app_state_kv WHERE `key` LIKE :prefix || '%'")
+    suspend fun getAppStateEntriesByPrefix(prefix: String): List<AppStateEntryEntity>
+
+    @Query("DELETE FROM app_state_kv WHERE `key` = :key")
+    suspend fun deleteAppStateEntry(key: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAppStateEntry(entry: AppStateEntryEntity)

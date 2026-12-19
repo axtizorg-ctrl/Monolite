@@ -53,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,9 +72,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.MoneyAllocationEntity
+import com.example.data.MoneyMath
 import com.example.ui.MoneyUiState
 import com.example.ui.MonoliteUiState
 import com.example.ui.components.MonolitePillButton
+import com.example.ui.components.styledNumbers
 import com.example.ui.theme.DimGraphite
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.MutedAsh
@@ -85,13 +88,10 @@ import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PureLumen
 import com.example.ui.theme.SilverText
 import com.example.ui.theme.SoftLumen
-import java.text.NumberFormat
 import java.util.Locale
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
-import kotlin.math.roundToInt
 
 private val AllocationLuminancePalette = listOf(
     PureLumen,
@@ -105,30 +105,14 @@ private val AllocationLuminancePalette = listOf(
 private fun sliceColorForIndex(index: Int): Color =
     AllocationLuminancePalette[index % AllocationLuminancePalette.size]
 
-private fun formatMoney(amount: Double, symbol: String): String {
-    val formatter = NumberFormat.getNumberInstance(Locale.US).apply {
-        minimumFractionDigits = if (abs(amount - amount.roundToInt()) < 0.005) 0 else 2
-        maximumFractionDigits = 2
-    }
-    val prefix = if (amount < 0) "-" else ""
-    return "$prefix$symbol${formatter.format(abs(amount))}"
-}
+private fun formatMoney(amount: Double, symbol: String): String =
+    MoneyMath.formatMoney(amount, symbol)
 
-private fun isValidDecimalInput(input: String): Boolean {
-    if (input.length > 12) return false
-    if (!input.all { it.isDigit() || it == '.' }) return false
-    if (input.count { it == '.' } > 1) return false
-    val fraction = input.substringAfter('.', "")
-    return fraction.length <= 2
-}
+private fun isValidDecimalInput(input: String): Boolean =
+    MoneyMath.isValidDecimalInput(input)
 
-private fun formatEditableNumber(amount: Double): String {
-    return if (abs(amount - amount.roundToInt()) < 0.005) {
-        amount.roundToInt().toString()
-    } else {
-        String.format(Locale.US, "%.2f", amount)
-    }
-}
+private fun formatEditableNumber(amount: Double): String =
+    MoneyMath.formatEditableNumber(amount)
 
 @Composable
 fun MoneyScreen(
@@ -248,7 +232,7 @@ fun MoneyScreen(
                                 color = MutedAsh
                             )
                             Text(
-                                text = "${money.allocations.size} buckets",
+                                text = styledNumbers("${money.allocations.size} buckets"),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = SilverText
                             )
@@ -447,9 +431,9 @@ private fun CapitalSummaryCard(
     money: MoneyUiState,
     onEditBudget: () -> Unit
 ) {
-    val allocatedPct = if (money.totalAmount > 0.0) {
-        ((money.allocatedTotal / money.totalAmount) * 100.0).roundToInt()
-    } else 0
+    val allocatedPct = MoneyMath.computePercentageInt(money.allocatedTotal, money.totalAmount)
+    val formattedTotal = formatMoney(money.totalAmount, money.currencySymbol)
+    val density = androidx.compose.ui.platform.LocalDensity.current
 
     Column(
         modifier = Modifier
@@ -461,32 +445,95 @@ private fun CapitalSummaryCard(
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Bottom
-        ) {
-            Column {
-                Text(
-                    text = "TOTAL AVAILABLE MONEY",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MutedAsh
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = formatMoney(money.totalAmount, money.currencySymbol),
-                    style = MaterialTheme.typography.displaySmall.copy(
-                        fontFamily = MonoFontFamily,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = PureLumen
-                )
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val fontScale = density.fontScale.coerceAtLeast(1f)
+            val useStackedAllotted = formattedTotal.length >= 12 || maxWidth < 260.dp
+            val reservedForBadgeDp = if (useStackedAllotted) 0f else 108f
+            val availableTotalDp = (maxWidth.value - reservedForBadgeDp).coerceAtLeast(120f)
+            val charCount = formattedTotal.length.coerceAtLeast(1)
+            val maxScaledSp = (availableTotalDp / (charCount * 0.82f * fontScale)).coerceIn(13f, 30f)
+            val targetSp = when {
+                formattedTotal.length >= 12 -> minOf(maxScaledSp, 24f)
+                else -> minOf(maxScaledSp, 30f)
             }
-            Text(
-                text = if (money.totalAmount > 0.0) "$allocatedPct% allotted" else "Tap to set",
-                style = MaterialTheme.typography.labelMedium,
-                color = if (money.isOverAllocated) PureLumen else SilverText
+            val totalStyle = MaterialTheme.typography.displaySmall.copy(
+                fontFamily = MonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = targetSp.sp,
+                lineHeight = (targetSp + 6f).sp,
+                letterSpacing = if (targetSp < 24f) (-0.2).sp else (-0.6).sp
             )
+
+            if (useStackedAllotted) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "TOTAL AVAILABLE MONEY",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedAsh,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (money.totalAmount > 0.0) "$allocatedPct% allotted" else "Tap to set",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (money.isOverAllocated) PureLumen else SilverText,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = formattedTotal,
+                        style = totalStyle,
+                        color = PureLumen,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("capital_total_amount_text")
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "TOTAL AVAILABLE MONEY",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedAsh,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = formattedTotal,
+                            style = totalStyle,
+                            color = PureLumen,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("capital_total_amount_text")
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = styledNumbers(if (money.totalAmount > 0.0) "$allocatedPct% allotted" else "Tap to set"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (money.isOverAllocated) PureLumen else SilverText,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
         }
 
         Row(
@@ -554,8 +601,12 @@ private fun MoneyDistributionGraphCard(
     onSelectSlice: (Int) -> Unit
 ) {
     val allocations = money.allocations
-    val totalBase = maxOf(money.totalAmount, money.allocatedTotal)
-    val unallocated = (money.totalAmount - money.allocatedTotal).coerceAtLeast(0.0)
+    val totalBase = maxOf(
+        MoneyMath.sanitizeAmount(money.totalAmount),
+        MoneyMath.sanitizeAmount(money.allocatedTotal)
+    )
+    val unallocated = (MoneyMath.sanitizeAmount(money.totalAmount) - MoneyMath.sanitizeAmount(money.allocatedTotal))
+        .coerceAtLeast(0.0)
 
     val sweepProgress = remember { Animatable(0f) }
     LaunchedEffect(Unit) {
@@ -564,12 +615,12 @@ private fun MoneyDistributionGraphCard(
 
     val selectedAlloc = selectedIndex?.let { allocations.getOrNull(it) }
     val centerTitle = selectedAlloc?.category ?: "ALLOCATED"
-    val centerAmount = selectedAlloc?.let { formatMoney(it.amount, money.currencySymbol) }
-        ?: formatMoney(money.allocatedTotal, money.currencySymbol)
+    val centerAmount = selectedAlloc?.let { MoneyMath.formatCompactMoney(it.amount, money.currencySymbol) }
+        ?: MoneyMath.formatCompactMoney(money.allocatedTotal, money.currencySymbol)
     val centerSub = if (selectedAlloc != null && totalBase > 0.0) {
-        "${((selectedAlloc.amount / totalBase) * 100.0).roundToInt()}% of money"
+        "${MoneyMath.computePercentageInt(selectedAlloc.amount, totalBase)}% of money"
     } else if (money.totalAmount > 0.0) {
-        "${((money.allocatedTotal / money.totalAmount) * 100.0).roundToInt()}% of total"
+        "${MoneyMath.computePercentageInt(money.allocatedTotal, money.totalAmount)}% of total"
     } else {
         "${allocations.size} items"
     }
@@ -701,9 +752,7 @@ private fun MoneyDistributionGraphCard(
                     val gapDegrees = if (allocations.size > 1 || unallocated > 0.0) 2.5f else 0f
 
                     allocations.forEachIndexed { idx, alloc ->
-                        val rawSweep = if (totalBase > 0.0) {
-                            ((alloc.amount / totalBase).toFloat() * 360f) * sweepProgress.value
-                        } else 0f
+                        val rawSweep = (MoneyMath.computeFractionFloat(alloc.amount, totalBase) * 360f) * sweepProgress.value
                         val drawSweep = rawSweep - gapDegrees
                         if (drawSweep > 0.25f) {
                             val isSel = selectedIndex == idx
@@ -725,7 +774,7 @@ private fun MoneyDistributionGraphCard(
                     }
 
                     if (unallocated > 0.0 && totalBase > 0.0) {
-                        val rawSweep = ((unallocated / totalBase).toFloat() * 360f) * sweepProgress.value
+                        val rawSweep = (MoneyMath.computeFractionFloat(unallocated, totalBase) * 360f) * sweepProgress.value
                         val drawSweep = rawSweep - gapDegrees
                         if (drawSweep > 0.25f) {
                             drawArc(
@@ -761,7 +810,7 @@ private fun MoneyDistributionGraphCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = centerSub,
+                        text = styledNumbers(centerSub),
                         style = MaterialTheme.typography.labelSmall,
                         color = SilverText,
                         maxLines = 1,
@@ -773,13 +822,13 @@ private fun MoneyDistributionGraphCard(
             // Proportional distribution bar list
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 allocations.forEachIndexed { idx, alloc ->
-                    val fraction = (alloc.amount / totalBase).toFloat().coerceIn(0f, 1f)
+                    val fraction = MoneyMath.computeFractionFloat(alloc.amount, totalBase)
                     val animatedFrac by animateFloatAsState(
                         targetValue = fraction,
                         animationSpec = tween(600, easing = FastOutSlowInEasing),
                         label = "bar_$idx"
                     )
-                    val pct = (fraction * 100f).roundToInt()
+                    val pct = MoneyMath.computePercentageInt(alloc.amount, totalBase)
                     val isSel = selectedIndex == idx
 
                     Column(
@@ -814,10 +863,14 @@ private fun MoneyDistributionGraphCard(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = "${formatMoney(alloc.amount, money.currencySymbol)} • $pct%",
                                 style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
-                                color = SilverText
+                                color = SilverText,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Box(
@@ -891,7 +944,7 @@ private fun AllocationRowCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val pct = ((allocation.amount / baseTotal) * 100.0).roundToInt()
+    val pct = MoneyMath.computePercentageInt(allocation.amount, baseTotal)
 
     Row(
         modifier = Modifier
@@ -927,7 +980,10 @@ private fun AllocationRowCard(
                 Text(
                     text = "${formatMoney(allocation.amount, currencySymbol)} ($pct%)",
                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily),
-                    color = SoftLumen
+                    color = SoftLumen,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = if (allocation.note.isNotBlank()) Modifier.weight(1f, fill = false) else Modifier
                 )
                 if (allocation.note.isNotBlank()) {
                     Text(
@@ -935,7 +991,8 @@ private fun AllocationRowCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MutedAsh,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                 }
             }
@@ -1008,19 +1065,11 @@ private fun BudgetEditorDialog(
     onDismiss: () -> Unit,
     onConfirm: (Double, String) -> Unit
 ) {
-    var amountText by remember {
-        mutableStateOf(
-            if (initialAmount > 0.0) {
-                if (abs(initialAmount - initialAmount.roundToInt()) < 0.005) {
-                    initialAmount.roundToInt().toString()
-                } else {
-                    initialAmount.toString()
-                }
-            } else ""
-        )
+    var amountText by rememberSaveable(initialAmount) {
+        mutableStateOf(formatEditableNumber(initialAmount))
     }
-    var currency by remember { mutableStateOf(initialCurrency) }
-    val parsed = amountText.toDoubleOrNull()
+    var currency by rememberSaveable(initialCurrency) { mutableStateOf(initialCurrency) }
+    val parsed = MoneyMath.parseValidAmount(amountText)
     val valid = parsed != null && parsed >= 0.0
 
     AlertDialog(
@@ -1131,20 +1180,13 @@ private fun AllocationEditorDialog(
     onDismiss: () -> Unit,
     onConfirm: (category: String, amount: Double, note: String) -> Unit
 ) {
-    var category by remember { mutableStateOf(existing?.category ?: "") }
-    var amountText by remember {
-        mutableStateOf(
-            if (existing != null) {
-                if (abs(existing.amount - existing.amount.roundToInt()) < 0.005) {
-                    existing.amount.roundToInt().toString()
-                } else {
-                    existing.amount.toString()
-                }
-            } else ""
-        )
+    val draftKey = existing?.id ?: -1L
+    var category by rememberSaveable(draftKey) { mutableStateOf(existing?.category ?: "") }
+    var amountText by rememberSaveable(draftKey) {
+        mutableStateOf(existing?.let { formatEditableNumber(it.amount) } ?: "")
     }
-    var note by remember { mutableStateOf(existing?.note ?: "") }
-    val parsedAmount = amountText.toDoubleOrNull() ?: 0.0
+    var note by rememberSaveable(draftKey) { mutableStateOf(existing?.note ?: "") }
+    val parsedAmount = MoneyMath.parseValidAmount(amountText) ?: 0.0
     val valid = category.isNotBlank() && parsedAmount > 0.0
 
     AlertDialog(
@@ -1213,8 +1255,12 @@ private fun AllocationEditorDialog(
                         Text(
                             text = "Remaining: ${formatMoney(remainingHint, currencySymbol)}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MutedAsh
+                            color = MutedAsh,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
@@ -1230,7 +1276,9 @@ private fun AllocationEditorDialog(
                             Text(
                                 text = "Fill Remaining",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PureLumen
+                                color = PureLumen,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -1279,7 +1327,7 @@ internal fun hitTestDonutSliceIndex(
     innerRadiusFraction: Float = 0.42f,
     outerRadiusFraction: Float = 1.0f
 ): Int? {
-    if (sliceAmounts.isEmpty() || totalBase <= 0.0 || canvasWidth <= 0f || canvasHeight <= 0f) {
+    if (sliceAmounts.isEmpty() || !totalBase.isFinite() || totalBase <= 0.0 || canvasWidth <= 0f || canvasHeight <= 0f) {
         return null
     }
     val cx = canvasWidth / 2f
@@ -1298,7 +1346,7 @@ internal fun hitTestDonutSliceIndex(
 
     var cursor = 0.0
     sliceAmounts.forEachIndexed { idx, amount ->
-        if (amount <= 0.0) return@forEachIndexed
+        if (!amount.isFinite() || amount <= 0.0) return@forEachIndexed
         val sweep = (amount / totalBase) * 360.0
         if (angleFromTop >= cursor && angleFromTop < cursor + sweep) {
             return idx

@@ -226,7 +226,8 @@ class PomodoroTimerStore(
             .putLong(KEY_BASE_REMAINING, clampedFocus * 60L)
             .putLong(KEY_BASE_ELAPSED, 0L)
             .remove(KEY_RUNNING_STARTED_ELAPSED)
-            .apply()
+            .remove(KEY_SESSION_TOKEN)
+            .commit()
         if (scheduleAlarms) PomodoroAlarmScheduler.cancel(appContext)
     }
 
@@ -242,14 +243,14 @@ class PomodoroTimerStore(
             .putLong(KEY_LINKED_TASK_ID, taskId ?: -1L)
             .putString(KEY_LINKED_TASK_TITLE, title)
             .putString(KEY_LINKED_TASK_SOURCE, source)
-            .apply()
+            .commit()
     }
 
     @Synchronized
     fun markBlockedAppUsedDuringBreak() {
         val snap = readSnapshot().uiState
         if (snap.isBreakPhase && snap.isRunning && !snap.usedBlockedAppDuringBreak) {
-            prefs.edit().putBoolean(KEY_USED_BLOCKED_DURING_BREAK, true).apply()
+            prefs.edit().putBoolean(KEY_USED_BLOCKED_DURING_BREAK, true).commit()
         }
     }
 

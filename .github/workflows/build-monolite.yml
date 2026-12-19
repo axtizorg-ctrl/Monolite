@@ -100,6 +100,11 @@ jobs:
             exit 1
           fi
 
+          if [ "${#RELEASE_STORE_PASSWORD}" -lt 6 ] || [ "${#RELEASE_KEY_PASSWORD}" -lt 6 ]; then
+            echo "Error: RELEASE_STORE_PASSWORD and RELEASE_KEY_PASSWORD must each be at least 6 characters long." >&2
+            exit 1
+          fi
+
           if ! printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > my-upload-key.jks.tmp; then
             rm -f my-upload-key.jks.tmp
             echo "Error: RELEASE_KEYSTORE_BASE64 is not valid Base64." >&2
@@ -111,6 +116,23 @@ jobs:
             echo "Error: Decoded release keystore is invalid, RELEASE_STORE_PASSWORD is wrong, or alias 'upload' is missing." >&2
             exit 1
           fi
+
+          VERIFY_KEY_P12="$(mktemp)"
+          rm -f "$VERIFY_KEY_P12"
+          if ! keytool -importkeystore \
+            -noprompt \
+            -srckeystore my-upload-key.jks.tmp \
+            -srcalias upload \
+            -srcstorepass "$RELEASE_STORE_PASSWORD" \
+            -srckeypass "$RELEASE_KEY_PASSWORD" \
+            -destkeystore "$VERIFY_KEY_P12" \
+            -deststoretype PKCS12 \
+            -deststorepass "$RELEASE_KEY_PASSWORD" > /dev/null 2>&1; then
+            rm -f "$VERIFY_KEY_P12" my-upload-key.jks.tmp
+            echo "Error: RELEASE_KEY_PASSWORD cannot unlock key alias 'upload' in the release keystore." >&2
+            exit 1
+          fi
+          rm -f "$VERIFY_KEY_P12"
 
           mv my-upload-key.jks.tmp my-upload-key.jks
           chmod 600 my-upload-key.jks

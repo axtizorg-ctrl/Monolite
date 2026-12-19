@@ -79,6 +79,9 @@ class WhiteNoisePlayer(context: Context) {
     private var focusRequestObj: Any? = null
     private var noisyReceiverRegistered = false
 
+    @Volatile
+    private var activeTrack: AudioTrack? = null
+
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
@@ -166,13 +169,44 @@ class WhiteNoisePlayer(context: Context) {
     fun stop() {
         pausedForTransientFocusLoss = false
         startedByFocusTimer = false
-        playJob?.cancel()
+        val job = playJob
         playJob = null
+        runCatching {
+            activeTrack?.let { track ->
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                    track.flush()
+                    track.stop()
+                }
+            }
+        }
+        job?.cancel()
         unregisterNoisyReceiverIfNeeded()
         abandonAudioFocusCompat()
         duckMultiplier = 1f
         if (_state.value.isPlaying) {
             _state.value = _state.value.copy(isPlaying = false)
+        }
+    }
+
+    /**
+     * Stops brown/white noise synchronously and waits briefly for the audio thread to finish unwinding
+     * before launching an alarm ringtone, preventing audio-focus collision or overlap.
+     */
+    fun stopBlocking(timeoutMs: Long = 350L) {
+        val jobToJoin: Job?
+        synchronized(this) {
+            jobToJoin = playJob
+            stop()
+        }
+        if (jobToJoin != null && !jobToJoin.isCompleted) {
+            runCatching {
+                kotlinx.coroutines.runBlocking {
+                    kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+                        jobToJoin.join()
+                    }
+                }
+            }
         }
     }
 
@@ -289,10 +323,14 @@ class WhiteNoisePlayer(context: Context) {
                 AudioFormat.ENCODING_PCM_16BIT
             )
             if (minBufBytes <= 0) {
-                _state.value = _state.value.copy(isPlaying = false)
+                synchronized(this@WhiteNoisePlayer) {
+                    unregisterNoisyReceiverIfNeeded()
+                    abandonAudioFocusCompat()
+                    _state.value = _state.value.copy(isPlaying = false)
+                }
                 return@launch
             }
-            val bufferBytes = minBufBytes.coerceAtLeast(4096) * 2
+            val bufferBytes = minBufBytes.coerceAtLeast(16384) * 2
 
             val track = runCatching {
                 AudioTrack.Builder()
@@ -316,15 +354,19 @@ class WhiteNoisePlayer(context: Context) {
 
             if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
                 runCatching { track?.release() }
-                unregisterNoisyReceiverIfNeeded()
-                abandonAudioFocusCompat()
-                _state.value = _state.value.copy(isPlaying = false)
+                synchronized(this@WhiteNoisePlayer) {
+                    unregisterNoisyReceiverIfNeeded()
+                    abandonAudioFocusCompat()
+                    _state.value = _state.value.copy(isPlaying = false)
+                }
                 return@launch
             }
+            activeTrack = track
 
+            var exitedDueToFailure = false
             try {
                 val loopSamples = buildSeamlessLoopBuffer(sampleRate = sampleRate, profile = chosenProfile)
-                val chunkSamples = 2048
+                val chunkSamples = 4096
                 val chunk = ShortArray(chunkSamples)
                 var cursor = 0
                 var fadeProgress = 0f
@@ -345,11 +387,19 @@ class WhiteNoisePlayer(context: Context) {
                         chunk[i] = scaled.toShort()
                     }
                     val written = track.write(chunk, 0, chunkSamples)
-                    if (written < 0) break
+                    if (written < 0) {
+                        exitedDueToFailure = true
+                        break
+                    }
                 }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                // Normal coroutine cancellation from stop() / transient focus loss
             } catch (_: Throwable) {
-                // Gracefully exit audio loop on device interruption
+                exitedDueToFailure = true
             } finally {
+                if (activeTrack === track) {
+                    activeTrack = null
+                }
                 runCatching {
                     if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
                         track.pause()
@@ -358,6 +408,15 @@ class WhiteNoisePlayer(context: Context) {
                     }
                 }
                 runCatching { track.release() }
+                if (exitedDueToFailure) {
+                    synchronized(this@WhiteNoisePlayer) {
+                        if (!pausedForTransientFocusLoss) {
+                            unregisterNoisyReceiverIfNeeded()
+                            abandonAudioFocusCompat()
+                        }
+                        _state.value = _state.value.copy(isPlaying = false)
+                    }
+                }
             }
         }
     }
@@ -366,6 +425,15 @@ class WhiteNoisePlayer(context: Context) {
         private const val KEY_AUTO_PLAY = "auto_play_with_timer"
         private const val KEY_VOLUME = "noise_volume"
         private const val KEY_PROFILE = "noise_profile"
+
+        @Volatile
+        private var INSTANCE: WhiteNoisePlayer? = null
+
+        fun getInstance(context: Context): WhiteNoisePlayer {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: WhiteNoisePlayer(context.applicationContext).also { INSTANCE = it }
+            }
+        }
 
         internal fun buildSeamlessLoopBuffer(
             sampleRate: Int,

@@ -105,8 +105,9 @@ object StreakCalculator {
         val earliestOccDay = occurrences
             .mapNotNull { HabitScheduleEngine.toDayNumber(it.dateKey) }
             .minOrNull()
-        val minScanDay = minOf(startDay, earliestOccDay ?: startDay)
+        val rawMinScanDay = minOf(startDay, earliestOccDay ?: startDay)
         val maxScanDay = todayDay
+        val minScanDay = maxOf(rawMinScanDay, maxScanDay - 3650L)
 
         // Collect all scheduled or completed occurrence statuses in chronological order
         val scheduledStates = mutableListOf<Pair<String, Boolean>>()

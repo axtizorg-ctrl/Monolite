@@ -5,13 +5,16 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -36,14 +39,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -52,6 +55,7 @@ import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -79,12 +83,16 @@ class MonoliteDnsVpnService : VpnService() {
         Thread(r, "monolite-vpn-control").apply { isDaemon = true }
     }
     private val vpnControlDispatcher = vpnControlExecutor.asCoroutineDispatcher()
+    private val tcpStateExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "monolite-dns-tcp-state").apply { isDaemon = true }
+    }
     internal val dnsExecutor = createBoundedDnsExecutor()
     private val tunGeneration = AtomicInteger(0)
     private val writeLock = Any()
     private val statsLock = Any()
+    private val shieldLaunchLock = Any()
 
-    private data class TcpFlowKey(
+    internal data class TcpFlowKey(
         val isIpv6: Boolean,
         val srcHost: String,
         val srcPort: Int,
@@ -96,7 +104,17 @@ class MonoliteDnsVpnService : VpnService() {
         var serverSeq: Long,
         val requestBuffer: ByteArrayOutputStream = ByteArrayOutputStream(),
         @Volatile var lastTouchedElapsedMs: Long = 0L,
-        @Volatile var completed: Boolean = false
+        @Volatile var completed: Boolean = false,
+        val initialClientSeq: Long = 0L,
+        val initialServerSeq: Long = serverSeq,
+        @Volatile var closing: Boolean = false
+    )
+
+    internal data class TcpTransitionOutcome(
+        val immediatePackets: List<ByteArray> = emptyList(),
+        val dnsQueryPayload: ByteArray? = null,
+        val session: TcpDnsSession? = null,
+        val key: TcpFlowKey? = null
     )
 
     private val tcpSessions = ConcurrentHashMap<TcpFlowKey, TcpDnsSession>()
@@ -111,19 +129,43 @@ class MonoliteDnsVpnService : VpnService() {
     private var blockedRules: List<BlockedDomainEntity> = emptyList()
 
     @Volatile
-    private var upstreamDnsServers: List<InetAddress> = defaultUpstreamServers()
+    private var upstreamDnsServers: List<InetAddress> = emptyList()
+
+    @Volatile
+    private var underlyingNetwork: Network? = null
+
+    @Volatile
+    private var networkSupportsIpv6: Boolean = false
 
     @Volatile
     private var lastShieldLaunchAtMs: Long = Long.MIN_VALUE
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var physicalNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var tickerJob: Job? = null
-    private var currentStatsDayKey: String = CycleResetHelper.currentDayKey()
+    private val tickerWakeChannel = Channel<Unit>(Channel.CONFLATED)
+    private var screenReceiverRegistered = false
+    @Volatile
+    private var lastTimerProbeElapsedMs: Long = 0L
+    private var currentStatsDayKey: String = CycleResetHelper.currentDayKey(clock.nowMillis())
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT,
+                Intent.ACTION_SCREEN_OFF -> {
+                    tickerWakeChannel.trySend(Unit)
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
         ensureNotificationChannel(this)
+        registerScreenStateReceiver()
         observeBlockedDomains()
         registerNetworkMonitor()
         registerPassExpiryListener()
@@ -186,13 +228,35 @@ class MonoliteDnsVpnService : VpnService() {
         tunGeneration.incrementAndGet()
         closeTunInterface()
         unregisterNetworkMonitor()
+        unregisterScreenStateReceiver()
+        tickerWakeChannel.close()
         tcpSessions.clear()
         runCatching { dnsExecutor.shutdownNow() }
+        runCatching { tcpStateExecutor.shutdownNow() }
         runCatching { vpnControlDispatcher.close() }
         runCatching { vpnControlExecutor.shutdownNow() }
         isForegroundPromoted = false
         _status.update { it.copy(isRunning = false) }
         super.onDestroy()
+    }
+
+    private fun registerScreenStateReceiver() {
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(this, screenStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            screenReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!screenReceiverRegistered) return
+        runCatching { unregisterReceiver(screenStateReceiver) }
+        screenReceiverRegistered = false
     }
 
     private fun promoteToForeground() {
@@ -261,17 +325,25 @@ class MonoliteDnsVpnService : VpnService() {
     private fun reestablishTunInterfaceInternal() {
         if (prepare(this) != null) return
 
+        // Detect current physical network capabilities before building TUN so we do not inject
+        // a fake IPv6 DNS/route on IPv4-only networks (which breaks dual-stack browser resolution).
+        detectCurrentNetworkDnsState()
+
         val builder = Builder()
             .setSession("Monolite Website Blocker")
-            .setMtu(1500)
+            .setMtu(TUN_MTU)
             .addAddress(TUN_IPV4_CLIENT, 32)
             .addRoute(TUN_IPV4_DNS, 32)
             .addDnsServer(TUN_IPV4_DNS)
-            .addAddress(TUN_IPV6_CLIENT, 128)
-            .addRoute(TUN_IPV6_DNS, 128)
-            .addDnsServer(TUN_IPV6_DNS)
             .setBlocking(true)
             .allowBypass()
+
+        if (networkSupportsIpv6) {
+            builder
+                .addAddress(TUN_IPV6_CLIENT, 128)
+                .addRoute(TUN_IPV6_DNS, 128)
+                .addDnsServer(TUN_IPV6_DNS)
+        }
 
         runCatching { builder.addDisallowedApplication(packageName) }
 
@@ -335,10 +407,10 @@ class MonoliteDnsVpnService : VpnService() {
                 continue
             }
 
-            val parsedTcp = DnsPacketCodec.parseIpTcpDnsPacket(packetCopy, readLen)
+            val parsedTcp = DnsPacketCodec.parseIpTcpPacket(packetCopy, readLen, dnsPortOnly = false)
             if (parsedTcp != null) {
                 runCatching {
-                    dnsExecutor.execute {
+                    tcpStateExecutor.execute {
                         handleTcpDnsPacket(parsedTcp, output, generation, pfd)
                     }
                 }
@@ -368,7 +440,14 @@ class MonoliteDnsVpnService : VpnService() {
         ) ?: return
 
         val responsePacket = DnsPacketCodec.buildUdpResponsePacket(request, responsePayload)
-        writePacketToTun(output, responsePacket, generation, pfd)
+        if (responsePacket.size > TUN_MTU) {
+            // Avoid kernel dropping >1500B DF UDP packets on TUN: signal TC=1 so resolver retries over TCP 53
+            val truncatedPayload = DnsPacketCodec.buildTruncatedDnsPayload(request)
+            val truncatedPacket = DnsPacketCodec.buildUdpResponsePacket(request, truncatedPayload)
+            writePacketToTun(output, truncatedPacket, generation, pfd)
+        } else {
+            writePacketToTun(output, responsePacket, generation, pfd)
+        }
     }
 
     private fun handleTcpDnsPacket(
@@ -380,153 +459,69 @@ class MonoliteDnsVpnService : VpnService() {
         if (tunGeneration.get() != generation || tunInterface !== pfd) return
 
         evictStaleTcpSessions()
-        val srcHost = runCatching { InetAddress.getByAddress(packet.srcAddress).hostAddress ?: "" }
-            .getOrDefault("")
-        val key = TcpFlowKey(
-            isIpv6 = packet.isIpv6,
-            srcHost = srcHost,
-            srcPort = packet.srcPort,
-            dstPort = packet.dstPort
+        val transition = processTcpPacketState(
+            packet = packet,
+            sessions = tcpSessions,
+            nowElapsedMs = clock.elapsedRealtimeMillis()
         )
-
-        if (packet.isRst) {
-            tcpSessions.remove(key)
-            return
+        transition.immediatePackets.forEach { replyPacket ->
+            writePacketToTun(output, replyPacket, generation, pfd)
         }
 
-        val now = clock.elapsedRealtimeMillis()
-        if (packet.isSyn && !packet.isAck) {
-            val initialServerSeq = (System.nanoTime() and 0x7FFFFFFFL)
-            val clientNext = (packet.seqNumber + 1L) and 0xFFFFFFFFL
-            val session = TcpDnsSession(
-                clientNextSeq = clientNext,
-                serverSeq = (initialServerSeq + 1L) and 0xFFFFFFFFL,
-                lastTouchedElapsedMs = now
-            )
-            tcpSessions[key] = session
-            val synAck = DnsPacketCodec.buildTcpResponsePacket(
-                request = packet,
-                seqNumber = initialServerSeq,
-                ackNumber = clientNext,
-                flags = DnsPacketCodec.TCP_FLAG_SYN or DnsPacketCodec.TCP_FLAG_ACK
-            )
-            writePacketToTun(output, synAck, generation, pfd)
-            return
-        }
+        val queryBytes = transition.dnsQueryPayload ?: return
+        val session = transition.session ?: return
+        val key = transition.key ?: return
 
-        val session = tcpSessions[key]
-        if (session == null) {
-            val rst = DnsPacketCodec.buildTcpResponsePacket(
-                request = packet,
-                seqNumber = packet.ackNumber and 0xFFFFFFFFL,
-                ackNumber = (packet.seqNumber + packet.payload.size.toLong().coerceAtLeast(1L)) and 0xFFFFFFFFL,
-                flags = DnsPacketCodec.TCP_FLAG_RST or DnsPacketCodec.TCP_FLAG_ACK
-            )
-            writePacketToTun(output, rst, generation, pfd)
-            return
-        }
-
-        var dnsRequestPayload: ByteArray? = null
-        synchronized(session) {
-            session.lastTouchedElapsedMs = now
-            if (session.completed) return
-
-            if (packet.payload.isNotEmpty()) {
-                if (packet.seqNumber == session.clientNextSeq &&
-                    session.requestBuffer.size() + packet.payload.size <= 4098
-                ) {
-                    session.requestBuffer.write(packet.payload)
-                    session.clientNextSeq = (session.clientNextSeq + packet.payload.size.toLong()) and 0xFFFFFFFFL
-
-                    val ack = DnsPacketCodec.buildTcpResponsePacket(
-                        request = packet,
-                        seqNumber = session.serverSeq,
-                        ackNumber = session.clientNextSeq,
-                        flags = DnsPacketCodec.TCP_FLAG_ACK
+        runCatching {
+            dnsExecutor.execute {
+                if (tunGeneration.get() != generation || tunInterface !== pfd) return@execute
+                val parsedQuestion = DnsPacketCodec.parseDnsQuery(queryBytes)
+                val responseDns = if (parsedQuestion != null) {
+                    resolveDnsQueryPayload(
+                        dnsPayload = queryBytes,
+                        question = parsedQuestion,
+                        preferTcpUpstream = true
                     )
-                    writePacketToTun(output, ack, generation, pfd)
-
-                    val accumulated = session.requestBuffer.toByteArray()
-                    if (accumulated.size >= 2) {
-                        val declaredLen = DnsPacketCodec.readUInt16(accumulated, 0)
-                        if (declaredLen in 12..4096 && accumulated.size >= 2 + declaredLen) {
-                            dnsRequestPayload = accumulated.copyOfRange(2, 2 + declaredLen)
-                            session.completed = true
-                        }
-                    }
                 } else {
+                    null
+                }
+
+                if (responseDns == null) {
                     tcpSessions.remove(key)
-                    val rst = DnsPacketCodec.buildTcpResponsePacket(
+                    val rst = synchronized(session) {
+                        DnsPacketCodec.buildTcpResponsePacket(
+                            request = packet,
+                            seqNumber = session.serverSeq,
+                            ackNumber = session.clientNextSeq,
+                            flags = DnsPacketCodec.TCP_FLAG_RST or DnsPacketCodec.TCP_FLAG_ACK
+                        )
+                    }
+                    writePacketToTun(output, rst, generation, pfd)
+                    return@execute
+                }
+
+                val framed = ByteArray(2 + responseDns.size)
+                framed[0] = ((responseDns.size ushr 8) and 0xFF).toByte()
+                framed[1] = (responseDns.size and 0xFF).toByte()
+                System.arraycopy(responseDns, 0, framed, 2, responseDns.size)
+
+                val dataPacket = synchronized(session) {
+                    val pkt = DnsPacketCodec.buildTcpResponsePacket(
                         request = packet,
                         seqNumber = session.serverSeq,
                         ackNumber = session.clientNextSeq,
-                        flags = DnsPacketCodec.TCP_FLAG_RST or DnsPacketCodec.TCP_FLAG_ACK
+                        flags = DnsPacketCodec.TCP_FLAG_PSH or DnsPacketCodec.TCP_FLAG_ACK or DnsPacketCodec.TCP_FLAG_FIN,
+                        payload = framed
                     )
-                    writePacketToTun(output, rst, generation, pfd)
-                    return
+                    // Account for framed bytes + 1 FIN sequence number and mark session closing so the
+                    // client's subsequent ACK / FIN+ACK receives a graceful ACK instead of RST.
+                    session.serverSeq = (session.serverSeq + framed.size.toLong() + 1L) and 0xFFFFFFFFL
+                    session.closing = true
+                    session.lastTouchedElapsedMs = clock.elapsedRealtimeMillis()
+                    pkt
                 }
+                writePacketToTun(output, dataPacket, generation, pfd)
             }
-
-            if (packet.isFin && dnsRequestPayload == null) {
-                session.clientNextSeq = (session.clientNextSeq + 1L) and 0xFFFFFFFFL
-                val finAck = DnsPacketCodec.buildTcpResponsePacket(
-                    request = packet,
-                    seqNumber = session.serverSeq,
-                    ackNumber = session.clientNextSeq,
-                    flags = DnsPacketCodec.TCP_FLAG_FIN or DnsPacketCodec.TCP_FLAG_ACK
-                )
-                tcpSessions.remove(key)
-                writePacketToTun(output, finAck, generation, pfd)
-                return
-            }
-        }
-
-        val queryBytes = dnsRequestPayload ?: return
-        val parsedQuestion = DnsPacketCodec.parseDnsQuery(queryBytes)
-        if (parsedQuestion == null) {
-            tcpSessions.remove(key)
-            val rst = DnsPacketCodec.buildTcpResponsePacket(
-                request = packet,
-                seqNumber = session.serverSeq,
-                ackNumber = session.clientNextSeq,
-                flags = DnsPacketCodec.TCP_FLAG_RST or DnsPacketCodec.TCP_FLAG_ACK
-            )
-            writePacketToTun(output, rst, generation, pfd)
-            return
-        }
-
-        val responseDns = resolveDnsQueryPayload(
-            dnsPayload = queryBytes,
-            question = parsedQuestion,
-            preferTcpUpstream = true
-        )
-        if (responseDns == null) {
-            tcpSessions.remove(key)
-            val rst = DnsPacketCodec.buildTcpResponsePacket(
-                request = packet,
-                seqNumber = session.serverSeq,
-                ackNumber = session.clientNextSeq,
-                flags = DnsPacketCodec.TCP_FLAG_RST or DnsPacketCodec.TCP_FLAG_ACK
-            )
-            writePacketToTun(output, rst, generation, pfd)
-            return
-        }
-
-        val framed = ByteArray(2 + responseDns.size)
-        framed[0] = ((responseDns.size ushr 8) and 0xFF).toByte()
-        framed[1] = (responseDns.size and 0xFF).toByte()
-        System.arraycopy(responseDns, 0, framed, 2, responseDns.size)
-
-        synchronized(session) {
-            val dataPacket = DnsPacketCodec.buildTcpResponsePacket(
-                request = packet,
-                seqNumber = session.serverSeq,
-                ackNumber = session.clientNextSeq,
-                flags = DnsPacketCodec.TCP_FLAG_PSH or DnsPacketCodec.TCP_FLAG_ACK or DnsPacketCodec.TCP_FLAG_FIN,
-                payload = framed
-            )
-            writePacketToTun(output, dataPacket, generation, pfd)
-            tcpSessions.remove(key)
         }
     }
 
@@ -541,10 +536,14 @@ class MonoliteDnsVpnService : VpnService() {
         preferTcpUpstream: Boolean
     ): ByteArray? {
         val allowance = ScreenAllowanceStore.getInstance(this)
-        val timerStore = PomodoroTimerStore.getInstance(this)
-        if (timerStore.readSnapshot().hasExpiredJustNow) {
-            runBlocking {
-                PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteDnsVpnService)
+        val nowElapsed = clock.elapsedRealtimeMillis()
+        if (nowElapsed - lastTimerProbeElapsedMs >= 1_000L) {
+            lastTimerProbeElapsedMs = nowElapsed
+            val timerStore = PomodoroTimerStore.getInstance(this)
+            if (timerStore.readSnapshot().hasExpiredJustNow) {
+                serviceScope.launch {
+                    PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteDnsVpnService)
+                }
             }
         }
 
@@ -576,6 +575,7 @@ class MonoliteDnsVpnService : VpnService() {
                 // from stealing Pomodoro rest bonuses.
                 if (isDeviceAwakeAndUnlocked() && MonoliteBlockerService.isForegroundAppBrowser()) {
                     allowance.recordBlockedWebsiteAccess(matchingRule.domain)
+                    tickerWakeChannel.trySend(Unit)
                 }
             }
         }
@@ -583,7 +583,7 @@ class MonoliteDnsVpnService : VpnService() {
         val upstreamPayload = if (preferTcpUpstream) {
             forwardDnsQueryToUpstreamTcp(dnsPayload) ?: forwardDnsQueryToUpstream(dnsPayload)
         } else {
-            forwardDnsQueryToUpstream(dnsPayload)
+            forwardDnsQueryToUpstream(dnsPayload) ?: forwardDnsQueryToUpstreamTcp(dnsPayload)
         } ?: return null
 
         return if (matchingRule != null) {
@@ -605,46 +605,62 @@ class MonoliteDnsVpnService : VpnService() {
         }
     }
 
+    private fun buildUpstreamCandidateList(): List<InetAddress> {
+        val allowV6 = networkSupportsIpv6
+        return (upstreamDnsServers + defaultUpstreamServers(includeIpv6 = allowV6))
+            .filter { allowV6 || it is Inet4Address }
+            .distinct()
+    }
+
     private fun forwardDnsQueryToUpstream(dnsPayload: ByteArray): ByteArray? {
-        val candidates = (upstreamDnsServers + defaultUpstreamServers()).distinct()
+        val candidates = buildUpstreamCandidateList()
         val responseBuf = ByteArray(4096)
+        var fallbackServfail: ByteArray? = null
 
         for (server in candidates) {
             var socket: DatagramSocket? = null
             try {
                 socket = DatagramSocket()
+                runCatching { underlyingNetwork?.bindSocket(socket) }
                 if (!protect(socket)) {
                     socket.close()
                     continue
                 }
-                socket.soTimeout = 2_000
+                socket.soTimeout = 1_100
                 val outPacket = DatagramPacket(dnsPayload, dnsPayload.size, server, 53)
                 socket.send(outPacket)
 
                 val inPacket = DatagramPacket(responseBuf, responseBuf.size)
                 socket.receive(inPacket)
-                return responseBuf.copyOf(inPacket.length)
+                val resp = responseBuf.copyOf(inPacket.length)
+                val rcode = DnsPacketCodec.readDnsRcode(resp)
+                if (rcode == 2 || rcode == 5) {
+                    if (fallbackServfail == null) fallbackServfail = resp
+                    continue
+                }
+                return resp
             } catch (_: Exception) {
                 // Try next upstream resolver
             } finally {
                 runCatching { socket?.close() }
             }
         }
-        return null
+        return fallbackServfail
     }
 
     private fun forwardDnsQueryToUpstreamTcp(dnsPayload: ByteArray): ByteArray? {
-        val candidates = (upstreamDnsServers + defaultUpstreamServers()).distinct()
+        val candidates = buildUpstreamCandidateList()
         for (server in candidates) {
             var socket: Socket? = null
             try {
                 socket = Socket()
+                runCatching { underlyingNetwork?.bindSocket(socket) }
                 if (!protect(socket)) {
                     socket.close()
                     continue
                 }
-                socket.soTimeout = 2_500
-                socket.connect(InetSocketAddress(server, 53), 2_000)
+                socket.soTimeout = 2_000
+                socket.connect(InetSocketAddress(server, 53), 1_500)
                 val out = DataOutputStream(socket.getOutputStream())
                 out.writeShort(dnsPayload.size)
                 out.write(dnsPayload)
@@ -691,32 +707,49 @@ class MonoliteDnsVpnService : VpnService() {
     private fun startSharedWebsiteSessionTicker() {
         tickerJob?.cancel()
         tickerJob = serviceScope.launch {
-            var tickCount = 0
+            val allowance = ScreenAllowanceStore.getInstance(this@MonoliteDnsVpnService)
+            val timerStore = PomodoroTimerStore.getInstance(this@MonoliteDnsVpnService)
+            var activeTickCount = 0
             while (isActive) {
-                delay(1_000L)
-                tickCount++
-                if (tickCount % 10 == 0) {
-                    evictStaleTcpSessions()
-                }
-                if (tunInterface == null) continue
-                if (!isDeviceAwakeAndUnlocked()) continue
-
-                val timerStore = PomodoroTimerStore.getInstance(this@MonoliteDnsVpnService)
-                if (timerStore.readSnapshot().hasExpiredJustNow) {
-                    PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteDnsVpnService)
+                val hasActiveTunAndUnlocked = tunInterface != null && isDeviceAwakeAndUnlocked()
+                val shouldConsumeBrowserPass = if (hasActiveTunAndUnlocked) {
+                    allowance.refreshState()
+                    allowance.canOpenBlockedAppNow() &&
+                        MonoliteBlockerService.isAccessibilityActive() &&
+                        MonoliteBlockerService.isForegroundAppBrowser() &&
+                        allowance.getActiveWebsiteBrowserSessionDomain() != null
+                } else {
+                    false
                 }
 
-                val allowance = ScreenAllowanceStore.getInstance(this@MonoliteDnsVpnService)
-                allowance.refreshState()
-                if (allowance.canOpenBlockedAppNow() &&
-                    MonoliteBlockerService.isAccessibilityActive() &&
-                    MonoliteBlockerService.isForegroundAppBrowser() &&
-                    allowance.getActiveWebsiteBrowserSessionDomain() != null
-                ) {
-                    if (timerStore.readSnapshot().uiState.let { it.isBreakPhase && it.isRunning }) {
-                        timerStore.markBlockedAppUsedDuringBreak()
+                if (shouldConsumeBrowserPass) {
+                    withTimeoutOrNull(1_000L) { tickerWakeChannel.receive() }
+                    activeTickCount++
+                    if (activeTickCount % 10 == 0) {
+                        evictStaleTcpSessions()
                     }
-                    allowance.consumeSharedScreenSecondIfNeeded()
+                    if (timerStore.readSnapshot().hasExpiredJustNow) {
+                        PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteDnsVpnService)
+                    }
+                    allowance.refreshState()
+                    if (isDeviceAwakeAndUnlocked() &&
+                        allowance.canOpenBlockedAppNow() &&
+                        MonoliteBlockerService.isAccessibilityActive() &&
+                        MonoliteBlockerService.isForegroundAppBrowser() &&
+                        allowance.getActiveWebsiteBrowserSessionDomain() != null
+                    ) {
+                        if (timerStore.readSnapshot().uiState.let { it.isBreakPhase && it.isRunning }) {
+                            timerStore.markBlockedAppUsedDuringBreak()
+                        }
+                        allowance.consumeSharedScreenSecondIfNeeded()
+                    }
+                } else if (tcpSessions.isNotEmpty()) {
+                    withTimeoutOrNull(25_000L) { tickerWakeChannel.receive() }
+                    evictStaleTcpSessions()
+                } else {
+                    // Completely idle (screen off, or no active website spend pass and no open TCP DNS sessions):
+                    // suspend at 0% CPU wake until screen turns on or a blocked site is accessed.
+                    tickerWakeChannel.receiveCatching().getOrNull() ?: break
                 }
             }
         }
@@ -724,8 +757,10 @@ class MonoliteDnsVpnService : VpnService() {
 
     private fun launchWebsiteShieldIfAppropriate(domain: String) {
         val now = clock.elapsedRealtimeMillis()
-        if (now - lastShieldLaunchAtMs < 4_000L) return
-        lastShieldLaunchAtMs = now
+        synchronized(shieldLaunchLock) {
+            if (now - lastShieldLaunchAtMs < 4_000L) return
+            lastShieldLaunchAtMs = now
+        }
 
         val intent = Intent(this, BlockShieldActivity::class.java).apply {
             addFlags(
@@ -789,16 +824,41 @@ class MonoliteDnsVpnService : VpnService() {
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 detectCurrentNetworkDnsState()
             }
+
+            override fun onLost(network: Network) {
+                if (underlyingNetwork == network) {
+                    underlyingNetwork = null
+                    upstreamDnsServers = emptyList()
+                    detectCurrentNetworkDnsState()
+                }
+            }
         }
         networkCallback = cb
         runCatching { cm.registerDefaultNetworkCallback(cb) }
+
+        val physReq = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val physCb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                detectCurrentNetworkDnsState()
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                updateDnsStateFromLinkProperties(cm, network, linkProperties)
+            }
+        }
+        physicalNetworkCallback = physCb
+        runCatching { cm.registerNetworkCallback(physReq, physCb) }
     }
 
     private fun unregisterNetworkMonitor() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val cb = networkCallback ?: return
-        runCatching { cm.unregisterNetworkCallback(cb) }
+        networkCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
         networkCallback = null
+        physicalNetworkCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+        physicalNetworkCallback = null
     }
 
     private fun detectCurrentNetworkDnsState() {
@@ -820,16 +880,28 @@ class MonoliteDnsVpnService : VpnService() {
             return
         }
 
+        underlyingNetwork = network
+
+        val usableV6 = hasUsableGlobalIpv6(linkProperties)
+        val v6Changed = usableV6 != networkSupportsIpv6
+        networkSupportsIpv6 = usableV6
+
         val nonTunServers = linkProperties.dnsServers
             .filter { addr ->
                 !addr.isLoopbackAddress &&
                     !addr.isAnyLocalAddress &&
+                    !addr.isLinkLocalAddress &&
+                    !addr.isMulticastAddress &&
                     !addr.address.contentEquals(tunIpv4DnsBytes) &&
-                    !addr.address.contentEquals(tunIpv6DnsBytes)
+                    !addr.address.contentEquals(tunIpv6DnsBytes) &&
+                    (usableV6 || addr is Inet4Address)
             }
             .sortedBy { if (it is Inet4Address) 0 else 1 }
-        if (nonTunServers.isNotEmpty()) {
-            upstreamDnsServers = nonTunServers
+        // Always replace stale upstream servers on network update (falling back to default public DNS when empty)
+        upstreamDnsServers = nonTunServers
+
+        if (v6Changed && tunInterface != null) {
+            scheduleReestablish()
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -843,6 +915,26 @@ class MonoliteDnsVpnService : VpnService() {
             }
             refreshOngoingNotification()
         }
+    }
+
+    private fun hasUsableGlobalIpv6(linkProperties: LinkProperties): Boolean {
+        val hasGlobalAddr = linkProperties.linkAddresses.any { linkAddr ->
+            val addr = linkAddr.address
+            addr is Inet6Address &&
+                !addr.isLoopbackAddress &&
+                !addr.isAnyLocalAddress &&
+                !addr.isLinkLocalAddress &&
+                !addr.isMulticastAddress &&
+                !addr.isSiteLocalAddress
+        }
+        val hasGlobalDns = linkProperties.dnsServers.any { addr ->
+            addr is Inet6Address &&
+                !addr.isLoopbackAddress &&
+                !addr.isAnyLocalAddress &&
+                !addr.isLinkLocalAddress &&
+                !addr.isMulticastAddress
+        }
+        return hasGlobalAddr || hasGlobalDns
     }
 
     private fun stopVpnInternal(revoked: Boolean) {
@@ -949,8 +1041,185 @@ class MonoliteDnsVpnService : VpnService() {
         internal const val DNS_CORE_THREADS = 4
         internal const val DNS_MAX_THREADS = 8
         internal const val DNS_QUEUE_CAPACITY = 64
+        internal const val TUN_MTU = 1500
         internal const val MAX_TCP_SESSIONS = 256
         internal const val TCP_SESSION_IDLE_TIMEOUT_MS = 10_000L
+
+        internal fun processTcpPacketState(
+            packet: ParsedTcpPacket,
+            sessions: MutableMap<TcpFlowKey, TcpDnsSession>,
+            nowElapsedMs: Long
+        ): TcpTransitionOutcome {
+            if (packet.dstPort != 53) {
+                // Immediately reset opportunistic DoT (port 853) or unsupported TCP probes to TUN DNS IP
+                // so Android netd falls back to port 53 without stalling website resolution.
+                if (packet.isSyn && !packet.isRst) {
+                    val rst = DnsPacketCodec.buildTcpResponsePacket(
+                        request = packet,
+                        seqNumber = if (packet.isAck) (packet.ackNumber and 0xFFFFFFFFL) else 0L,
+                        ackNumber = (packet.seqNumber + 1L) and 0xFFFFFFFFL,
+                        flags = DnsPacketCodec.TCP_FLAG_RST or DnsPacketCodec.TCP_FLAG_ACK
+                    )
+                    return TcpTransitionOutcome(immediatePackets = listOf(rst))
+                }
+                return TcpTransitionOutcome()
+            }
+
+            val srcHost = runCatching { InetAddress.getByAddress(packet.srcAddress).hostAddress ?: "" }
+                .getOrDefault("")
+            val key = TcpFlowKey(
+                isIpv6 = packet.isIpv6,
+                srcHost = srcHost,
+                srcPort = packet.srcPort,
+                dstPort = packet.dstPort
+            )
+
+            if (packet.isRst) {
+                sessions.remove(key)
+                return TcpTransitionOutcome()
+            }
+
+            if (packet.isSyn && !packet.isAck) {
+                val existing = sessions[key]
+                if (existing != null && !existing.completed && !existing.closing &&
+                    existing.initialClientSeq == packet.seqNumber
+                ) {
+                    existing.lastTouchedElapsedMs = nowElapsedMs
+                    val retransmittedSynAck = DnsPacketCodec.buildTcpResponsePacket(
+                        request = packet,
+                        seqNumber = existing.initialServerSeq,
+                        ackNumber = existing.clientNextSeq,
+                        flags = DnsPacketCodec.TCP_FLAG_SYN or DnsPacketCodec.TCP_FLAG_ACK
+                    )
+                    return TcpTransitionOutcome(immediatePackets = listOf(retransmittedSynAck))
+                }
+                val initialServerSeq = (System.nanoTime() and 0x7FFFFFFFL)
+                val clientNext = (packet.seqNumber + 1L) and 0xFFFFFFFFL
+                val session = TcpDnsSession(
+                    clientNextSeq = clientNext,
+                    serverSeq = (initialServerSeq + 1L) and 0xFFFFFFFFL,
+                    lastTouchedElapsedMs = nowElapsedMs,
+                    initialClientSeq = packet.seqNumber,
+                    initialServerSeq = initialServerSeq
+                )
+                sessions[key] = session
+                val synAck = DnsPacketCodec.buildTcpResponsePacket(
+                    request = packet,
+                    seqNumber = initialServerSeq,
+                    ackNumber = clientNext,
+                    flags = DnsPacketCodec.TCP_FLAG_SYN or DnsPacketCodec.TCP_FLAG_ACK
+                )
+                return TcpTransitionOutcome(immediatePackets = listOf(synAck))
+            }
+
+            val session = sessions[key]
+            if (session == null) {
+                if (packet.isFin && packet.payload.isEmpty()) {
+                    return TcpTransitionOutcome()
+                }
+                val rst = DnsPacketCodec.buildTcpResponsePacket(
+                    request = packet,
+                    seqNumber = packet.ackNumber and 0xFFFFFFFFL,
+                    ackNumber = (packet.seqNumber + packet.payload.size.toLong().coerceAtLeast(1L)) and 0xFFFFFFFFL,
+                    flags = DnsPacketCodec.TCP_FLAG_RST or DnsPacketCodec.TCP_FLAG_ACK
+                )
+                return TcpTransitionOutcome(immediatePackets = listOf(rst))
+            }
+
+            var dnsRequestPayload: ByteArray? = null
+            val replies = mutableListOf<ByteArray>()
+            synchronized(session) {
+                session.lastTouchedElapsedMs = nowElapsedMs
+                if (session.closing) {
+                    if (packet.isFin) {
+                        val nextAck = (packet.seqNumber + packet.payload.size.toLong() + 1L) and 0xFFFFFFFFL
+                        replies += DnsPacketCodec.buildTcpResponsePacket(
+                            request = packet,
+                            seqNumber = session.serverSeq,
+                            ackNumber = nextAck,
+                            flags = DnsPacketCodec.TCP_FLAG_ACK
+                        )
+                        sessions.remove(key)
+                    }
+                    return TcpTransitionOutcome(immediatePackets = replies)
+                }
+                if (session.completed) {
+                    return TcpTransitionOutcome()
+                }
+
+                if (packet.payload.isNotEmpty()) {
+                    if (packet.seqNumber == session.clientNextSeq &&
+                        session.requestBuffer.size() + packet.payload.size <= 4098
+                    ) {
+                        session.requestBuffer.write(packet.payload)
+                        session.clientNextSeq = (session.clientNextSeq + packet.payload.size.toLong()) and 0xFFFFFFFFL
+
+                        val accumulated = session.requestBuffer.toByteArray()
+                        if (accumulated.size >= 2) {
+                            val declaredLen = DnsPacketCodec.readUInt16(accumulated, 0)
+                            if (declaredLen !in 12..4096) {
+                                sessions.remove(key)
+                                replies += DnsPacketCodec.buildTcpResponsePacket(
+                                    request = packet,
+                                    seqNumber = session.serverSeq,
+                                    ackNumber = session.clientNextSeq,
+                                    flags = DnsPacketCodec.TCP_FLAG_RST or DnsPacketCodec.TCP_FLAG_ACK
+                                )
+                                return TcpTransitionOutcome(immediatePackets = replies)
+                            }
+                            if (accumulated.size >= 2 + declaredLen) {
+                                dnsRequestPayload = accumulated.copyOfRange(2, 2 + declaredLen)
+                                session.completed = true
+                            }
+                        }
+
+                        replies += DnsPacketCodec.buildTcpResponsePacket(
+                            request = packet,
+                            seqNumber = session.serverSeq,
+                            ackNumber = session.clientNextSeq,
+                            flags = DnsPacketCodec.TCP_FLAG_ACK
+                        )
+                    } else if (((session.clientNextSeq - packet.seqNumber) and 0xFFFFFFFFL) in 1L..65536L) {
+                        // Duplicate/retransmitted TCP segment already received: re-ACK cleanly instead of RST
+                        replies += DnsPacketCodec.buildTcpResponsePacket(
+                            request = packet,
+                            seqNumber = session.serverSeq,
+                            ackNumber = session.clientNextSeq,
+                            flags = DnsPacketCodec.TCP_FLAG_ACK
+                        )
+                        return TcpTransitionOutcome(immediatePackets = replies)
+                    } else {
+                        sessions.remove(key)
+                        replies += DnsPacketCodec.buildTcpResponsePacket(
+                            request = packet,
+                            seqNumber = session.serverSeq,
+                            ackNumber = session.clientNextSeq,
+                            flags = DnsPacketCodec.TCP_FLAG_RST or DnsPacketCodec.TCP_FLAG_ACK
+                        )
+                        return TcpTransitionOutcome(immediatePackets = replies)
+                    }
+                }
+
+                if (packet.isFin && dnsRequestPayload == null) {
+                    session.clientNextSeq = (session.clientNextSeq + 1L) and 0xFFFFFFFFL
+                    replies += DnsPacketCodec.buildTcpResponsePacket(
+                        request = packet,
+                        seqNumber = session.serverSeq,
+                        ackNumber = session.clientNextSeq,
+                        flags = DnsPacketCodec.TCP_FLAG_FIN or DnsPacketCodec.TCP_FLAG_ACK
+                    )
+                    sessions.remove(key)
+                    return TcpTransitionOutcome(immediatePackets = replies)
+                }
+            }
+
+            return TcpTransitionOutcome(
+                immediatePackets = replies,
+                dnsQueryPayload = dnsRequestPayload,
+                session = session,
+                key = key
+            )
+        }
 
         internal fun <K> evictStaleTcpSessionsFromMap(
             sessions: MutableMap<K, TcpDnsSession>,
@@ -1035,13 +1304,14 @@ class MonoliteDnsVpnService : VpnService() {
         private val _status = MutableStateFlow(VpnBlockerStatus())
         val status: StateFlow<VpnBlockerStatus> = _status.asStateFlow()
 
-        private fun defaultUpstreamServers(): List<InetAddress> = listOf(
-            InetAddress.getByAddress(byteArrayOf(1, 1, 1, 1)),
-            InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8)),
-            // Fallback IPv6 resolvers for IPv6-only networks
-            InetAddress.getByName("2606:4700:4700::1111"),
-            InetAddress.getByName("2001:4860:4860::8888")
-        )
+        private fun defaultUpstreamServers(includeIpv6: Boolean = true): List<InetAddress> = buildList {
+            add(InetAddress.getByAddress(byteArrayOf(1, 1, 1, 1)))
+            add(InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8)))
+            if (includeIpv6) {
+                add(InetAddress.getByName("2606:4700:4700::1111"))
+                add(InetAddress.getByName("2001:4860:4860::8888"))
+            }
+        }
 
         fun isVpnConsentGranted(context: Context): Boolean = prepare(context) == null
 

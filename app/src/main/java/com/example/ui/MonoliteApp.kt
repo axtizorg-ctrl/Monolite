@@ -142,12 +142,20 @@ fun MonoliteApp(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var showCreateRoutineDialog by remember { mutableStateOf(false) }
+    var initialCreateRoutineFolderId by remember { mutableStateOf<Long?>(null) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.checkAutoResetIfNeeded()
-                viewModel.refreshBlockerStatus()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    viewModel.setUiActive(true)
+                    viewModel.checkAutoResetIfNeeded()
+                    viewModel.refreshBlockerStatus()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    viewModel.setUiActive(false)
+                }
+                else -> {}
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -268,7 +276,19 @@ fun MonoliteApp(
                             onOpenRoutine = { id ->
                                 safeNavigate(MonoliteRoutes.routineDetail(id))
                             },
-                            onCreateRoutineClick = { showCreateRoutineDialog = true },
+                            onCreateRoutineClick = { folderId ->
+                                initialCreateRoutineFolderId = folderId
+                                showCreateRoutineDialog = true
+                            },
+                            onCreateFolder = { name, weekdaysMask ->
+                                viewModel.createRoutineFolder(name, weekdaysMask)
+                            },
+                            onUpdateFolder = { folder, name, weekdaysMask ->
+                                viewModel.updateRoutineFolder(folder, name, weekdaysMask)
+                            },
+                            onDeleteFolder = { folderId ->
+                                viewModel.deleteRoutineFolder(folderId)
+                            },
                             onOpenBottle = {
                                 navigateToTab(MonoliteRoutes.BOTTLE)
                             }
@@ -386,6 +406,10 @@ fun MonoliteApp(
                             onSetWhiteNoiseAutoPlay = { enabled -> viewModel.setWhiteNoiseAutoPlay(enabled) },
                             onSetWhiteNoiseVolume = { vol -> viewModel.setWhiteNoiseVolume(vol) },
                             onSetWhiteNoiseProfile = { profile -> viewModel.setWhiteNoiseProfile(profile) },
+                            onSelectAlarmSoundMode = { mode -> viewModel.selectAlarmSoundMode(mode) },
+                            onSetCustomAlarmSound = { uri, title -> viewModel.setCustomAlarmSound(uri, title) },
+                            onTogglePreviewAlarmSound = { viewModel.togglePreviewAlarmSound() },
+                            onAcceptActiveAlarm = { viewModel.acceptActiveAlarm() },
                             onToggleBlockedApp = { app, blocked -> viewModel.toggleBlockedApp(app, blocked) },
                             onSetExchangeMode = { mode -> viewModel.setExchangeMode(mode) },
                             onSetCustomRatio = { focusUnits, appUnits ->
@@ -447,10 +471,14 @@ fun MonoliteApp(
                         val routineProgress = uiState.routines.find { it.routine.id == routineId }
                         RoutineDetailScreen(
                             routineProgress = routineProgress,
+                            folders = uiState.routineFolders,
+                            onCreateFolder = { name, mask -> viewModel.createRoutineFolder(name, mask) },
                             onBack = safePopBackStack,
                             onUploadPhoto = { id, uri -> viewModel.uploadRoutinePhoto(id, uri) },
                             onRemovePhoto = { routine -> viewModel.removeRoutinePhoto(routine) },
-                            onUpdateRoutine = { routine, title, subtitle -> viewModel.updateRoutine(routine, title, subtitle) },
+                            onUpdateRoutine = { routine, title, subtitle, folderId, weekdaysMask ->
+                                viewModel.updateRoutine(routine, title, subtitle, folderId, weekdaysMask)
+                            },
                             onDeleteRoutine = { routine -> viewModel.deleteRoutine(routine) },
                             onAddTask = { id, title, xp, time -> viewModel.addTask(id, title, xp, time) },
                             onUpdateTask = { task, title, xp, time -> viewModel.updateTask(task, title, xp, time) },
@@ -487,10 +515,13 @@ fun MonoliteApp(
 
     if (showCreateRoutineDialog) {
         RoutineEditorDialog(
+            folders = uiState.routineFolders,
+            initialFolderId = initialCreateRoutineFolderId,
+            onCreateFolderInline = { name, mask -> viewModel.createRoutineFolder(name, mask) },
             onDismiss = { showCreateRoutineDialog = false },
-            onConfirm = { title, subtitle, artKey ->
+            onConfirm = { title, subtitle, artKey, folderId, weekdaysMask ->
                 showCreateRoutineDialog = false
-                viewModel.createRoutine(title, subtitle, artKey) { newId ->
+                viewModel.createRoutine(title, subtitle, artKey, folderId, weekdaysMask) { newId ->
                     safeNavigate(MonoliteRoutes.routineDetail(newId))
                 }
             }

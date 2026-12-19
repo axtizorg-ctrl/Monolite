@@ -2,9 +2,11 @@ package com.example.blocker
 
 import android.accessibilityservice.AccessibilityService
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -13,6 +15,7 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.view.accessibility.AccessibilityEvent
 import android.view.inputmethod.InputMethodManager
+import androidx.core.content.ContextCompat
 import com.example.data.MonoliteClock
 import com.example.data.MonoliteDatabase
 import com.example.data.PomodoroCompletionCoordinator
@@ -24,12 +27,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MonoliteBlockerService : AccessibilityService() {
 
@@ -51,14 +53,36 @@ class MonoliteBlockerService : AccessibilityService() {
     private var knownBrowserPackages: Set<String> = DEFAULT_BROWSER_PACKAGES
 
     private var monitorJob: Job? = null
+    private val tickerWakeChannel = Channel<Unit>(Channel.CONFLATED)
+    private var screenReceiverRegistered = false
+    private val shieldLock = Any()
+
+    @Volatile
     private var lastShieldLaunchAt = 0L
+
+    @Volatile
     private var lastShieldPackage: String? = null
+
+    @Volatile
     private var lastImeRefreshAt = 0L
+
+    @Volatile
     private var lastBrowserRefreshAt = 0L
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT,
+                Intent.ACTION_SCREEN_OFF -> tickerWakeChannel.trySend(Unit)
+            }
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeServiceInstance = this
+        registerScreenStateReceiver()
         refreshImePackagesIfNeeded(force = true)
         refreshBrowserPackagesIfNeeded(force = true)
         val dao = MonoliteDatabase.getInstance(this).monoliteDao()
@@ -68,6 +92,7 @@ class MonoliteBlockerService : AccessibilityService() {
                 val map = list.associate { it.packageName to it.appName }
                 blockedApps = map
                 hasBlockedApps.value = map.isNotEmpty()
+                tickerWakeChannel.trySend(Unit)
             }
         }
         startForegroundUsageTicker()
@@ -100,8 +125,10 @@ class MonoliteBlockerService : AccessibilityService() {
         }
 
         currentForegroundPackage = pkg
-        if (pkg != lastShieldPackage) {
-            lastShieldPackage = null
+        synchronized(shieldLock) {
+            if (pkg != lastShieldPackage) {
+                lastShieldPackage = null
+            }
         }
 
         if (!isPackageKnownBrowser(pkg)) {
@@ -109,6 +136,7 @@ class MonoliteBlockerService : AccessibilityService() {
         }
 
         if (blockedApps.containsKey(pkg)) {
+            tickerWakeChannel.trySend(Unit)
             val timerStore = PomodoroTimerStore.getInstance(this)
             val allowance = ScreenAllowanceStore.getInstance(this)
             allowance.refreshState()
@@ -134,9 +162,30 @@ class MonoliteBlockerService : AccessibilityService() {
         if (activeServiceInstance === this) {
             activeServiceInstance = null
         }
+        unregisterScreenStateReceiver()
+        tickerWakeChannel.close()
         monitorJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun registerScreenStateReceiver() {
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(this, screenStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            screenReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        if (!screenReceiverRegistered) return
+        runCatching { unregisterReceiver(screenStateReceiver) }
+        screenReceiverRegistered = false
     }
 
     private fun refreshImePackagesIfNeeded(force: Boolean = false) {
@@ -179,39 +228,42 @@ class MonoliteBlockerService : AccessibilityService() {
     private fun startForegroundUsageTicker() {
         monitorJob?.cancel()
         monitorJob = serviceScope.launch {
+            val timerStore = PomodoroTimerStore.getInstance(this@MonoliteBlockerService)
+            val allowance = ScreenAllowanceStore.getInstance(this@MonoliteBlockerService)
             while (isActive) {
-                // Suspend with 0% CPU wake when no apps are blocked
-                if (!hasBlockedApps.value) {
-                    hasBlockedApps.filter { it }.first()
-                }
+                val fgPkg = currentForegroundPackage
+                val shouldTrack = hasBlockedApps.value &&
+                    isDeviceAwakeAndUnlocked() &&
+                    fgPkg != null &&
+                    blockedApps.containsKey(fgPkg)
 
-                if (!isDeviceAwakeAndUnlocked()) {
-                    delay(2_500L)
+                if (!shouldTrack) {
+                    // Suspend at 0% CPU wake whenever screen is off/locked, no apps are blocked,
+                    // or user is inside a non-blocked app.
+                    tickerWakeChannel.receiveCatching().getOrNull() ?: break
                     continue
                 }
 
-                delay(1_000L)
+                withTimeoutOrNull(1_000L) { tickerWakeChannel.receive() }
 
-                if (PomodoroTimerStore.getInstance(this@MonoliteBlockerService).readSnapshot().hasExpiredJustNow) {
+                val latestPkg = currentForegroundPackage ?: continue
+                if (!blockedApps.containsKey(latestPkg) || !isDeviceAwakeAndUnlocked()) continue
+
+                if (timerStore.readSnapshot().hasExpiredJustNow) {
                     PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
                 }
 
-                val pkg = currentForegroundPackage ?: continue
-                if (!blockedApps.containsKey(pkg)) continue
-
-                val allowance = ScreenAllowanceStore.getInstance(this@MonoliteBlockerService)
                 allowance.refreshState()
                 if (!allowance.canOpenBlockedAppNow()) {
-                    launchShield(pkg, blockedApps[pkg] ?: pkg)
+                    launchShield(latestPkg, blockedApps[latestPkg] ?: latestPkg)
                 } else {
-                    val timerStore = PomodoroTimerStore.getInstance(this@MonoliteBlockerService)
                     val timerUi = timerStore.readSnapshot().uiState
                     if (timerUi.isBreakPhase && timerUi.isRunning) {
                         timerStore.markBlockedAppUsedDuringBreak()
                     }
                     val remainingAfterTick = allowance.consumeSharedScreenSecondIfNeeded()
                     if (remainingAfterTick <= 0L) {
-                        launchShield(pkg, blockedApps[pkg] ?: pkg)
+                        launchShield(latestPkg, blockedApps[latestPkg] ?: latestPkg)
                     }
                 }
             }
@@ -220,9 +272,11 @@ class MonoliteBlockerService : AccessibilityService() {
 
     private fun launchShield(blockedPkg: String, blockedName: String) {
         val now = clock.elapsedRealtimeMillis()
-        if (blockedPkg == lastShieldPackage && now - lastShieldLaunchAt < 750L) return
-        lastShieldLaunchAt = now
-        lastShieldPackage = blockedPkg
+        synchronized(shieldLock) {
+            if (blockedPkg == lastShieldPackage && now - lastShieldLaunchAt < 750L) return
+            lastShieldLaunchAt = now
+            lastShieldPackage = blockedPkg
+        }
 
         val intent = Intent(this, BlockShieldActivity::class.java).apply {
             addFlags(
@@ -246,12 +300,18 @@ class MonoliteBlockerService : AccessibilityService() {
             val service = activeServiceInstance ?: return
             if (!packageName.isNullOrBlank()) {
                 service.currentForegroundPackage = packageName
-                service.lastShieldPackage = null
+                synchronized(service.shieldLock) {
+                    service.lastShieldPackage = null
+                }
+                service.tickerWakeChannel.trySend(Unit)
             }
         }
 
         fun clearShieldCooldown() {
-            activeServiceInstance?.lastShieldPackage = null
+            val service = activeServiceInstance ?: return
+            synchronized(service.shieldLock) {
+                service.lastShieldPackage = null
+            }
         }
 
         fun isAccessibilityActive(): Boolean = activeServiceInstance != null

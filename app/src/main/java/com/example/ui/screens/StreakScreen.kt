@@ -43,6 +43,7 @@ import com.example.ui.components.WeeklyFocusHoursSmoothCurveChart
 import com.example.ui.components.WeeklyXpSmoothCurveChart
 import com.example.ui.components.formatCompactDuration
 import com.example.ui.components.formatFocusHoursLabel
+import com.example.ui.components.styledNumbers
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.MutedAsh
 import com.example.ui.theme.ObsidianBorder
@@ -79,7 +80,7 @@ fun StreakScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "WEEK OF ${streak.weekKey}",
+                            text = styledNumbers("WEEK OF ${streak.weekKey}"),
                             style = MaterialTheme.typography.labelSmall,
                             color = MutedAsh,
                             maxLines = 1,
@@ -148,7 +149,7 @@ fun StreakScreen(
                             }
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                text = "BEST ${streak.longestStreakDays}d",
+                                text = styledNumbers("BEST ${streak.longestStreakDays}d"),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MutedAsh,
                                 maxLines = 1,
@@ -397,7 +398,7 @@ fun StreakScreen(
                                     )
                                     val dayUnit = if (hs.scheduledOccurrences == 1) "day" else "days"
                                     Text(
-                                        text = "${hs.completionPercent}% rate • ${hs.completedOccurrences}/${hs.scheduledOccurrences} $dayUnit",
+                                        text = styledNumbers("${hs.completionPercent}% rate • ${hs.completedOccurrences}/${hs.scheduledOccurrences} $dayUnit"),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MutedAsh
                                     )
@@ -412,8 +413,8 @@ fun StreakScreen(
                                         color = PureLumen
                                     )
                                     Text(
-                                        text = "Best ${hs.longestStreak}d",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                        text = styledNumbers("Best ${hs.longestStreak}d"),
+                                        style = MaterialTheme.typography.labelSmall,
                                         color = SilverText
                                     )
                                 }
@@ -457,7 +458,7 @@ fun StreakScreen(
                             )
                         }
                         Text(
-                            text = "${streak.routineStreaks.count { it.isCompletedToday }}/${streak.routineStreaks.size} complete",
+                            text = styledNumbers("${streak.routineStreaks.count { it.isCompletedToday }}/${streak.routineStreaks.size} complete"),
                             style = MaterialTheme.typography.labelSmall,
                             color = SilverText
                         )
@@ -490,7 +491,7 @@ fun StreakScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${rs.completedTasks}/${rs.totalTasks} tasks • ${rs.completionPercent}%",
+                                        text = styledNumbers("${rs.completedTasks}/${rs.totalTasks} tasks • ${rs.completionPercent}%"),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MutedAsh
                                     )
@@ -504,7 +505,11 @@ fun StreakScreen(
                                 ) {
                                     Text(
                                         text = if (rs.isCompletedToday) "Done" else "${rs.completionPercent}%",
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                        style = if (rs.isCompletedToday) {
+                                            MaterialTheme.typography.labelSmall
+                                        } else {
+                                            MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily)
+                                        },
                                         color = if (rs.isCompletedToday) ObsidianVoid else SilverText
                                     )
                                 }
@@ -526,7 +531,7 @@ fun StreakScreen(
                         color = MutedAsh
                     )
                     Text(
-                        text = "${streak.missedTasks.size} missed",
+                        text = styledNumbers("${streak.missedTasks.size} missed"),
                         style = MaterialTheme.typography.labelSmall,
                         color = SilverText
                     )
