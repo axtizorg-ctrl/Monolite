@@ -206,14 +206,14 @@ class RoutineFoldersAndTypographyTest {
     }
 
     @Test
-    fun typographyUsesJetBrainsMonoForTextAndKeepsSpaceGroteskForNumbers() {
+    fun typographyUsesSpaceGroteskAcrossApp() {
         val displayFonts = (DisplayFontFamily as FontListFontFamily).fonts.map { (it as ResourceFont).resId }
         val bodyFonts = (BodyFontFamily as FontListFontFamily).fonts.map { (it as ResourceFont).resId }
         val monoFonts = (MonoFontFamily as FontListFontFamily).fonts.map { (it as ResourceFont).resId }
         val numberFonts = (NumberFontFamily as FontListFontFamily).fonts.map { (it as ResourceFont).resId }
 
-        assertTrue(displayFonts.all { it == R.font.jetbrains_mono })
-        assertTrue(bodyFonts.all { it == R.font.jetbrains_mono })
+        assertTrue(displayFonts.all { it == R.font.space_grotesk })
+        assertTrue(bodyFonts.all { it == R.font.space_grotesk })
         assertTrue(monoFonts.all { it == R.font.space_grotesk })
         assertTrue(numberFonts.all { it == R.font.space_grotesk })
 
