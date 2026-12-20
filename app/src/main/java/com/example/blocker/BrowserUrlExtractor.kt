@@ -251,6 +251,45 @@ object BrowserUrlExtractor {
         }
     }
 
+    /**
+     * Targeted fallback strictly for the 1-second active website timer watchdog.
+     *
+     * On Chromium and Firefox browsers, scrolling down or entering fullscreen video hides the
+     * address bar (`isVisibleToUser == false`) while keeping the active tab's URL inside the
+     * known address-bar view ID. Reading ONLY those known non-password view IDs lets Monolite
+     * keep timing fullscreen YouTube without pausing improperly, and still never enters WebViews
+     * or page body content.
+     */
+    fun extractHiddenUrlBarFallback(
+        packageName: String,
+        root: AccessibilityNodeInfo?
+    ): NormalizedUrl? {
+        if (root == null) return null
+        val profile = profileByPackage[packageName] ?: return null
+        if (profile.supportLevel == BrowserSupportLevel.UNSUPPORTED) return null
+
+        for (shortId in profile.urlBarViewIds) {
+            val fullId = "$packageName:id/$shortId"
+            val matches = runCatching { root.findAccessibilityNodeInfosByViewId(fullId) }.getOrNull().orEmpty()
+            var found: NormalizedUrl? = null
+            for (node in matches) {
+                if (found == null) {
+                    val snapshot = node.toSnapshot()
+                    val clsLower = snapshot.className?.lowercase(Locale.US).orEmpty()
+                    val allowedClass = EXCLUDED_CLASS_FRAGMENTS.none { clsLower.contains(it) }
+                    if (!snapshot.isPassword && allowedClass) {
+                        val raw = snapshot.text?.takeIf { it.isNotBlank() }
+                            ?: snapshot.contentDescription?.takeIf { it.isNotBlank() }
+                        found = DomainMatcher.extractHttpUrl(raw)
+                    }
+                }
+                recycleCompat(node)
+            }
+            if (found != null) return found
+        }
+        return null
+    }
+
     private fun shallowSearchAddressBar(
         root: AccessibilityNodeInfo,
         maxDepth: Int,

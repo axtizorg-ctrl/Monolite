@@ -19,6 +19,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.InputMethodManager
 import androidx.core.content.ContextCompat
+import com.example.data.DomainMatcher
 import com.example.data.MonoliteClock
 import com.example.data.MonoliteDatabase
 import com.example.data.PomodoroCompletionCoordinator
@@ -36,9 +37,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 class MonoliteBlockerService : AccessibilityService() {
 
@@ -46,6 +49,10 @@ class MonoliteBlockerService : AccessibilityService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private lateinit var websiteEngine: WebsiteBlockingEngine
+    private val websiteTimerController = WebsiteSessionTimerController()
+
+    @Volatile
+    private var suppressShieldUntilElapsedMs: Long = 0L
 
     @Volatile
     private var blockedApps: Map<String, String> = emptyMap()
@@ -102,6 +109,7 @@ class MonoliteBlockerService : AccessibilityService() {
                     if (::websiteEngine.isInitialized) {
                         websiteEngine.clearSessionState()
                     }
+                    websiteTimerController.clearSession()
                     ScreenAllowanceStore.getInstance(this@MonoliteBlockerService).clearActiveWebsiteBrowserSession()
                     lastContentCheckPkg = null
                     lastContentCheckAt = 0L
@@ -184,6 +192,12 @@ class MonoliteBlockerService : AccessibilityService() {
             if (!::websiteEngine.isInitialized || !websiteEngine.hasActiveRules()) return
             if (!isPackageKnownBrowser(pkg)) return
             if (!isDeviceAwakeAndUnlocked()) return
+            // Recover browser foreground tracking when returning from BlockShieldActivity without a window-state event.
+            if (currentForegroundPackage != pkg && (currentForegroundPackage == null || currentForegroundPackage == packageName)) {
+                currentForegroundPackage = pkg
+                lastForegroundBrowser = pkg
+                tickerWakeChannel.trySend(Unit)
+            }
             evaluateForegroundBrowser(pkg, eventClassName, bypassThrottle = false)
             return
         }
@@ -201,6 +215,7 @@ class MonoliteBlockerService : AccessibilityService() {
             if (currentForegroundPackage != pkg) {
                 currentForegroundPackage = pkg
             }
+            tickerWakeChannel.trySend(Unit)
             return
         }
 
@@ -218,6 +233,7 @@ class MonoliteBlockerService : AccessibilityService() {
         if (isBrowser) {
             lastForegroundBrowser = pkg
         } else {
+            websiteTimerController.clearSession()
             ScreenAllowanceStore.getInstance(this).clearActiveWebsiteBrowserSession()
             lastForegroundBrowser = null
         }
@@ -295,6 +311,10 @@ class MonoliteBlockerService : AccessibilityService() {
                 allowance.refreshState()
                 val canOpenNow = allowance.canOpenBlockedAppNow()
 
+                if (clock.elapsedRealtimeMillis() < suppressShieldUntilElapsedMs) {
+                    return@withLock
+                }
+
                 val result = websiteEngine.evaluate(
                     packageName = browserPackage,
                     extraction = extraction,
@@ -306,22 +326,38 @@ class MonoliteBlockerService : AccessibilityService() {
                     is WebsiteEvaluationResult.Block -> {
                         lastExtractionState = UrlExtractionState.VERIFIED_URL
                         lastBlockedWebsiteDomain = result.rule.domain
+                        websiteTimerController.clearSession()
                         allowance.clearActiveWebsiteBrowserSession()
-                        launchWebsiteShieldInternal(result.rule.domain)
+                        launchWebsiteShieldInternal(result.rule.domain, browserPackage)
                     }
                     is WebsiteEvaluationResult.Allow -> {
                         when (result.reason) {
                             AllowReason.TemporaryPassActive -> {
                                 lastExtractionState = UrlExtractionState.VERIFIED_URL
-                                val host = result.url?.matchHost ?: result.url?.host
-                                if (host != null) {
-                                    allowance.recordBlockedWebsiteAccess(host)
+                                val url = result.url
+                                val matchedRuleDomain = if (url != null) {
+                                    DomainMatcher.findMatchingRuleForUrl(url, websiteEngine.getActiveRules())?.domain
+                                        ?: url.matchHost
+                                } else {
+                                    null
+                                }
+                                if (matchedRuleDomain != null) {
+                                    websiteTimerController.onWebsiteSessionStarted(browserPackage, matchedRuleDomain)
+                                    allowance.recordBlockedWebsiteAccess(matchedRuleDomain)
                                     tickerWakeChannel.trySend(Unit)
                                 }
                             }
                             AllowReason.NoMatchingRule,
                             AllowReason.ScheduleInactive -> {
                                 lastExtractionState = UrlExtractionState.VERIFIED_URL
+                                result.url?.let { safeUrl ->
+                                    websiteTimerController.onTick(
+                                        snapshot = BrowserSiteSnapshot.UrlVisible(browserPackage, safeUrl),
+                                        enabledRules = websiteEngine.getActiveRules(),
+                                        canOpenBlockedNow = canOpenNow,
+                                        nowWallMs = clock.nowMillis()
+                                    )
+                                }
                                 allowance.clearActiveWebsiteBrowserSession()
                             }
                             AllowReason.DuplicateSuppressed -> {
@@ -478,68 +514,250 @@ class MonoliteBlockerService : AccessibilityService() {
             val allowance = ScreenAllowanceStore.getInstance(this@MonoliteBlockerService)
             while (isActive) {
                 val fgPkg = currentForegroundPackage
-                val activeWebDomain = allowance.getActiveWebsiteBrowserSessionDomain()
+                val activeRules = if (::websiteEngine.isInitialized) websiteEngine.getActiveRules() else emptyList()
+                val trackedBrowser = websiteTimerController.getTrackedBrowserPackage()
+                    ?: lastForegroundBrowser
+                    ?: fgPkg?.takeIf { isPackageKnownBrowser(it) }
                 val shouldTrackApp = hasBlockedApps.value &&
                     fgPkg != null &&
                     blockedApps.containsKey(fgPkg)
-                val shouldTrackWeb = activeWebDomain != null &&
-                    fgPkg != null &&
-                    isPackageKnownBrowser(fgPkg)
+                val shouldTrackWeb = activeRules.isNotEmpty() &&
+                    trackedBrowser != null &&
+                    (
+                        websiteTimerController.getTrackedBlockedDomain() != null ||
+                            allowance.getActiveWebsiteBrowserSessionDomain() != null ||
+                            (fgPkg != null && isPackageKnownBrowser(fgPkg) && allowance.canOpenBlockedAppNow())
+                        )
                 val shouldTrack = isDeviceAwakeAndUnlocked() && (shouldTrackApp || shouldTrackWeb)
 
                 if (!shouldTrack) {
                     // Suspend at 0% CPU wake whenever screen is off/locked, no blocked app is open,
-                    // and no active timed website unlock session is in progress.
+                    // and no active website session needs 1-second verification.
                     tickerWakeChannel.receiveCatching().getOrNull() ?: break
                     continue
                 }
 
-                withTimeoutOrNull(1_000L) { tickerWakeChannel.receive() }
+                // Exact 1-second delay cadence while actively monitoring a blocked app or website session.
+                withTimeoutOrNull(WEBSITE_CHECK_INTERVAL_MS) { tickerWakeChannel.receive() }
 
-                val latestPkg = currentForegroundPackage ?: continue
-                if (!isDeviceAwakeAndUnlocked()) continue
-                val stillApp = blockedApps.containsKey(latestPkg)
-                val stillWeb = isPackageKnownBrowser(latestPkg) &&
-                    allowance.getActiveWebsiteBrowserSessionDomain() != null
-                if (!stillApp && !stillWeb) continue
+                if (!isDeviceAwakeAndUnlocked()) {
+                    websiteTimerController.onTick(
+                        snapshot = BrowserSiteSnapshot.DeviceLockedOrOff,
+                        enabledRules = activeRules,
+                        canOpenBlockedNow = false,
+                        nowWallMs = clock.nowMillis()
+                    )
+                    allowance.clearActiveWebsiteBrowserSession()
+                    continue
+                }
 
                 if (timerStore.readSnapshot().hasExpiredJustNow) {
                     PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
                 }
 
                 allowance.refreshState()
-                if (!allowance.canOpenBlockedAppNow()) {
-                    if (stillApp) {
+                val latestPkg = currentForegroundPackage
+                val stillApp = latestPkg != null && blockedApps.containsKey(latestPkg)
+
+                if (stillApp && latestPkg != null) {
+                    if (!allowance.canOpenBlockedAppNow()) {
                         launchShield(latestPkg, blockedApps[latestPkg] ?: latestPkg)
-                    } else if (stillWeb) {
-                        val domain = allowance.getActiveWebsiteBrowserSessionDomain()
-                        if (domain != null) {
-                            allowance.clearActiveWebsiteBrowserSession()
-                            websiteEngine.clearShieldCooldown()
-                            launchWebsiteShieldInternal(domain)
+                    } else {
+                        val timerUi = timerStore.readSnapshot().uiState
+                        if (timerUi.isBreakPhase && timerUi.isRunning) {
+                            timerStore.markBlockedAppUsedDuringBreak()
+                        }
+                        val remainingAfterTick = allowance.consumeSharedScreenSecondIfNeeded()
+                        if (remainingAfterTick <= 0L) {
+                            launchShield(latestPkg, blockedApps[latestPkg] ?: latestPkg)
                         }
                     }
-                } else {
-                    val timerUi = timerStore.readSnapshot().uiState
-                    if (timerUi.isBreakPhase && timerUi.isRunning) {
-                        timerStore.markBlockedAppUsedDuringBreak()
+                    continue
+                }
+
+                // Website 1-second live verification: confirm via Accessibility whether user is actually
+                // still on the blocked website right now. If not, PAUSE timer and consume 0 seconds.
+                val liveBrowserPkg = websiteTimerController.getTrackedBrowserPackage()
+                    ?: lastForegroundBrowser
+                    ?: latestPkg?.takeIf { isPackageKnownBrowser(it) }
+                    ?: continue
+                if (!::websiteEngine.isInitialized || !websiteEngine.hasActiveRules()) continue
+                if (clock.elapsedRealtimeMillis() < suppressShieldUntilElapsedMs) continue
+
+                val siteSnapshot = readBrowserSiteSnapshotOnMain(liveBrowserPkg)
+                val action = websiteTimerController.onTick(
+                    snapshot = siteSnapshot,
+                    enabledRules = websiteEngine.getActiveRules(),
+                    canOpenBlockedNow = allowance.canOpenBlockedAppNow(),
+                    nowWallMs = clock.nowMillis()
+                )
+
+                when (action) {
+                    WebsiteTimerTickAction.Idle -> {
+                        allowance.clearActiveWebsiteBrowserSession()
                     }
-                    val remainingAfterTick = allowance.consumeSharedScreenSecondIfNeeded()
-                    if (remainingAfterTick <= 0L) {
-                        if (stillApp) {
-                            launchShield(latestPkg, blockedApps[latestPkg] ?: latestPkg)
-                        } else if (stillWeb) {
-                            val domain = allowance.getActiveWebsiteBrowserSessionDomain()
-                            if (domain != null) {
+                    is WebsiteTimerTickAction.Pause -> {
+                        // Paused off-site / New Tab / Monolite / other app: do NOT deduct any seconds!
+                        if (action.state != WebsitePresenceState.PAUSED_OWN_APP) {
+                            allowance.clearActiveWebsiteBrowserSession()
+                        }
+                        if (action.state == WebsitePresenceState.PAUSED_LEFT_BROWSER ||
+                            action.state == WebsitePresenceState.PAUSED_DEVICE_LOCKED
+                        ) {
+                            websiteTimerController.clearSession()
+                        }
+                    }
+                    is WebsiteTimerTickAction.TickConsumeOneSecond -> {
+                        currentForegroundPackage = action.browserPackage
+                        lastForegroundBrowser = action.browserPackage
+                        allowance.recordBlockedWebsiteAccess(action.matchedDomain)
+                        val timerUi = timerStore.readSnapshot().uiState
+                        if (timerUi.isBreakPhase && timerUi.isRunning) {
+                            timerStore.markBlockedAppUsedDuringBreak()
+                        }
+                        val remainingAfterTick = allowance.consumeSharedScreenSecondIfNeeded()
+                        if (remainingAfterTick <= 0L && clock.elapsedRealtimeMillis() >= suppressShieldUntilElapsedMs) {
+                            // Confirm user is still on the blocked site when the timer hits 0, then block again.
+                            val verifySnapshot = readBrowserSiteSnapshotOnMain(action.browserPackage)
+                            val recheck = websiteTimerController.onTick(
+                                snapshot = verifySnapshot,
+                                enabledRules = websiteEngine.getActiveRules(),
+                                canOpenBlockedNow = false,
+                                nowWallMs = clock.nowMillis()
+                            )
+                            if (recheck is WebsiteTimerTickAction.ReblockNow) {
                                 allowance.clearActiveWebsiteBrowserSession()
+                                websiteTimerController.clearSession()
                                 websiteEngine.clearShieldCooldown()
-                                launchWebsiteShieldInternal(domain)
+                                launchWebsiteShieldInternal(recheck.matchedDomain, recheck.browserPackage)
                             }
+                        }
+                    }
+                    is WebsiteTimerTickAction.ReblockNow -> {
+                        if (clock.elapsedRealtimeMillis() >= suppressShieldUntilElapsedMs) {
+                            currentForegroundPackage = action.browserPackage
+                            lastForegroundBrowser = action.browserPackage
+                            allowance.clearActiveWebsiteBrowserSession()
+                            websiteTimerController.clearSession()
+                            websiteEngine.clearShieldCooldown()
+                            launchWebsiteShieldInternal(action.matchedDomain, action.browserPackage)
                         }
                     }
                 }
             }
         }
+    }
+
+    private suspend fun readBrowserSiteSnapshotOnMain(expectedBrowserPkg: String): BrowserSiteSnapshot {
+        val result = withTimeoutOrNull(250L) {
+            suspendCancellableCoroutine<BrowserSiteSnapshot> { cont ->
+                val posted = mainHandler.post {
+                    val snapshot = runCatching {
+                        inspectCurrentBrowserOnMainThread(expectedBrowserPkg)
+                    }.getOrElse { BrowserSiteSnapshot.NoUrlInBrowser(expectedBrowserPkg) }
+                    if (cont.isActive) cont.resume(snapshot)
+                }
+                if (!posted && cont.isActive) {
+                    cont.resume(BrowserSiteSnapshot.NoUrlInBrowser(expectedBrowserPkg))
+                }
+            }
+        }
+        return result ?: BrowserSiteSnapshot.NoUrlInBrowser(expectedBrowserPkg)
+    }
+
+    private fun inspectCurrentBrowserOnMainThread(expectedBrowserPkg: String): BrowserSiteSnapshot {
+        if (!isDeviceAwakeAndUnlocked()) return BrowserSiteSnapshot.DeviceLockedOrOff
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+            ?: return BrowserSiteSnapshot.NoUrlInBrowser(expectedBrowserPkg)
+        return try {
+            val rootPkg = root.packageName?.toString()
+            if (rootPkg == packageName) {
+                return BrowserSiteSnapshot.OwnAppForeground
+            }
+            if (!rootPkg.isNullOrBlank() && transientOverlayPackages.contains(rootPkg)) {
+                return BrowserSiteSnapshot.TransientOverlay
+            }
+            if (!rootPkg.isNullOrBlank() && rootPkg != expectedBrowserPkg && !isPackageKnownBrowser(rootPkg)) {
+                return BrowserSiteSnapshot.OtherApp(rootPkg)
+            }
+            val activeBrowserPkg = if (!rootPkg.isNullOrBlank() && isPackageKnownBrowser(rootPkg)) {
+                rootPkg
+            } else {
+                expectedBrowserPkg
+            }
+            when (
+                val extraction = BrowserUrlExtractor.extractUrlFromRoot(
+                    packageName = activeBrowserPkg,
+                    root = root,
+                    isKnownBrowser = true
+                )
+            ) {
+                is BrowserUrlExtractionResult.Found -> BrowserSiteSnapshot.UrlVisible(activeBrowserPkg, extraction.url)
+                is BrowserUrlExtractionResult.MissingOrUnreadable -> {
+                    val hiddenUrl = BrowserUrlExtractor.extractHiddenUrlBarFallback(activeBrowserPkg, root)
+                    if (hiddenUrl != null) {
+                        BrowserSiteSnapshot.UrlHiddenButPresent(activeBrowserPkg, hiddenUrl)
+                    } else {
+                        BrowserSiteSnapshot.NoUrlInBrowser(activeBrowserPkg)
+                    }
+                }
+                is BrowserUrlExtractionResult.UnsupportedBrowser -> BrowserSiteSnapshot.NoUrlInBrowser(activeBrowserPkg)
+                BrowserUrlExtractionResult.NotABrowser -> BrowserSiteSnapshot.OtherApp(activeBrowserPkg)
+            }
+        } finally {
+            recycleNodeCompat(root)
+        }
+    }
+
+    private fun scheduleCloseBlockedWebsite(domain: String?, browserPackage: String?) {
+        val targetBrowser = browserPackage?.takeIf { it.isNotBlank() } ?: lastForegroundBrowser
+        val normalizedDomain = domain?.trim()?.lowercase(java.util.Locale.US)?.takeIf { it.isNotBlank() }
+        suppressShieldUntilElapsedMs = clock.elapsedRealtimeMillis() + CLOSE_SITE_SUPPRESS_MS
+        websiteTimerController.clearSession()
+        ScreenAllowanceStore.getInstance(this).clearActiveWebsiteBrowserSession()
+        if (::websiteEngine.isInitialized) {
+            websiteEngine.clearShieldCooldown()
+        }
+
+        mainHandler.postDelayed({
+            if (activeServiceInstance !== this) return@postDelayed
+            val root = runCatching { rootInActiveWindow }.getOrNull()
+            val activePkg = root?.packageName?.toString()
+            if (root != null) recycleNodeCompat(root)
+
+            val shouldSendBack = if (targetBrowser != null) {
+                activePkg == targetBrowser
+            } else {
+                activePkg != null && isPackageKnownBrowser(activePkg)
+            }
+            if (shouldSendBack) {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                // Safety net: if a redirect loop or single-tab deep link keeps the blocked site open,
+                // step out to Home so the user is never trapped on the blocked page.
+                mainHandler.postDelayed({
+                    if (activeServiceInstance !== this) return@postDelayed
+                    val checkPkg = targetBrowser ?: activePkg ?: return@postDelayed
+                    val checkSnap = inspectCurrentBrowserOnMainThread(checkPkg)
+                    val stillBlocked = when (checkSnap) {
+                        is BrowserSiteSnapshot.UrlVisible -> {
+                            normalizedDomain != null &&
+                                DomainMatcher.findMatchingRuleForUrl(checkSnap.url, websiteEngine.getActiveRules())?.domain == normalizedDomain
+                        }
+                        is BrowserSiteSnapshot.UrlHiddenButPresent -> {
+                            normalizedDomain != null &&
+                                DomainMatcher.findMatchingRuleForUrl(checkSnap.url, websiteEngine.getActiveRules())?.domain == normalizedDomain
+                        }
+                        else -> false
+                    }
+                    if (stillBlocked) {
+                        performGlobalAction(GLOBAL_ACTION_HOME)
+                    }
+                    suppressShieldUntilElapsedMs = 0L
+                }, CLOSE_SITE_VERIFY_DELAY_MS)
+            } else {
+                suppressShieldUntilElapsedMs = 0L
+            }
+        }, CLOSE_SITE_BACK_DELAY_MS)
     }
 
     private fun launchShield(blockedPkg: String, blockedName: String) {
@@ -564,7 +782,7 @@ class MonoliteBlockerService : AccessibilityService() {
         runCatching { startActivity(intent) }
     }
 
-    private fun launchWebsiteShieldInternal(domain: String): Boolean {
+    private fun launchWebsiteShieldInternal(domain: String, browserPackage: String? = lastForegroundBrowser): Boolean {
         val intent = Intent(this, BlockShieldActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -575,6 +793,9 @@ class MonoliteBlockerService : AccessibilityService() {
             putExtra(BlockShieldActivity.EXTRA_BLOCKED_APP_NAME, domain)
             putExtra(BlockShieldActivity.EXTRA_BLOCKED_PACKAGE, domain)
             putExtra(BlockShieldActivity.EXTRA_IS_WEBSITE, true)
+            if (!browserPackage.isNullOrBlank()) {
+                putExtra(BlockShieldActivity.EXTRA_BROWSER_PACKAGE, browserPackage)
+            }
         }
         return runCatching { startActivity(intent) }.isSuccess
     }
@@ -588,6 +809,10 @@ class MonoliteBlockerService : AccessibilityService() {
 
     companion object {
         private const val CONTENT_EVENT_THROTTLE_MS = 250L
+        private const val WEBSITE_CHECK_INTERVAL_MS = 1_000L
+        private const val CLOSE_SITE_BACK_DELAY_MS = 180L
+        private const val CLOSE_SITE_VERIFY_DELAY_MS = 380L
+        private const val CLOSE_SITE_SUPPRESS_MS = 1_800L
 
         @Volatile
         private var activeServiceInstance: MonoliteBlockerService? = null
@@ -606,8 +831,15 @@ class MonoliteBlockerService : AccessibilityService() {
             }
         }
 
-        fun markWebsiteUnlockedTemporarily(domain: String?) {
+        fun markWebsiteUnlockedTemporarily(domain: String?, browserPackage: String? = null) {
             val service = activeServiceInstance ?: return
+            val resolvedBrowser = browserPackage?.takeIf { it.isNotBlank() } ?: service.lastForegroundBrowser
+            if (!resolvedBrowser.isNullOrBlank()) {
+                service.currentForegroundPackage = resolvedBrowser
+                service.lastForegroundBrowser = resolvedBrowser
+            }
+            service.suppressShieldUntilElapsedMs = 0L
+            service.websiteTimerController.onWebsiteSessionStarted(resolvedBrowser, domain)
             if (service::websiteEngine.isInitialized) {
                 service.websiteEngine.markWebsiteUnlockedTemporarily(domain)
             }
@@ -615,6 +847,12 @@ class MonoliteBlockerService : AccessibilityService() {
                 service.lastShieldPackage = null
             }
             service.tickerWakeChannel.trySend(Unit)
+        }
+
+        fun closeBlockedWebsiteAndLeaveTab(domain: String?, browserPackage: String? = null): Boolean {
+            val service = activeServiceInstance ?: return false
+            service.scheduleCloseBlockedWebsite(domain, browserPackage)
+            return true
         }
 
         fun clearShieldCooldown() {
@@ -629,9 +867,9 @@ class MonoliteBlockerService : AccessibilityService() {
 
         fun isAccessibilityActive(): Boolean = activeServiceInstance != null
 
-        fun launchWebsiteShieldFromAccessibility(domain: String): Boolean {
+        fun launchWebsiteShieldFromAccessibility(domain: String, browserPackage: String? = null): Boolean {
             val service = activeServiceInstance ?: return false
-            return service.launchWebsiteShieldInternal(domain)
+            return service.launchWebsiteShieldInternal(domain, browserPackage)
         }
 
         fun isForegroundAppBrowser(): Boolean {

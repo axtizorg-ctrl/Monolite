@@ -1,0 +1,247 @@
+name: Export Monolite Source ZIP
+
+on:
+  workflow_dispatch:
+    inputs:
+      retention_days:
+        description: "How many days to keep the downloadable ZIP artifact"
+        required: true
+        default: "7"
+        type: choice
+        options:
+          - "1"
+          - "7"
+          - "14"
+          - "30"
+      include_tests:
+        description: "Include unit and Robolectric tests (app/src/test)"
+        required: true
+        default: true
+        type: boolean
+      include_setup_guide:
+        description: "Include SETUP_AND_INSPECT.md and FILE_MANIFEST.txt inside the ZIP"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  export-source-zip:
+    name: Package Clean Source ZIP
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Ensure zip, unzip, and rsync are available
+        run: |
+          set -euo pipefail
+          MISSING_TOOLS=()
+          if ! command -v zip >/dev/null 2>&1; then MISSING_TOOLS+=("zip"); fi
+          if ! command -v unzip >/dev/null 2>&1; then MISSING_TOOLS+=("unzip"); fi
+          if ! command -v rsync >/dev/null 2>&1; then MISSING_TOOLS+=("rsync"); fi
+          if [ "${#MISSING_TOOLS[@]}" -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq "${MISSING_TOOLS[@]}"
+          fi
+
+      - name: Stage clean source tree (exclude secrets, keystores, and caches)
+        env:
+          INCLUDE_TESTS: ${{ inputs.include_tests == true || inputs.include_tests == 'true' }}
+          INCLUDE_SETUP_GUIDE: ${{ inputs.include_setup_guide == true || inputs.include_setup_guide == 'true' }}
+        run: |
+          set -euo pipefail
+
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          BRANCH_NAME="${GITHUB_REF_NAME:-main}"
+          SAFE_BRANCH="$(printf '%s' "$BRANCH_NAME" | tr -cd 'A-Za-z0-9._-')"
+          SAFE_BRANCH="${SAFE_BRANCH:-main}"
+          TIMESTAMP="$(date -u +'%Y%m%d-%H%M%S')"
+
+          EXPORT_ROOT="$(mktemp -d "${RUNNER_TEMP}/monolite-export.XXXXXX")"
+          BUNDLE_DIR_NAME="Monolite-${SHORT_SHA}"
+          STAGE_DIR="${EXPORT_ROOT}/${BUNDLE_DIR_NAME}"
+          ZIP_NAME="Monolite-source-${SAFE_BRANCH}-${SHORT_SHA}-${TIMESTAMP}.zip"
+          ZIP_PATH="${EXPORT_ROOT}/${ZIP_NAME}"
+
+          mkdir -p "$STAGE_DIR"
+
+          RSYNC_EXCLUDES=(
+            "--exclude=.git/"
+            "--exclude=.gradle/"
+            "--exclude=.kotlin/"
+            "--exclude=.build-outputs/"
+            "--exclude=.android-preview/"
+            "--exclude=.aistudio/"
+            "--exclude=.idea/"
+            "--exclude=build/"
+            "--exclude=*/build/"
+            "--exclude=captures/"
+            "--exclude=.cxx/"
+            "--exclude=.externalNativeBuild/"
+            "--exclude=local.properties"
+            "--exclude=.env"
+            "--exclude=.env.local"
+            "--exclude=*.iml"
+            "--exclude=*.jks"
+            "--exclude=*.keystore"
+            "--exclude=*.keystore.base64"
+            "--exclude=*.p12"
+            "--exclude=*.pfx"
+            "--exclude=my-upload-key.*"
+            "--exclude=SETUP_INSTRUCTIONS.txt"
+            "--exclude=.DS_Store"
+          )
+
+          if [ "$INCLUDE_TESTS" != "true" ]; then
+            RSYNC_EXCLUDES+=("--exclude=app/src/test/")
+          fi
+
+          rsync -a "${RSYNC_EXCLUDES[@]}" ./ "${STAGE_DIR}/"
+
+          # Ensure Gradle wrapper stays executable inside the archive.
+          if [ -f "${STAGE_DIR}/gradlew" ]; then
+            chmod +x "${STAGE_DIR}/gradlew"
+          fi
+
+          if [ "$INCLUDE_SETUP_GUIDE" = "true" ]; then
+            cat > "${STAGE_DIR}/SETUP_AND_INSPECT.md" <<EOF
+          # Monolite — Source Export Setup & Inspection Guide
+
+          - **Branch:** \`${BRANCH_NAME}\`
+          - **Commit:** \`${SHORT_SHA}\`
+          - **Exported (UTC):** \`${TIMESTAMP}\`
+          - **Application ID:** \`com.aistudio.monolite.kxmzpq\` (namespace: \`com.example\`)
+
+          ## 1. Prerequisites
+          - **JDK 21** (compiled with Java 11 source/target compatibility)
+          - **Android SDK 36.1** (\`platforms;android-36.1\`, \`build-tools;36.0.0\`, \`platform-tools\`)
+          - **Android Studio** (recommended for visual inspection) or command-line Gradle
+
+          ## 2. Local Setup
+          1. Extract this archive and open the \`${BUNDLE_DIR_NAME}\` folder in Android Studio (or cd into it in a terminal).
+          2. Make the Gradle wrapper executable on macOS/Linux:
+             \`\`\`bash
+             chmod +x gradlew
+             \`\`\`
+          3. If you use custom secrets locally, copy \`.env.example\` to \`.env\` and fill in your values.
+          4. Generate a local debug keystore (excluded from this archive for security):
+             \`\`\`bash
+             keytool -genkeypair \\
+               -keystore debug.keystore \\
+               -storepass android \\
+               -alias androiddebugkey \\
+               -keypass android \\
+               -keyalg RSA \\
+               -keysize 2048 \\
+               -validity 10000 \\
+               -dname "CN=Android Debug,O=Android,C=US"
+             \`\`\`
+          5. (Optional) If Gradle cannot locate your Android SDK automatically, set \`ANDROID_SDK_ROOT\` in your shell or configure the SDK location in Android Studio.
+
+          ## 3. Build, Test & Inspect Commands
+          \`\`\`bash
+          # Run unit and Robolectric tests
+          ./gradlew :app:testDebugUnitTest
+
+          # Run Android Lint checks
+          ./gradlew :app:lintDebug
+
+          # Build a debug APK
+          ./gradlew :app:assembleDebug
+          \`\`\`
+
+          ## 4. Where to Inspect Key Code
+          - **App source:** \`app/src/main/java/com/example/\`
+          - **Resources & XML rules:** \`app/src/main/res/\`
+          - **Unit / Robolectric tests:** \`app/src/test/java/com/example/\`
+          - **Room schema history:** \`app/schemas/\`
+          - **Gradle config:** \`build.gradle.kts\`, \`app/build.gradle.kts\`, \`gradle/libs.versions.toml\`
+          - **CI workflows:** \`.github/workflows/\`
+          - **Full file list:** \`FILE_MANIFEST.txt\`
+
+          ## 5. Excluded for Security & Size
+          Keystores (\`*.jks\`, \`*.keystore\`, \`*.keystore.base64\`, \`*.p12\`, \`*.pfx\`), \`.env\`, \`local.properties\`, \`SETUP_INSTRUCTIONS.txt\`, \`.git/\`, \`.gradle/\`, \`.idea/\`, and build output folders were intentionally omitted.
+          EOF
+
+            (
+              cd "$STAGE_DIR"
+              find . -type f ! -name 'FILE_MANIFEST.txt' | sort | sed 's|^\./||' > FILE_MANIFEST.txt
+            )
+          fi
+
+          # Safety check: verify no sensitive files slipped into the staging folder.
+          LEAKED="$(find "$STAGE_DIR" -type f \( \
+            -name '.env' -o \
+            -name '.env.local' -o \
+            -name '*.jks' -o \
+            -name '*.keystore' -o \
+            -name '*.keystore.base64' -o \
+            -name '*.p12' -o \
+            -name '*.pfx' -o \
+            -name 'local.properties' -o \
+            -name 'my-upload-key.*' -o \
+            -name 'SETUP_INSTRUCTIONS.txt' \
+          \) | head -n 20 || true)"
+          if [ -n "$LEAKED" ]; then
+            echo "Error: Sensitive file(s) detected in export staging directory:" >&2
+            printf '%s\n' "$LEAKED" >&2
+            exit 1
+          fi
+
+          # Create ZIP preserving dotfiles and POSIX permissions.
+          (
+            cd "$EXPORT_ROOT"
+            zip -rq "$ZIP_PATH" "$BUNDLE_DIR_NAME"
+          )
+
+          # Verify archive integrity before uploading.
+          unzip -tq "$ZIP_PATH"
+
+          FILE_COUNT="$(find "$STAGE_DIR" -type f | wc -l | tr -d ' ')"
+          ZIP_SIZE="$(du -h "$ZIP_PATH" | cut -f1)"
+          ZIP_SHA256="$(sha256sum "$ZIP_PATH" | awk '{print $1}')"
+
+          echo "EXPORT_ROOT=$EXPORT_ROOT" >> "$GITHUB_ENV"
+          echo "ZIP_PATH=$ZIP_PATH" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+          echo "FILE_COUNT=$FILE_COUNT" >> "$GITHUB_ENV"
+          echo "ZIP_SIZE=$ZIP_SIZE" >> "$GITHUB_ENV"
+          echo "ZIP_SHA256=$ZIP_SHA256" >> "$GITHUB_ENV"
+
+          {
+            echo "## Monolite Source Export Ready"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Archive | \`${ZIP_NAME}\` |"
+            echo "| Branch | \`${BRANCH_NAME}\` |"
+            echo "| Commit | \`${SHORT_SHA}\` |"
+            echo "| Files | ${FILE_COUNT} |"
+            echo "| Size | ${ZIP_SIZE} |"
+            echo "| SHA-256 | \`${ZIP_SHA256}\` |"
+            echo ""
+            echo "Download **Monolite-Source-Code** from the Artifacts section below."
+            echo "Inside the archive you will find \`${BUNDLE_DIR_NAME}/\` with dotfiles (\`.github/\`, \`.gitignore\`, \`.env.example\`) preserved and secrets/keystores/build caches excluded."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload source ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Monolite-Source-Code
+          path: ${{ env.ZIP_PATH }}
+          retention-days: ${{ fromJSON(inputs.retention_days || '7') }}
+          if-no-files-found: error
+
+      - name: Clean up temporary export files
+        if: always()
+        run: |
+          if [ -n "${EXPORT_ROOT:-}" ] && [ -d "${EXPORT_ROOT}" ]; then
+            rm -rf "${EXPORT_ROOT}"
+          fi

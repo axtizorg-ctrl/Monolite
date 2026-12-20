@@ -82,11 +82,13 @@ class BlockShieldActivity : ComponentActivity() {
         const val EXTRA_BLOCKED_PACKAGE = "extra_blocked_package"
         const val EXTRA_OPEN_FOCUS = "extra_open_focus"
         const val EXTRA_IS_WEBSITE = "extra_is_website"
+        const val EXTRA_BROWSER_PACKAGE = "extra_browser_package"
     }
 
     private var blockedAppNameState by mutableStateOf("This App")
     private var blockedPackageState by mutableStateOf<String?>(null)
     private var isWebsiteState by mutableStateOf(false)
+    private var browserPackageState by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -98,6 +100,7 @@ class BlockShieldActivity : ComponentActivity() {
         blockedAppNameState = intent.getStringExtra(EXTRA_BLOCKED_APP_NAME) ?: "This App"
         blockedPackageState = intent.getStringExtra(EXTRA_BLOCKED_PACKAGE)
         isWebsiteState = intent.getBooleanExtra(EXTRA_IS_WEBSITE, false)
+        browserPackageState = intent.getStringExtra(EXTRA_BROWSER_PACKAGE)
         val allowanceStore = ScreenAllowanceStore.getInstance(this)
         allowanceStore.refreshState()
         syncPomodoroAndAllowance(allowanceStore)
@@ -129,7 +132,7 @@ class BlockShieldActivity : ComponentActivity() {
             }
 
             BackHandler {
-                goHomeAndFinish()
+                closeBlockedTarget()
             }
 
             MonoliteTheme {
@@ -312,7 +315,10 @@ class BlockShieldActivity : ComponentActivity() {
                                             if (spent > 0L) {
                                                 if (isWebsiteState) {
                                                     blockedPackageState?.let { allowanceStore.recordBlockedWebsiteAccess(it) }
-                                                    MonoliteBlockerService.markWebsiteUnlockedTemporarily(blockedPackageState)
+                                                    MonoliteBlockerService.markWebsiteUnlockedTemporarily(
+                                                        blockedPackageState,
+                                                        browserPackageState
+                                                    )
                                                 } else {
                                                     MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
                                                 }
@@ -388,7 +394,10 @@ class BlockShieldActivity : ComponentActivity() {
                                             if (spent > 0L) {
                                                 if (isWebsiteState) {
                                                     blockedPackageState?.let { allowanceStore.recordBlockedWebsiteAccess(it) }
-                                                    MonoliteBlockerService.markWebsiteUnlockedTemporarily(blockedPackageState)
+                                                    MonoliteBlockerService.markWebsiteUnlockedTemporarily(
+                                                        blockedPackageState,
+                                                        browserPackageState
+                                                    )
                                                 } else {
                                                     MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
                                                 }
@@ -440,17 +449,34 @@ class BlockShieldActivity : ComponentActivity() {
                                 startActivity(launch)
                                 finish()
                             },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("shield_open_focus_button")
                         )
 
                         Spacer(modifier = Modifier.height(10.dp))
 
                         MonolitePillButton(
-                            text = "Return Home",
+                            text = if (isWebsiteState) "Close site ($blockedAppName)" else "Close $blockedAppName",
                             filled = false,
-                            onClick = { goHomeAndFinish() },
-                            modifier = Modifier.fillMaxWidth()
+                            onClick = { closeBlockedTarget() },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("shield_close_target_button")
                         )
+
+                        if (isWebsiteState) {
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            MonolitePillButton(
+                                text = "Return Home",
+                                filled = false,
+                                onClick = { goHomeAndFinish(removeTask = true) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("shield_return_home_button")
+                            )
+                        }
                     }
                 }
             }
@@ -463,6 +489,7 @@ class BlockShieldActivity : ComponentActivity() {
         blockedAppNameState = intent.getStringExtra(EXTRA_BLOCKED_APP_NAME) ?: "This App"
         blockedPackageState = intent.getStringExtra(EXTRA_BLOCKED_PACKAGE)
         isWebsiteState = intent.getBooleanExtra(EXTRA_IS_WEBSITE, false)
+        browserPackageState = intent.getStringExtra(EXTRA_BROWSER_PACKAGE)
         val store = ScreenAllowanceStore.getInstance(this)
         store.refreshState()
         syncPomodoroAndAllowance(store)
@@ -473,13 +500,31 @@ class BlockShieldActivity : ComponentActivity() {
         syncPomodoroAndAllowance(ScreenAllowanceStore.getInstance(this))
     }
 
-    private fun goHomeAndFinish() {
+    private fun closeBlockedTarget() {
+        if (isWebsiteState) {
+            val handled = MonoliteBlockerService.closeBlockedWebsiteAndLeaveTab(
+                domain = blockedPackageState,
+                browserPackage = browserPackageState
+            )
+            if (handled) {
+                finishAndRemoveTask()
+                return
+            }
+        }
+        goHomeAndFinish(removeTask = true)
+    }
+
+    private fun goHomeAndFinish(removeTask: Boolean = false) {
         val homeIntent = Intent(Intent.ACTION_MAIN).apply {
             addCategory(Intent.CATEGORY_HOME)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
         startActivity(homeIntent)
-        finish()
+        if (removeTask) {
+            finishAndRemoveTask()
+        } else {
+            finish()
+        }
     }
 
     private fun syncPomodoroAndAllowance(allowanceStore: ScreenAllowanceStore) {
@@ -489,7 +534,10 @@ class BlockShieldActivity : ComponentActivity() {
             if (allowanceStore.canOpenBlockedAppNow()) {
                 if (isWebsiteState) {
                     blockedPackageState?.let { allowanceStore.recordBlockedWebsiteAccess(it) }
-                    MonoliteBlockerService.clearShieldCooldown()
+                    MonoliteBlockerService.markWebsiteUnlockedTemporarily(
+                        blockedPackageState,
+                        browserPackageState
+                    )
                 } else {
                     MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
                 }

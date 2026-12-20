@@ -92,6 +92,8 @@ class WebsiteBlockingEngine(
 
     fun hasActiveRules(): Boolean = enabledRules.isNotEmpty()
 
+    fun getActiveRules(): List<BlockedDomainEntity> = enabledRules
+
     fun getBlockedCountToday(): Int {
         synchronized(stateLock) {
             rolloverDayIfNeededLocked()
