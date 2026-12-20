@@ -1,9 +1,17 @@
 package com.example
 
 import android.content.Context
+import android.content.pm.PackageManager
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.example.blocker.DnsPacketCodec
+import com.example.blocker.AllowReason
+import com.example.blocker.BlockShieldActivity
+import com.example.blocker.BrowserNodeSnapshot
+import com.example.blocker.BrowserSupportLevel
+import com.example.blocker.BrowserUrlExtractionResult
+import com.example.blocker.BrowserUrlExtractor
+import com.example.blocker.WebsiteBlockingEngine
+import com.example.blocker.WebsiteEvaluationResult
 import com.example.data.BlockedDomainEntity
 import com.example.data.DomainMatcher
 import com.example.data.MonoliteDao
@@ -24,8 +32,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
 import java.util.Calendar
 import java.util.TimeZone
 import java.util.UUID
@@ -69,6 +75,7 @@ class WebsiteBlockerAndSharedBankTest {
         context.deleteSharedPreferences("web_pomo_$suffix")
         context.deleteSharedPreferences("web_allow_$suffix")
         context.deleteSharedPreferences("web_repo_$suffix")
+        context.deleteSharedPreferences("web_engine_$suffix")
         TimeZone.setDefault(originalTz)
     }
 
@@ -76,6 +83,7 @@ class WebsiteBlockerAndSharedBankTest {
     fun domainMatcher_normalizesInputsAndEnforcesStrictDomainBoundaries() {
         assertEquals("youtube.com", DomainMatcher.normalizeDomainInput("https://WWW.YouTube.com/watch?v=abc"))
         assertEquals("m.youtube.com", DomainMatcher.normalizeDomainInput("m.youtube.com:443/shorts"))
+        assertEquals("youtube.com", DomainMatcher.normalizeDomainInput("https://youtube.com/@monolite"))
         assertNull(DomainMatcher.normalizeDomainInput("notadomain"))
         assertNull(DomainMatcher.normalizeDomainInput("192.168.1.1"))
         assertNull(DomainMatcher.normalizeDomainInput("   "))
@@ -85,40 +93,262 @@ class WebsiteBlockerAndSharedBankTest {
         assertTrue(DomainMatcher.matchesRule("m.youtube.com", "youtube.com", includeSubdomains = true))
         assertTrue(DomainMatcher.matchesRule("www.youtube.com", "youtube.com", includeSubdomains = true))
         assertFalse(DomainMatcher.matchesRule("notyoutube.com", "youtube.com", includeSubdomains = true))
+        assertFalse(DomainMatcher.matchesRule("youtube-example.com", "youtube.com", includeSubdomains = true))
+        assertFalse(DomainMatcher.matchesRule("exampleyoutube.com", "youtube.com", includeSubdomains = true))
         assertFalse(DomainMatcher.matchesRule("m.youtube.com", "youtube.com", includeSubdomains = false))
     }
 
     @Test
-    fun dnsPacketCodec_parsesIpv4QuerySynthesizesBlocksAndClampsUpstreamTtls() {
-        val rawQueryPacket = buildSampleIpv4UdpDnsQuery("m.youtube.com", DnsPacketCodec.QTYPE_A)
-        val parsed = DnsPacketCodec.parseIpUdpDnsPacket(rawQueryPacket)
-        assertNotNull(parsed)
-        assertEquals("m.youtube.com", parsed!!.queryDomain)
-        assertEquals(DnsPacketCodec.QTYPE_A, parsed.qType)
+    fun extractHttpUrl_handlesSchemesSubdomainsPortsHandlesAndRejectsUnsafeOrSpoofedInputs() {
+        val full = DomainMatcher.extractHttpUrl("HTTPS://WWW.YouTube.com:443/watch?v=123#top")
+        assertNotNull(full)
+        assertEquals("https", full!!.scheme)
+        assertEquals("www.youtube.com", full.host)
+        assertEquals("youtube.com", full.matchHost)
+        assertEquals(443, full.port)
+        assertEquals("/watch", full.path)
 
-        // Blocked A response -> 12+question+16 bytes, Answer IP 0.0.0.0 & TTL = 1s
-        val blockedA = DnsPacketCodec.buildBlockedDnsPayload(parsed, ttlSeconds = 1L)
-        val ttlInAnswer = ByteBuffer.wrap(blockedA, parsed.questionEndOffset + 6, 4).int
-        assertEquals(1, ttlInAnswer)
-        val resolvedIp = blockedA.copyOfRange(blockedA.size - 4, blockedA.size)
-        assertTrue(resolvedIp.contentEquals(byteArrayOf(0, 0, 0, 0)))
+        val mobile = DomainMatcher.extractHttpUrl("m.youtube.com/shorts/abc")
+        assertNotNull(mobile)
+        assertEquals("https", mobile!!.scheme)
+        assertEquals("m.youtube.com", mobile.host)
+        assertEquals("m.youtube.com", mobile.matchHost)
 
-        // Blocked HTTPS (type 65) -> NXDOMAIN (RCODE=3)
-        val httpsQuery = buildSampleIpv4UdpDnsQuery("youtube.com", DnsPacketCodec.QTYPE_HTTPS)
-        val parsedHttps = DnsPacketCodec.parseIpUdpDnsPacket(httpsQuery)!!
-        val blockedHttps = DnsPacketCodec.buildBlockedDnsPayload(parsedHttps, ttlSeconds = 1L)
-        assertEquals(0x03, blockedHttps[3].toInt() and 0x0F)
+        val handle = DomainMatcher.extractHttpUrl("https://youtube.com/@veritasium")
+        assertNotNull(handle)
+        assertEquals("youtube.com", handle!!.host)
+        assertEquals("/@veritasium", handle.path)
 
-        // Clamp high upstream TTL (3600s) down to 1s so OS DNS cache expires on unlock lock/expiry
-        val fakeUpstream = buildUpstreamAnswerWithTtl(parsed, ttlSeconds = 3600)
-        val clamped = DnsPacketCodec.clampAnswerTtls(fakeUpstream, maxTtlSeconds = 1L)
-        val clampedTtl = ByteBuffer.wrap(clamped, parsed.questionEndOffset + 6, 4).int
-        assertEquals(1, clampedTtl)
+        val userinfo = DomainMatcher.extractHttpUrl("https://user:pass@sub.reddit.com/r/android")
+        assertNotNull(userinfo)
+        assertEquals("sub.reddit.com", userinfo!!.host)
 
-        // Wrap back as valid IPv4/UDP response swapping src & dst
-        val responsePacket = DnsPacketCodec.buildUdpResponsePacket(parsed, clamped)
-        assertEquals(10, responsePacket[12].toInt() and 0xFF)
-        assertEquals(2, responsePacket[15].toInt() and 0xFF)
+        val trailingDot = DomainMatcher.extractHttpUrl("https://REDDIT.COM./r/all")
+        assertNotNull(trailingDot)
+        assertEquals("reddit.com", trailingDot!!.host)
+
+        // Rejected unsupported schemes, malformed hosts, IPs, and search queries
+        assertNull(DomainMatcher.extractHttpUrl("ftp://youtube.com/file"))
+        assertNull(DomainMatcher.extractHttpUrl("javascript:alert('youtube.com')"))
+        assertNull(DomainMatcher.extractHttpUrl("data:text/html,youtube.com"))
+        assertNull(DomainMatcher.extractHttpUrl("file:///sdcard/youtube.com.html"))
+        assertNull(DomainMatcher.extractHttpUrl("chrome://settings"))
+        assertNull(DomainMatcher.extractHttpUrl("about:blank"))
+        assertNull(DomainMatcher.extractHttpUrl("intent://youtube.com"))
+        assertNull(DomainMatcher.extractHttpUrl("content://com.android.browser/youtube.com"))
+        assertNull(DomainMatcher.extractHttpUrl("http://192.168.1.10/youtube.com"))
+        assertNull(DomainMatcher.extractHttpUrl("http://[::1]:8080/"))
+        assertNull(DomainMatcher.extractHttpUrl("localhost"))
+        assertNull(DomainMatcher.extractHttpUrl("youtube.com review videos"))
+        assertNull(DomainMatcher.extractHttpUrl("https://youtube.com:99999/"))
+        assertNull(DomainMatcher.extractHttpUrl(""))
+
+        // Strict hostname matching: never matches blocked domain inside path, query, or lookalike hostname
+        val ytRule = BlockedDomainEntity("youtube.com", "YouTube", isEnabled = true, includeSubdomains = true)
+        val exactYtRule = BlockedDomainEntity("youtube.com", "YouTube", isEnabled = true, includeSubdomains = false)
+        assertTrue(DomainMatcher.matchesNormalizedUrl(full, ytRule))
+        assertTrue(DomainMatcher.matchesNormalizedUrl(full, exactYtRule)) // www collapses cleanly
+        assertTrue(DomainMatcher.matchesNormalizedUrl(mobile, ytRule))
+        assertFalse(DomainMatcher.matchesNormalizedUrl(mobile, exactYtRule)) // m. respected when includeSubdomains=false
+
+        val lookalikes = listOf(
+            "https://notyoutube.com/watch",
+            "https://youtube-example.com/",
+            "https://exampleyoutube.com/",
+            "https://example.com/youtube.com/page",
+            "https://example.com/search?q=youtube.com&next=https://youtube.com",
+            "https://example.com/#youtube.com"
+        )
+        lookalikes.forEach { urlStr ->
+            val parsed = DomainMatcher.extractHttpUrl(urlStr)!!
+            assertFalse("Should NOT match $urlStr", DomainMatcher.matchesNormalizedUrl(parsed, ytRule))
+        }
+    }
+
+    @Test
+    fun browserUrlExtractor_supportsMajorBrowsersExcludesPasswordsAndWebViewsAndFlagsMissingOrUnsupported() {
+        // Chrome url_bar
+        val chromeResult = BrowserUrlExtractor.extractUrlFromNodes(
+            "com.android.chrome",
+            listOf(
+                BrowserNodeSnapshot("com.android.chrome:id/url_bar", "android.widget.EditText", "m.youtube.com/watch?v=1", null)
+            )
+        )
+        assertTrue(chromeResult is BrowserUrlExtractionResult.Found)
+        assertEquals("m.youtube.com", (chromeResult as BrowserUrlExtractionResult.Found).url.host)
+
+        // Firefox mozac_browser_toolbar_url_view
+        val fxResult = BrowserUrlExtractor.extractUrlFromNodes(
+            "org.mozilla.firefox",
+            listOf(
+                BrowserNodeSnapshot("org.mozilla.firefox:id/mozac_browser_toolbar_url_view", "android.widget.TextView", "https://reddit.com/r/kotlin", null)
+            )
+        )
+        assertTrue(fxResult is BrowserUrlExtractionResult.Found)
+        assertEquals("reddit.com", (fxResult as BrowserUrlExtractionResult.Found).url.host)
+
+        // Samsung Internet & DuckDuckGo & Brave
+        val samsungResult = BrowserUrlExtractor.extractUrlFromNodes(
+            "com.sec.android.app.sbrowser",
+            listOf(
+                BrowserNodeSnapshot("com.sec.android.app.sbrowser:id/location_bar_edit_text", "android.widget.EditText", "instagram.com", null)
+            )
+        )
+        assertTrue(samsungResult is BrowserUrlExtractionResult.Found)
+        val ddgResult = BrowserUrlExtractor.extractUrlFromNodes(
+            "com.duckduckgo.mobile.android",
+            listOf(
+                BrowserNodeSnapshot("com.duckduckgo.mobile.android:id/omnibarTextInput", "android.widget.EditText", "tiktok.com/@user", null)
+            )
+        )
+        assertTrue(ddgResult is BrowserUrlExtractionResult.Found)
+        val braveResult = BrowserUrlExtractor.extractUrlFromNodes(
+            "com.brave.browser",
+            listOf(
+                BrowserNodeSnapshot("com.brave.browser:id/url_bar", "android.widget.EditText", "x.com/home", null)
+            )
+        )
+        assertTrue(braveResult is BrowserUrlExtractionResult.Found)
+
+        // Excludes password fields & WebView nodes even if they contain blocked domain text
+        val ignoredResult = BrowserUrlExtractor.extractUrlFromNodes(
+            "com.android.chrome",
+            listOf(
+                BrowserNodeSnapshot("com.android.chrome:id/url_bar", "android.widget.EditText", "youtube.com", null, isPassword = true),
+                BrowserNodeSnapshot("com.android.chrome:id/page_body", "android.webkit.WebView", "https://youtube.com", null),
+                BrowserNodeSnapshot("com.android.chrome:id/random_text", "android.widget.TextView", "https://youtube.com", null)
+            )
+        )
+        assertTrue(ignoredResult is BrowserUrlExtractionResult.MissingOrUnreadable)
+
+        // Unsupported browser flagged explicitly, never silently verified safe
+        val unsupported = BrowserUrlExtractor.extractUrlFromNodes(
+            "com.heytap.browser",
+            listOf(BrowserNodeSnapshot("com.heytap.browser:id/url_bar", "android.widget.EditText", "example.com", null))
+        )
+        assertTrue(unsupported is BrowserUrlExtractionResult.UnsupportedBrowser)
+        assertEquals(BrowserSupportLevel.UNSUPPORTED, BrowserUrlExtractor.getProfile("com.heytap.browser")?.supportLevel)
+
+        // Non-browser app ignored
+        val nonBrowser = BrowserUrlExtractor.extractUrlFromNodes("com.example.calculator", emptyList())
+        assertTrue(nonBrowser is BrowserUrlExtractionResult.NotABrowser)
+    }
+
+    @Test
+    fun websiteBlockingEngine_handlesRulesSchedulesTempPassExpiryDuplicatesAndExclusions() {
+        val prefs = context.getSharedPreferences("web_engine_$suffix", Context.MODE_PRIVATE)
+        var scheduleActive = true
+        val engine = WebsiteBlockingEngine(
+            ownPackageName = context.packageName,
+            clock = clock,
+            scheduleActivePredicate = { _, _ -> scheduleActive },
+            prefs = prefs,
+            shieldCooldownMs = 1_200L,
+            duplicateEventWindowMs = 1_000L
+        )
+
+        val ytRule = BlockedDomainEntity("youtube.com", "YouTube", isEnabled = true, includeSubdomains = true)
+        engine.updateRules(listOf(ytRule))
+
+        val ytFound = BrowserUrlExtractionResult.Found(
+            DomainMatcher.extractHttpUrl("https://m.youtube.com/shorts/1")!!,
+            "https://m.youtube.com/shorts/1",
+            "com.android.chrome:id/url_bar"
+        )
+        val safeFound = BrowserUrlExtractionResult.Found(
+            DomainMatcher.extractHttpUrl("https://developer.android.com/docs")!!,
+            "https://developer.android.com/docs",
+            "com.android.chrome:id/url_bar"
+        )
+
+        // Own app & BlockShieldActivity strictly excluded
+        assertEquals(
+            WebsiteEvaluationResult.Allow(AllowReason.OwnAppExcluded),
+            engine.evaluate(context.packageName, ytFound, canOpenBlockedNow = false)
+        )
+        assertEquals(
+            WebsiteEvaluationResult.Allow(AllowReason.OwnAppExcluded),
+            engine.evaluate("com.android.chrome", ytFound, canOpenBlockedNow = false, className = BlockShieldActivity::class.java.name)
+        )
+
+        // Allowed safe URL
+        val safeEval = engine.evaluate("com.android.chrome", safeFound, canOpenBlockedNow = false)
+        assertTrue(safeEval is WebsiteEvaluationResult.Allow && safeEval.reason == AllowReason.NoMatchingRule)
+
+        // Missing URL never classified as safe
+        val missingEval = engine.evaluate(
+            "com.android.chrome",
+            BrowserUrlExtractionResult.MissingOrUnreadable("Google Chrome", BrowserSupportLevel.FULL),
+            canOpenBlockedNow = false
+        )
+        assertTrue(missingEval is WebsiteEvaluationResult.UnverifiedMissingUrl)
+
+        // Blocked URL triggers Block & increments persisted daily counter
+        val block1 = engine.evaluate("com.android.chrome", ytFound, canOpenBlockedNow = false)
+        assertTrue(block1 is WebsiteEvaluationResult.Block)
+        assertEquals(1, engine.getBlockedCountToday())
+
+        // Duplicate consecutive event within cooldown suppressed
+        clock.advanceMillis(300L)
+        val dupEval = engine.evaluate("com.android.chrome", ytFound, canOpenBlockedNow = false)
+        assertTrue(dupEval is WebsiteEvaluationResult.Allow && dupEval.reason == AllowReason.DuplicateSuppressed)
+        assertEquals(1, engine.getBlockedCountToday())
+
+        // Schedule inactive allows access while preserving rule
+        scheduleActive = false
+        clock.advanceSeconds(2)
+        val schedOffEval = engine.evaluate("com.android.chrome", ytFound, canOpenBlockedNow = false)
+        assertTrue(schedOffEval is WebsiteEvaluationResult.Allow && schedOffEval.reason == AllowReason.ScheduleInactive)
+        assertEquals(1, engine.activeRuleCount())
+
+        // Schedule active again + temporary pass active allows access without removing Room rule
+        scheduleActive = true
+        val passEval = engine.evaluate("com.android.chrome", ytFound, canOpenBlockedNow = true)
+        assertTrue(passEval is WebsiteEvaluationResult.Allow && passEval.reason == AllowReason.TemporaryPassActive)
+        assertEquals(1, engine.activeRuleCount())
+
+        // Temporary pass expires (canOpenBlockedNow = false) -> immediately blocks again
+        val expiredEval = engine.evaluate("com.android.chrome", ytFound, canOpenBlockedNow = false)
+        assertTrue(expiredEval is WebsiteEvaluationResult.Block)
+        assertEquals(2, engine.getBlockedCountToday())
+
+        // Day rollover resets daily counter cleanly
+        clock.setDateTime(2026, Calendar.DECEMBER, 16, 8, 0, 0, "Asia/Kolkata")
+        assertEquals(0, engine.getBlockedCountToday())
+
+        // Updating rules invalidates duplicate cache so newly enabled rule blocks open tab immediately
+        engine.updateRules(emptyList())
+        assertTrue(engine.evaluate("com.android.chrome", ytFound, canOpenBlockedNow = false) is WebsiteEvaluationResult.Allow)
+        engine.updateRules(listOf(ytRule))
+        assertTrue(engine.evaluate("com.android.chrome", ytFound, canOpenBlockedNow = false) is WebsiteEvaluationResult.Block)
+    }
+
+    @Test
+    fun manifest_containsZeroVpnServicesOrVpnPermissions() {
+        val pkgInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_SERVICES or PackageManager.GET_PERMISSIONS
+        )
+        val permissions = pkgInfo.requestedPermissions?.toSet().orEmpty()
+        assertFalse("FOREGROUND_SERVICE should be removed", permissions.contains("android.permission.FOREGROUND_SERVICE"))
+        assertFalse("FOREGROUND_SERVICE_SPECIAL_USE should be removed", permissions.contains("android.permission.FOREGROUND_SERVICE_SPECIAL_USE"))
+        assertFalse("BIND_VPN_SERVICE should not be requested", permissions.contains("android.permission.BIND_VPN_SERVICE"))
+
+        val services = pkgInfo.services.orEmpty()
+        assertTrue(
+            "No MonoliteDnsVpnService or BIND_VPN_SERVICE service may exist",
+            services.none { svc ->
+                svc.name.contains("Vpn", ignoreCase = true) ||
+                    svc.permission == "android.permission.BIND_VPN_SERVICE"
+            }
+        )
+        assertTrue(
+            "MonoliteBlockerService must remain declared with BIND_ACCESSIBILITY_SERVICE",
+            services.any { svc ->
+                svc.name == "com.example.blocker.MonoliteBlockerService" &&
+                    svc.permission == "android.permission.BIND_ACCESSIBILITY_SERVICE"
+            }
+        )
     }
 
     @Test
@@ -167,12 +397,12 @@ class WebsiteBlockerAndSharedBankTest {
     }
 
     @Test
-    fun websiteBrowserSession_persistsPast30sWithoutFreshDnsQueriesAndClearsOnExitOrLock() {
+    fun websiteBrowserSession_persistsPast30sWithoutFreshQueriesAndClearsOnExitOrLock() {
         allowanceStore.grantFocusReward(600L)
         allowanceStore.spendFromBank(300L)
         allowanceStore.recordBlockedWebsiteAccess("youtube.com")
 
-        // Advance well past old 30s DNS window with ZERO new DNS queries
+        // Advance well past 30s window
         clock.advanceSeconds(95)
         assertEquals("youtube.com", allowanceStore.getActiveWebsiteBrowserSessionDomain())
         assertEquals("youtube.com", allowanceStore.getRecentBlockedWebsiteDomain())
@@ -190,145 +420,5 @@ class WebsiteBlockerAndSharedBankTest {
         allowanceStore.returnActivePassToBank()
         assertNull(allowanceStore.getActiveWebsiteBrowserSessionDomain())
         assertEquals(0L, allowanceStore.readSnapshot().remainingUnlockSeconds)
-    }
-
-    @Test
-    fun dnsPacketCodec_parsesAndBuildsIpv6UdpAndIpv4Ipv6TcpDnsPackets() {
-        // IPv6 UDP query -> parse & synthesize AAAA :: block + response packet
-        val ipv6UdpQuery = buildSampleIpv6UdpDnsQuery("youtube.com", DnsPacketCodec.QTYPE_AAAA)
-        val parsedV6 = DnsPacketCodec.parseIpUdpDnsPacket(ipv6UdpQuery)
-        assertNotNull(parsedV6)
-        assertTrue(parsedV6!!.isIpv6)
-        assertEquals("youtube.com", parsedV6.queryDomain)
-        val blockedV6Payload = DnsPacketCodec.buildBlockedDnsPayload(parsedV6, ttlSeconds = 1L)
-        val responseV6Udp = DnsPacketCodec.buildUdpResponsePacket(parsedV6, blockedV6Payload)
-        assertEquals(0x60, responseV6Udp[0].toInt() and 0xF0)
-        assertEquals(17, responseV6Udp[6].toInt() and 0xFF) // UDP next-header
-
-        // IPv4 TCP SYN -> SYN|ACK response -> DNS query TCP framing
-        val src4 = byteArrayOf(10, 111, 222.toByte(), 1)
-        val dst4 = byteArrayOf(10, 111, 222.toByte(), 2)
-        val synV4 = DnsPacketCodec.buildIpv4TcpPacket(
-            srcAddr = src4,
-            dstAddr = dst4,
-            srcPort = 54321,
-            dstPort = 53,
-            seqNumber = 1000L,
-            ackNumber = 0L,
-            flags = DnsPacketCodec.TCP_FLAG_SYN
-        )
-        val parsedSynV4 = DnsPacketCodec.parseIpTcpDnsPacket(synV4)
-        assertNotNull(parsedSynV4)
-        assertFalse(parsedSynV4!!.isIpv6)
-        assertTrue(parsedSynV4.isSyn)
-        assertEquals(53, parsedSynV4.dstPort)
-
-        val synAckV4 = DnsPacketCodec.buildTcpResponsePacket(
-            request = parsedSynV4,
-            seqNumber = 5000L,
-            ackNumber = parsedSynV4.seqNumber + 1L,
-            flags = DnsPacketCodec.TCP_FLAG_SYN or DnsPacketCodec.TCP_FLAG_ACK
-        )
-        assertEquals(6, synAckV4[9].toInt() and 0xFF) // TCP protocol
-        assertEquals(DnsPacketCodec.TCP_FLAG_SYN or DnsPacketCodec.TCP_FLAG_ACK, synAckV4[33].toInt() and 0x3F)
-
-        // IPv6 TCP SYN -> parse & build SYN|ACK
-        val src6 = java.net.InetAddress.getByName("fd00:111:222::1").address
-        val dst6 = java.net.InetAddress.getByName("fd00:111:222::2").address
-        val synV6 = DnsPacketCodec.buildIpv6TcpPacket(
-            srcAddr = src6,
-            dstAddr = dst6,
-            srcPort = 55111,
-            dstPort = 53,
-            seqNumber = 2000L,
-            ackNumber = 0L,
-            flags = DnsPacketCodec.TCP_FLAG_SYN
-        )
-        val parsedSynV6 = DnsPacketCodec.parseIpTcpDnsPacket(synV6)
-        assertNotNull(parsedSynV6)
-        assertTrue(parsedSynV6!!.isIpv6)
-        assertTrue(parsedSynV6.isSyn)
-        val rstV6 = DnsPacketCodec.buildTcpResponsePacket(
-            request = parsedSynV6,
-            seqNumber = 0L,
-            ackNumber = 2001L,
-            flags = DnsPacketCodec.TCP_FLAG_RST or DnsPacketCodec.TCP_FLAG_ACK
-        )
-        assertEquals(6, rstV6[6].toInt() and 0xFF)
-        assertEquals(DnsPacketCodec.TCP_FLAG_RST or DnsPacketCodec.TCP_FLAG_ACK, rstV6[53].toInt() and 0x3F)
-    }
-
-    private fun buildSampleIpv4UdpDnsQuery(domain: String, qType: Int): ByteArray {
-        val dns = buildDnsQueryBytes(domain, qType)
-        val udpLen = 8 + dns.size
-        val totalLen = 20 + udpLen
-        return ByteBuffer.allocate(totalLen).apply {
-            put(0x45.toByte())
-            put(0)
-            putShort(totalLen.toShort())
-            putShort(0)
-            putShort(0)
-            put(64)
-            put(17) // UDP
-            putShort(0)
-            put(byteArrayOf(10, 111, 222.toByte(), 1))
-            put(byteArrayOf(10, 111, 222.toByte(), 2))
-            putShort(51234.toShort())
-            putShort(53.toShort())
-            putShort(udpLen.toShort())
-            putShort(0)
-            put(dns)
-        }.array()
-    }
-
-    private fun buildSampleIpv6UdpDnsQuery(domain: String, qType: Int): ByteArray {
-        val dns = buildDnsQueryBytes(domain, qType)
-        val src6 = java.net.InetAddress.getByName("fd00:111:222::1").address
-        val dst6 = java.net.InetAddress.getByName("fd00:111:222::2").address
-        return DnsPacketCodec.buildIpv6UdpPacket(
-            srcAddr = src6,
-            dstAddr = dst6,
-            srcPort = 52345,
-            dstPort = 53,
-            payload = dns
-        )
-    }
-
-    private fun buildDnsQueryBytes(domain: String, qType: Int): ByteArray {
-        return ByteArrayOutputStream().apply {
-            write(0x12); write(0x34) // TxID
-            write(0x01); write(0x00) // Standard recursive query
-            write(0x00); write(0x01) // QDCOUNT = 1
-            write(0x00); write(0x00) // ANCOUNT
-            write(0x00); write(0x00) // NSCOUNT
-            write(0x00); write(0x00) // ARCOUNT
-            domain.split('.').forEach { label ->
-                val bytes = label.toByteArray(Charsets.US_ASCII)
-                write(bytes.size)
-                write(bytes)
-            }
-            write(0x00)
-            write((qType ushr 8) and 0xFF); write(qType and 0xFF)
-            write(0x00); write(0x01) // IN
-        }.toByteArray()
-    }
-
-    private fun buildUpstreamAnswerWithTtl(parsed: com.example.blocker.ParsedDnsPacket, ttlSeconds: Int): ByteArray {
-        val question = parsed.dnsPayload.copyOfRange(12, parsed.questionEndOffset)
-        return ByteBuffer.allocate(12 + question.size + 16).apply {
-            putShort(parsed.transactionId.toShort())
-            putShort(0x8180.toShort())
-            putShort(1)
-            putShort(1)
-            putShort(0)
-            putShort(0)
-            put(question)
-            putShort(0xC00C.toShort())
-            putShort(1)
-            putShort(1)
-            putInt(ttlSeconds)
-            putShort(4)
-            put(byteArrayOf(142.toByte(), 250.toByte(), 1, 1))
-        }.array()
     }
 }

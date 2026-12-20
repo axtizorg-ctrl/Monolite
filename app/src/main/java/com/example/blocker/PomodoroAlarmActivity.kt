@@ -105,11 +105,12 @@ class PomodoroAlarmActivity : ComponentActivity() {
             LaunchedEffect(isRinging, payload) {
                 if (!isRinging && payload == null) {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    finish()
                 }
             }
 
             BackHandler {
-                acceptAndClose(openFocus = false)
+                // Keep lock-screen alarm visible until explicitly accepted.
             }
 
             MonoliteTheme {
@@ -143,14 +144,11 @@ class PomodoroAlarmActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
-            val km = getSystemService(KEYGUARD_SERVICE) as? KeyguardManager
-            km?.requestDismissKeyguard(this, null)
         } else {
             @Suppress("DEPRECATION")
             window.addFlags(
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                    WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
             )
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -160,6 +158,10 @@ class PomodoroAlarmActivity : ComponentActivity() {
         PomodoroAlertNotifier.acceptAndStopAlarm(this)
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (openFocus) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val km = getSystemService(KEYGUARD_SERVICE) as? KeyguardManager
+                km?.requestDismissKeyguard(this, null)
+            }
             val launch = Intent(this, MainActivity::class.java).apply {
                 addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -184,12 +186,12 @@ internal fun PomodoroLockScreenAlarmContent(
     LaunchedEffect(Unit) {
         while (true) {
             clockWallMs = System.currentTimeMillis()
-            val millisIntoSecond = clockWallMs % 1000L
-            delay((1000L - millisIntoSecond).coerceAtLeast(250L))
+            val millisIntoMinute = clockWallMs % 60_000L
+            delay((60_000L - millisIntoMinute).coerceAtLeast(1_000L))
         }
     }
 
-    val formattedTime = remember(clockWallMs / 1000L) {
+    val formattedTime = remember(clockWallMs / 60_000L) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(clockWallMs))
     }
     val formattedDate = remember(clockWallMs / 60_000L) {

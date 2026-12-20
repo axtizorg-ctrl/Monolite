@@ -11,8 +11,7 @@ import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.blocker.MonoliteBlockerService
-import com.example.blocker.MonoliteDnsVpnService
-import com.example.blocker.VpnBlockerStatus
+import com.example.blocker.WebsiteBlockerStatus
 import com.example.data.AlarmSoundMode
 import com.example.data.AlarmSoundPreference
 import com.example.data.BlockedAppEntity
@@ -71,6 +70,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -255,15 +255,13 @@ data class FocusBlockerUiState(
     val allowance: ScreenAllowanceSnapshot = ScreenAllowanceSnapshot(),
     val blockedApps: List<BlockedAppEntity> = emptyList(),
     val blockedDomains: List<BlockedDomainEntity> = emptyList(),
-    val vpnStatus: VpnBlockerStatus = VpnBlockerStatus(),
-    val isVpnPermissionGranted: Boolean = false,
+    val websiteBlockerStatus: WebsiteBlockerStatus = WebsiteBlockerStatus(),
     val installedApps: List<InstalledAppInfo> = emptyList(),
     val pomodoroSessions: List<PomodoroSessionEntity> = emptyList(),
     val isAccessibilityEnabled: Boolean = false,
     val isLoadingApps: Boolean = true,
     val whiteNoise: WhiteNoiseUiState = WhiteNoiseUiState(),
     val oemGuidance: OemCompatibilityGuidance = OemCompatibilityGuidance(),
-    val isStartingVpn: Boolean = false,
     val alarmSound: AlarmSoundPreference = AlarmSoundPreference(),
     val isAlarmRinging: Boolean = false,
     val isAlarmPreviewPlaying: Boolean = false,
@@ -376,7 +374,6 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     private val _isLoadingApps = MutableStateFlow(true)
     private val initialA11yEnabled = MonoliteBlockerService.isAccessibilityServiceEnabled(application)
     private val _isAccessibilityEnabled = MutableStateFlow(initialA11yEnabled)
-    private val _isVpnPermissionGranted = MutableStateFlow(MonoliteDnsVpnService.isVpnConsentGranted(application))
     private val _canUseFullScreenAlarm = MutableStateFlow(PomodoroAlertNotifier.canUseFullScreenIntentCompat(application))
     private val _canScheduleExactAlarms = MutableStateFlow(PomodoroAlertNotifier.canScheduleExactAlarmsCompat(application))
     private val _oemGuidance = MutableStateFlow(
@@ -386,14 +383,12 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     private var timerJob: Job? = null
     private var habitTimerJob: Job? = null
-    private var vpnStartTimeoutJob: Job? = null
     @Volatile
     private var isUiActive: Boolean = true
     private val habitRolloverFlushMutex = Mutex()
     private val habitTimerMutex = Mutex()
     private val habitTimerOpToken = AtomicLong(0L)
     private val isManualCompleteInFlight = AtomicBoolean(false)
-    private val awaitingVpnStartConfirmation = MutableStateFlow(false)
     private val _currentDayKey = MutableStateFlow(CycleResetHelper.currentDayKey(clock.nowMillis()))
     private val _currentWeekKey = MutableStateFlow(CycleResetHelper.currentWeekKey(clock.nowMillis()))
     private val _currentMonthKey = MutableStateFlow(CycleResetHelper.currentMonthKey(clock.nowMillis()))
@@ -444,11 +439,16 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     private val websiteBlockerFlow = combine(
         repository.blockedDomains,
-        MonoliteDnsVpnService.status,
-        _isVpnPermissionGranted,
-        awaitingVpnStartConfirmation
-    ) { domains, vpnStatus, vpnGranted, startingVpn ->
-        WebsiteBlockerSnapshot(domains, vpnStatus, vpnGranted, startingVpn)
+        MonoliteBlockerService.websiteBlockerStatus,
+        _isAccessibilityEnabled
+    ) { domains, serviceStatus, a11yEnabled ->
+        WebsiteBlockerSnapshot(
+            domains = domains,
+            status = serviceStatus.copy(
+                isAccessibilityEnabled = a11yEnabled,
+                activeRuleCount = domains.count { it.isEnabled }
+            )
+        )
     }
 
     private val habitsDataFlow = combine(
@@ -512,15 +512,13 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
             allowance = allowance,
             blockedApps = blocked,
             blockedDomains = webBlocker.domains,
-            vpnStatus = webBlocker.vpnStatus,
-            isVpnPermissionGranted = webBlocker.isVpnPermissionGranted,
+            websiteBlockerStatus = webBlocker.status,
             installedApps = mergedApps,
             pomodoroSessions = sessions,
             isAccessibilityEnabled = a11yEnabled,
             isLoadingApps = loadingApps,
             whiteNoise = whiteNoise,
             oemGuidance = guidance,
-            isStartingVpn = webBlocker.isStartingVpn,
             alarmSound = alarmStatus.soundPref,
             isAlarmRinging = alarmStatus.isAlarmRinging,
             isAlarmPreviewPlaying = alarmStatus.isPreviewPlaying,
@@ -570,7 +568,9 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         }
 
         val todayRoutineGroups = buildList {
-            val todayUngrouped = routineProgressList.filter { it.routine.folderId == null && it.isScheduledToday }
+            val todayUngrouped = routineProgressList.filter {
+                (it.routine.folderId == null || !foldersById.containsKey(it.routine.folderId)) && it.isScheduledToday
+            }
             if (todayUngrouped.isNotEmpty()) {
                 add(
                     RoutineFolderGroupUi(
@@ -820,7 +820,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
             ),
             todayDateKey = todayDateKey
         )
-    }.stateIn(
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = MonoliteUiState()
@@ -842,21 +842,6 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                 val delayMs = millisUntilNextLocalMidnight() + 250L
                 delay(delayMs)
                 checkAutoResetIfNeeded()
-            }
-        }
-        viewModelScope.launch {
-            MonoliteDnsVpnService.status.collect { status ->
-                if (awaitingVpnStartConfirmation.value) {
-                    if (status.isRunning) {
-                        awaitingVpnStartConfirmation.value = false
-                        vpnStartTimeoutJob?.cancel()
-                        _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Website Blocker VPN active")
-                    } else if (status.wasRevokedBySystem) {
-                        awaitingVpnStartConfirmation.value = false
-                        vpnStartTimeoutJob?.cancel()
-                        _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Website Blocker VPN consent was revoked")
-                    }
-                }
             }
         }
     }
@@ -888,11 +873,9 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         refreshDateKeysFromClock()
         val a11y = MonoliteBlockerService.isAccessibilityServiceEnabled(app)
         _isAccessibilityEnabled.value = a11y
-        _isVpnPermissionGranted.value = MonoliteDnsVpnService.isVpnConsentGranted(app)
         _canUseFullScreenAlarm.value = PomodoroAlertNotifier.canUseFullScreenIntentCompat(app)
         _canScheduleExactAlarms.value = PomodoroAlertNotifier.canScheduleExactAlarmsCompat(app)
         PomodoroAlertNotifier.getSoundPreference(app)
-        MonoliteDnsVpnService.refreshPrivateDnsObservation(app)
         _oemGuidance.value = OemCompatibilityHelper.buildGuidance(app, a11y)
         allowanceStore.refreshState()
         syncTimerFromStore()
@@ -1313,7 +1296,6 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun togglePredefinedBlockedDomain(domain: String, displayName: String, enabled: Boolean) {
         viewModelScope.launch {
             repository.togglePredefinedBlockedDomain(domain, displayName, enabled)
-            MonoliteDnsVpnService.refreshRulesIfRunning(getApplication())
         }
     }
 
@@ -1321,7 +1303,6 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         val normalized = com.example.data.DomainMatcher.normalizeDomainInput(rawInput) ?: return false
         viewModelScope.launch {
             repository.addCustomBlockedDomain(normalized, includeSubdomains)
-            MonoliteDnsVpnService.refreshRulesIfRunning(getApplication())
             _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Blocked website added: $normalized")
         }
         return true
@@ -1330,59 +1311,19 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun setBlockedDomainEnabled(rule: BlockedDomainEntity, enabled: Boolean) {
         viewModelScope.launch {
             repository.setBlockedDomainEnabled(rule, enabled)
-            MonoliteDnsVpnService.refreshRulesIfRunning(getApplication())
         }
     }
 
     fun setBlockedDomainIncludeSubdomains(rule: BlockedDomainEntity, includeSubdomains: Boolean) {
         viewModelScope.launch {
             repository.setBlockedDomainIncludeSubdomains(rule, includeSubdomains)
-            MonoliteDnsVpnService.refreshRulesIfRunning(getApplication())
         }
     }
 
     fun removeBlockedDomain(domain: String) {
         viewModelScope.launch {
             repository.removeBlockedDomain(domain)
-            MonoliteDnsVpnService.refreshRulesIfRunning(getApplication())
         }
-    }
-
-    fun onVpnConsentResult(granted: Boolean) {
-        val app = getApplication<Application>()
-        val realConsent = granted || MonoliteDnsVpnService.isVpnConsentGranted(app)
-        _isVpnPermissionGranted.value = realConsent
-        if (realConsent) {
-            if (MonoliteDnsVpnService.status.value.isRunning) {
-                awaitingVpnStartConfirmation.value = false
-                _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Website Blocker VPN active")
-                return
-            }
-            awaitingVpnStartConfirmation.value = true
-            vpnStartTimeoutJob?.cancel()
-            MonoliteDnsVpnService.start(app)
-            vpnStartTimeoutJob = viewModelScope.launch {
-                delay(4_000L)
-                if (awaitingVpnStartConfirmation.value && !MonoliteDnsVpnService.status.value.isRunning) {
-                    awaitingVpnStartConfirmation.value = false
-                    _xpPulse.value = XpPulseEvent(
-                        xpDelta = 0,
-                        label = "Website Blocker VPN did not start — check VPN settings"
-                    )
-                }
-            }
-        } else {
-            awaitingVpnStartConfirmation.value = false
-            vpnStartTimeoutJob?.cancel()
-            _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "VPN permission needed for Website Blocker")
-        }
-    }
-
-    fun stopWebsiteVpn() {
-        awaitingVpnStartConfirmation.value = false
-        vpnStartTimeoutJob?.cancel()
-        MonoliteDnsVpnService.stop(getApplication())
-        _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Website Blocker VPN paused")
     }
 
     // --- Pomodoro & Blocker Controls ---
@@ -1489,7 +1430,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         timerJob?.cancel()
         _pomodoroState.value = timerStore.pause()
         allowanceStore.setFocusSessionActive(false)
-        whiteNoisePlayer.stop()
+        whiteNoisePlayer.stopIfAutoStartedByFocus()
     }
 
     fun resetPomodoro() {
@@ -1500,7 +1441,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         }
         timerJob?.cancel()
         allowanceStore.setFocusSessionActive(false)
-        whiteNoisePlayer.stop()
+        whiteNoisePlayer.stopIfAutoStartedByFocus()
         _pomodoroState.value = timerStore.resetToIdle()
     }
 
@@ -1562,8 +1503,10 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     private fun finishPomodoroInterval() {
         timerJob?.cancel()
-        whiteNoisePlayer.stopBlocking()
         viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                whiteNoisePlayer.stopBlocking()
+            }
             val result = PomodoroCompletionCoordinator.completeExpiredIfNeeded(getApplication())
             if (result != null) {
                 _pomodoroState.value = result.nextUiState
@@ -1650,7 +1593,6 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         if (minutes <= 0) return
         val spent = allowanceStore.spendFromBank(minutes * 60L)
         if (spent > 0L) {
-            MonoliteDnsVpnService.refreshRulesIfRunning(getApplication())
             _xpPulse.value = XpPulseEvent(
                 xpDelta = 0,
                 label = "Activated ${formatMinutesOrSeconds(spent)} from stacked bank"
@@ -1662,7 +1604,6 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         if (seconds <= 0L) return
         val spent = allowanceStore.spendFromBank(seconds)
         if (spent > 0L) {
-            MonoliteDnsVpnService.refreshRulesIfRunning(getApplication())
             _xpPulse.value = XpPulseEvent(
                 xpDelta = 0,
                 label = "Activated ${formatMinutesOrSeconds(spent)} from stacked bank"
@@ -1983,9 +1924,7 @@ private data class MoneyGoalsSnapshot(
 
 private data class WebsiteBlockerSnapshot(
     val domains: List<BlockedDomainEntity>,
-    val vpnStatus: VpnBlockerStatus,
-    val isVpnPermissionGranted: Boolean,
-    val isStartingVpn: Boolean = false
+    val status: WebsiteBlockerStatus
 )
 
 private data class HabitsRawSnapshot(

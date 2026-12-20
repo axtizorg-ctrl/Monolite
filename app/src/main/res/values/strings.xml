@@ -22,7 +22,7 @@
     <string name="no_routines_yet">No routines created yet</string>
     <string name="no_evaluations_yet">No daily evaluations logged yet</string>
     <string name="accessibility_service_label">Monolite Focus Shield</string>
-    <string name="accessibility_service_description">Detects only foreground app package switches for apps you choose to lock, keeping them blocked until you spend stacked focus time. Never reads screen text, passwords, or personal data, and never sends data off-device.</string>
+    <string name="accessibility_service_description">Detects foreground app switches for apps you choose to lock and reads only the address bar URL in supported browsers to block distracting websites on-device until you spend stacked focus time. Never reads passwords, web page body text, or personal content, and never sends data off-device.</string>
     <string name="alarm_accept">Accept</string>
     <string name="alarm_accept_and_open">Accept &amp; Open Focus</string>
     <string name="alarm_focus_complete">FOCUS COMPLETE</string>

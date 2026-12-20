@@ -312,8 +312,7 @@ class BlockShieldActivity : ComponentActivity() {
                                             if (spent > 0L) {
                                                 if (isWebsiteState) {
                                                     blockedPackageState?.let { allowanceStore.recordBlockedWebsiteAccess(it) }
-                                                    MonoliteBlockerService.clearShieldCooldown()
-                                                    MonoliteDnsVpnService.refreshRulesIfRunning(this@BlockShieldActivity)
+                                                    MonoliteBlockerService.markWebsiteUnlockedTemporarily(blockedPackageState)
                                                 } else {
                                                     MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
                                                 }
@@ -389,8 +388,7 @@ class BlockShieldActivity : ComponentActivity() {
                                             if (spent > 0L) {
                                                 if (isWebsiteState) {
                                                     blockedPackageState?.let { allowanceStore.recordBlockedWebsiteAccess(it) }
-                                                    MonoliteBlockerService.clearShieldCooldown()
-                                                    MonoliteDnsVpnService.refreshRulesIfRunning(this@BlockShieldActivity)
+                                                    MonoliteBlockerService.markWebsiteUnlockedTemporarily(blockedPackageState)
                                                 } else {
                                                     MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
                                                 }

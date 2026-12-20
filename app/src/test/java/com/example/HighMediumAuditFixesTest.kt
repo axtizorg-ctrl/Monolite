@@ -17,7 +17,6 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.example.blocker.MonoliteDnsVpnService
 import com.example.data.CycleResetHelper
 import com.example.data.DailyEvaluationEntity
 import com.example.data.GoalEntity
@@ -254,20 +253,6 @@ class HighMediumAuditFixesTest {
         val next = store.finalizeExpiredInterval(expectedToken = token, wasBreak = false)
         assertTrue(next.isBreakPhase)
         assertFalse(store.readSnapshot().hasExpiredJustNow)
-    }
-
-    // --- M1: Bounded DNS worker pool ---
-
-    @Test
-    fun m1_dnsExecutor_usesBoundedCoreMaxAndQueue() {
-        val executor = MonoliteDnsVpnService.createBoundedDnsExecutor()
-        try {
-            assertEquals(4, executor.corePoolSize)
-            assertEquals(8, executor.maximumPoolSize)
-            assertEquals(64, executor.queue.remainingCapacity())
-        } finally {
-            executor.shutdownNow()
-        }
     }
 
     // --- M2: Multi-day habit midnight rollover splitting ---

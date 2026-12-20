@@ -10,10 +10,13 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.InputMethodManager
 import androidx.core.content.ContextCompat
 import com.example.data.MonoliteClock
@@ -29,14 +32,20 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 class MonoliteBlockerService : AccessibilityService() {
 
     private val clock: MonoliteClock = SystemMonoliteClock
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private lateinit var websiteEngine: WebsiteBlockingEngine
 
     @Volatile
     private var blockedApps: Map<String, String> = emptyMap()
@@ -56,6 +65,8 @@ class MonoliteBlockerService : AccessibilityService() {
     private val tickerWakeChannel = Channel<Unit>(Channel.CONFLATED)
     private var screenReceiverRegistered = false
     private val shieldLock = Any()
+    private val evaluationMutex = Mutex()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
     private var lastShieldLaunchAt = 0L
@@ -69,22 +80,59 @@ class MonoliteBlockerService : AccessibilityService() {
     @Volatile
     private var lastBrowserRefreshAt = 0L
 
+    @Volatile
+    private var lastContentCheckPkg: String? = null
+
+    @Volatile
+    private var lastContentCheckAt: Long = 0L
+
+    @Volatile
+    private var lastExtractionState: UrlExtractionState = UrlExtractionState.IDLE
+
+    @Volatile
+    private var lastForegroundBrowser: String? = null
+
+    @Volatile
+    private var lastBlockedWebsiteDomain: String? = null
+
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                Intent.ACTION_SCREEN_ON,
-                Intent.ACTION_USER_PRESENT,
-                Intent.ACTION_SCREEN_OFF -> tickerWakeChannel.trySend(Unit)
+                Intent.ACTION_SCREEN_OFF -> {
+                    if (::websiteEngine.isInitialized) {
+                        websiteEngine.clearSessionState()
+                    }
+                    ScreenAllowanceStore.getInstance(this@MonoliteBlockerService).clearActiveWebsiteBrowserSession()
+                    lastContentCheckPkg = null
+                    lastContentCheckAt = 0L
+                    tickerWakeChannel.trySend(Unit)
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    tickerWakeChannel.trySend(Unit)
+                    val pkg = currentForegroundPackage
+                    if (pkg != null && isPackageKnownBrowser(pkg) && ::websiteEngine.isInitialized && websiteEngine.hasActiveRules()) {
+                        evaluateForegroundBrowser(pkg, className = null, bypassThrottle = true)
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> tickerWakeChannel.trySend(Unit)
             }
         }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        websiteEngine = WebsiteBlockingEngine.createDefault(this, clock)
         activeServiceInstance = this
         registerScreenStateReceiver()
         refreshImePackagesIfNeeded(force = true)
         refreshBrowserPackagesIfNeeded(force = true)
+        publishWebsiteStatus()
+
+        val allowanceStore = ScreenAllowanceStore.getInstance(this)
+        allowanceStore.setOnPassBecameLockedListener {
+            handlePassBecameLocked()
+        }
+
         val dao = MonoliteDatabase.getInstance(this).monoliteDao()
         serviceScope.launch {
             PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
@@ -95,18 +143,50 @@ class MonoliteBlockerService : AccessibilityService() {
                 tickerWakeChannel.trySend(Unit)
             }
         }
+        serviceScope.launch {
+            dao.observeBlockedDomains().collect { rules ->
+                websiteEngine.updateRules(rules)
+                publishWebsiteStatus()
+                val fgPkg = currentForegroundPackage
+                if (fgPkg != null && isPackageKnownBrowser(fgPkg) && isDeviceAwakeAndUnlocked() && websiteEngine.hasActiveRules()) {
+                    mainHandler.post {
+                        if (activeServiceInstance === this@MonoliteBlockerService &&
+                            currentForegroundPackage == fgPkg &&
+                            isDeviceAwakeAndUnlocked() &&
+                            ::websiteEngine.isInitialized &&
+                            websiteEngine.hasActiveRules()
+                        ) {
+                            evaluateForegroundBrowser(fgPkg, className = null, bypassThrottle = true)
+                        }
+                    }
+                }
+                tickerWakeChannel.trySend(Unit)
+            }
+        }
         startForegroundUsageTicker()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val eventType = event.eventType
-        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED
-        ) {
+        val isWindowSwitch = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        val isContentChange = eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        if (!isWindowSwitch && !isContentChange) return
+
+        val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
+        val eventClassName = event.className?.toString()
+
+        // Fast-path exit for content events so non-browser apps and idle states cost ~0 CPU
+        if (isContentChange) {
+            if (pkg == packageName || eventClassName == BlockShieldActivity::class.java.name) return
+            if (transientOverlayPackages.contains(pkg)) return
+            if (!::websiteEngine.isInitialized || !websiteEngine.hasActiveRules()) return
+            if (!isPackageKnownBrowser(pkg)) return
+            if (!isDeviceAwakeAndUnlocked()) return
+            evaluateForegroundBrowser(pkg, eventClassName, bypassThrottle = false)
             return
         }
-        val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
 
         refreshImePackagesIfNeeded()
         refreshBrowserPackagesIfNeeded()
@@ -116,25 +196,33 @@ class MonoliteBlockerService : AccessibilityService() {
             return
         }
 
-        // Never intercept Monolite itself (keep tracking if user is inside BlockShield or Focus)
-        if (pkg == packageName) {
+        // Never intercept Monolite itself or BlockShieldActivity
+        if (pkg == packageName || eventClassName == BlockShieldActivity::class.java.name) {
             if (currentForegroundPackage != pkg) {
                 currentForegroundPackage = pkg
             }
             return
         }
 
+        val previousPkg = currentForegroundPackage
         currentForegroundPackage = pkg
-        synchronized(shieldLock) {
-            if (pkg != lastShieldPackage) {
-                lastShieldPackage = null
+        if (previousPkg != pkg) {
+            synchronized(shieldLock) {
+                if (pkg != lastShieldPackage) {
+                    lastShieldPackage = null
+                }
             }
         }
 
-        if (!isPackageKnownBrowser(pkg)) {
+        val isBrowser = isPackageKnownBrowser(pkg)
+        if (isBrowser) {
+            lastForegroundBrowser = pkg
+        } else {
             ScreenAllowanceStore.getInstance(this).clearActiveWebsiteBrowserSession()
+            lastForegroundBrowser = null
         }
 
+        // 1. Existing app-blocking check (unchanged behavior)
         if (blockedApps.containsKey(pkg)) {
             tickerWakeChannel.trySend(Unit)
             val timerStore = PomodoroTimerStore.getInstance(this)
@@ -150,8 +238,156 @@ class MonoliteBlockerService : AccessibilityService() {
                 }
             } else if (!allowance.canOpenBlockedAppNow()) {
                 launchShield(pkg, blockedApps[pkg] ?: pkg)
+                return
             }
         }
+
+        // 2. Event-driven website URL check when foreground app is a browser
+        if (isBrowser && ::websiteEngine.isInitialized && websiteEngine.hasActiveRules() && isDeviceAwakeAndUnlocked()) {
+            evaluateForegroundBrowser(pkg, eventClassName, bypassThrottle = previousPkg != pkg)
+        }
+    }
+
+    private fun evaluateForegroundBrowser(
+        browserPackage: String,
+        className: String?,
+        bypassThrottle: Boolean
+    ) {
+        val nowElapsed = clock.elapsedRealtimeMillis()
+        if (!bypassThrottle &&
+            browserPackage == lastContentCheckPkg &&
+            nowElapsed - lastContentCheckAt < CONTENT_EVENT_THROTTLE_MS
+        ) {
+            return
+        }
+        lastContentCheckPkg = browserPackage
+        lastContentCheckAt = nowElapsed
+
+        val root = runCatching { rootInActiveWindow }.getOrNull()
+        val extraction = try {
+            if (root != null) {
+                val rootPkg = root.packageName?.toString()
+                if (!rootPkg.isNullOrBlank() && rootPkg != browserPackage) {
+                    // Window switched underneath us; wait for the matching window event
+                    return
+                }
+            }
+            BrowserUrlExtractor.extractUrlFromRoot(
+                packageName = browserPackage,
+                root = root,
+                isKnownBrowser = isPackageKnownBrowser(browserPackage)
+            )
+        } finally {
+            if (root != null) {
+                recycleNodeCompat(root)
+            }
+        }
+
+        lastForegroundBrowser = browserPackage
+
+        serviceScope.launch {
+            evaluationMutex.withLock {
+                val timerStore = PomodoroTimerStore.getInstance(this@MonoliteBlockerService)
+                if (timerStore.readSnapshot().hasExpiredJustNow) {
+                    PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
+                }
+                val allowance = ScreenAllowanceStore.getInstance(this@MonoliteBlockerService)
+                allowance.refreshState()
+                val canOpenNow = allowance.canOpenBlockedAppNow()
+
+                val result = websiteEngine.evaluate(
+                    packageName = browserPackage,
+                    extraction = extraction,
+                    canOpenBlockedNow = canOpenNow,
+                    className = className
+                )
+
+                when (result) {
+                    is WebsiteEvaluationResult.Block -> {
+                        lastExtractionState = UrlExtractionState.VERIFIED_URL
+                        lastBlockedWebsiteDomain = result.rule.domain
+                        allowance.clearActiveWebsiteBrowserSession()
+                        launchWebsiteShieldInternal(result.rule.domain)
+                    }
+                    is WebsiteEvaluationResult.Allow -> {
+                        when (result.reason) {
+                            AllowReason.TemporaryPassActive -> {
+                                lastExtractionState = UrlExtractionState.VERIFIED_URL
+                                val host = result.url?.matchHost ?: result.url?.host
+                                if (host != null) {
+                                    allowance.recordBlockedWebsiteAccess(host)
+                                    tickerWakeChannel.trySend(Unit)
+                                }
+                            }
+                            AllowReason.NoMatchingRule,
+                            AllowReason.ScheduleInactive -> {
+                                lastExtractionState = UrlExtractionState.VERIFIED_URL
+                                allowance.clearActiveWebsiteBrowserSession()
+                            }
+                            AllowReason.DuplicateSuppressed -> {
+                                lastExtractionState = UrlExtractionState.VERIFIED_URL
+                            }
+                            AllowReason.NotABrowser,
+                            AllowReason.OwnAppExcluded -> Unit
+                        }
+                    }
+                    is WebsiteEvaluationResult.UnverifiedMissingUrl -> {
+                        // Never silently classify missing/inaccessible URLs as verified safe
+                        lastExtractionState = UrlExtractionState.MISSING_OR_UNREADABLE
+                    }
+                    is WebsiteEvaluationResult.UnsupportedBrowser -> {
+                        lastExtractionState = UrlExtractionState.UNSUPPORTED_BROWSER
+                    }
+                }
+                publishWebsiteStatus()
+            }
+        }
+    }
+
+    private fun handlePassBecameLocked() {
+        if (::websiteEngine.isInitialized) {
+            websiteEngine.clearShieldCooldown()
+        }
+        synchronized(shieldLock) {
+            lastShieldPackage = null
+        }
+        val fgPkg = currentForegroundPackage ?: return
+        if (!isDeviceAwakeAndUnlocked()) return
+
+        if (blockedApps.containsKey(fgPkg)) {
+            launchShield(fgPkg, blockedApps[fgPkg] ?: fgPkg)
+            return
+        }
+        if (isPackageKnownBrowser(fgPkg) && ::websiteEngine.isInitialized && websiteEngine.hasActiveRules()) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                evaluateForegroundBrowser(fgPkg, className = null, bypassThrottle = true)
+            } else {
+                mainHandler.post {
+                    if (activeServiceInstance === this &&
+                        currentForegroundPackage == fgPkg &&
+                        isDeviceAwakeAndUnlocked() &&
+                        ::websiteEngine.isInitialized &&
+                        websiteEngine.hasActiveRules()
+                    ) {
+                        evaluateForegroundBrowser(fgPkg, className = null, bypassThrottle = true)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun publishWebsiteStatus() {
+        val activeRules = if (::websiteEngine.isInitialized) websiteEngine.activeRuleCount() else 0
+        val blockedToday = if (::websiteEngine.isInitialized) websiteEngine.getBlockedCountToday() else 0
+        _websiteBlockerStatus.value = WebsiteBlockerStatus(
+            isAccessibilityEnabled = true,
+            isServiceConnected = true,
+            activeRuleCount = activeRules,
+            blockedCountToday = blockedToday,
+            lastForegroundBrowser = lastForegroundBrowser,
+            lastExtractionState = lastExtractionState,
+            lastBlockedDomain = lastBlockedWebsiteDomain
+        )
     }
 
     override fun onInterrupt() {
@@ -159,9 +395,19 @@ class MonoliteBlockerService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        runCatching {
+            ScreenAllowanceStore.getInstance(this).setOnPassBecameLockedListener(null)
+        }
         if (activeServiceInstance === this) {
             activeServiceInstance = null
         }
+        _websiteBlockerStatus.value = WebsiteBlockerStatus(
+            isAccessibilityEnabled = isAccessibilityServiceEnabled(this),
+            isServiceConnected = false,
+            activeRuleCount = if (::websiteEngine.isInitialized) websiteEngine.activeRuleCount() else 0,
+            blockedCountToday = if (::websiteEngine.isInitialized) websiteEngine.getBlockedCountToday() else 0
+        )
+        mainHandler.removeCallbacksAndMessages(null)
         unregisterScreenStateReceiver()
         tickerWakeChannel.close()
         monitorJob?.cancel()
@@ -232,14 +478,18 @@ class MonoliteBlockerService : AccessibilityService() {
             val allowance = ScreenAllowanceStore.getInstance(this@MonoliteBlockerService)
             while (isActive) {
                 val fgPkg = currentForegroundPackage
-                val shouldTrack = hasBlockedApps.value &&
-                    isDeviceAwakeAndUnlocked() &&
+                val activeWebDomain = allowance.getActiveWebsiteBrowserSessionDomain()
+                val shouldTrackApp = hasBlockedApps.value &&
                     fgPkg != null &&
                     blockedApps.containsKey(fgPkg)
+                val shouldTrackWeb = activeWebDomain != null &&
+                    fgPkg != null &&
+                    isPackageKnownBrowser(fgPkg)
+                val shouldTrack = isDeviceAwakeAndUnlocked() && (shouldTrackApp || shouldTrackWeb)
 
                 if (!shouldTrack) {
-                    // Suspend at 0% CPU wake whenever screen is off/locked, no apps are blocked,
-                    // or user is inside a non-blocked app.
+                    // Suspend at 0% CPU wake whenever screen is off/locked, no blocked app is open,
+                    // and no active timed website unlock session is in progress.
                     tickerWakeChannel.receiveCatching().getOrNull() ?: break
                     continue
                 }
@@ -247,7 +497,11 @@ class MonoliteBlockerService : AccessibilityService() {
                 withTimeoutOrNull(1_000L) { tickerWakeChannel.receive() }
 
                 val latestPkg = currentForegroundPackage ?: continue
-                if (!blockedApps.containsKey(latestPkg) || !isDeviceAwakeAndUnlocked()) continue
+                if (!isDeviceAwakeAndUnlocked()) continue
+                val stillApp = blockedApps.containsKey(latestPkg)
+                val stillWeb = isPackageKnownBrowser(latestPkg) &&
+                    allowance.getActiveWebsiteBrowserSessionDomain() != null
+                if (!stillApp && !stillWeb) continue
 
                 if (timerStore.readSnapshot().hasExpiredJustNow) {
                     PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
@@ -255,7 +509,16 @@ class MonoliteBlockerService : AccessibilityService() {
 
                 allowance.refreshState()
                 if (!allowance.canOpenBlockedAppNow()) {
-                    launchShield(latestPkg, blockedApps[latestPkg] ?: latestPkg)
+                    if (stillApp) {
+                        launchShield(latestPkg, blockedApps[latestPkg] ?: latestPkg)
+                    } else if (stillWeb) {
+                        val domain = allowance.getActiveWebsiteBrowserSessionDomain()
+                        if (domain != null) {
+                            allowance.clearActiveWebsiteBrowserSession()
+                            websiteEngine.clearShieldCooldown()
+                            launchWebsiteShieldInternal(domain)
+                        }
+                    }
                 } else {
                     val timerUi = timerStore.readSnapshot().uiState
                     if (timerUi.isBreakPhase && timerUi.isRunning) {
@@ -263,7 +526,16 @@ class MonoliteBlockerService : AccessibilityService() {
                     }
                     val remainingAfterTick = allowance.consumeSharedScreenSecondIfNeeded()
                     if (remainingAfterTick <= 0L) {
-                        launchShield(latestPkg, blockedApps[latestPkg] ?: latestPkg)
+                        if (stillApp) {
+                            launchShield(latestPkg, blockedApps[latestPkg] ?: latestPkg)
+                        } else if (stillWeb) {
+                            val domain = allowance.getActiveWebsiteBrowserSessionDomain()
+                            if (domain != null) {
+                                allowance.clearActiveWebsiteBrowserSession()
+                                websiteEngine.clearShieldCooldown()
+                                launchWebsiteShieldInternal(domain)
+                            }
+                        }
                     }
                 }
             }
@@ -292,9 +564,36 @@ class MonoliteBlockerService : AccessibilityService() {
         runCatching { startActivity(intent) }
     }
 
+    private fun launchWebsiteShieldInternal(domain: String): Boolean {
+        val intent = Intent(this, BlockShieldActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+            )
+            putExtra(BlockShieldActivity.EXTRA_BLOCKED_APP_NAME, domain)
+            putExtra(BlockShieldActivity.EXTRA_BLOCKED_PACKAGE, domain)
+            putExtra(BlockShieldActivity.EXTRA_IS_WEBSITE, true)
+        }
+        return runCatching { startActivity(intent) }.isSuccess
+    }
+
+    @Suppress("DEPRECATION")
+    private fun recycleNodeCompat(node: AccessibilityNodeInfo) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            runCatching { node.recycle() }
+        }
+    }
+
     companion object {
+        private const val CONTENT_EVENT_THROTTLE_MS = 250L
+
         @Volatile
         private var activeServiceInstance: MonoliteBlockerService? = null
+
+        private val _websiteBlockerStatus = MutableStateFlow(WebsiteBlockerStatus())
+        val websiteBlockerStatus: StateFlow<WebsiteBlockerStatus> = _websiteBlockerStatus.asStateFlow()
 
         fun markAppUnlockedInForeground(packageName: String?) {
             val service = activeServiceInstance ?: return
@@ -307,10 +606,24 @@ class MonoliteBlockerService : AccessibilityService() {
             }
         }
 
+        fun markWebsiteUnlockedTemporarily(domain: String?) {
+            val service = activeServiceInstance ?: return
+            if (service::websiteEngine.isInitialized) {
+                service.websiteEngine.markWebsiteUnlockedTemporarily(domain)
+            }
+            synchronized(service.shieldLock) {
+                service.lastShieldPackage = null
+            }
+            service.tickerWakeChannel.trySend(Unit)
+        }
+
         fun clearShieldCooldown() {
             val service = activeServiceInstance ?: return
             synchronized(service.shieldLock) {
                 service.lastShieldPackage = null
+            }
+            if (service::websiteEngine.isInitialized) {
+                service.websiteEngine.clearShieldCooldown()
             }
         }
 
@@ -318,18 +631,7 @@ class MonoliteBlockerService : AccessibilityService() {
 
         fun launchWebsiteShieldFromAccessibility(domain: String): Boolean {
             val service = activeServiceInstance ?: return false
-            val intent = Intent(service, BlockShieldActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_NO_ANIMATION
-                )
-                putExtra(BlockShieldActivity.EXTRA_BLOCKED_APP_NAME, domain)
-                putExtra(BlockShieldActivity.EXTRA_BLOCKED_PACKAGE, domain)
-                putExtra(BlockShieldActivity.EXTRA_IS_WEBSITE, true)
-            }
-            return runCatching { service.startActivity(intent) }.isSuccess
+            return service.launchWebsiteShieldInternal(domain)
         }
 
         fun isForegroundAppBrowser(): Boolean {
@@ -374,44 +676,7 @@ class MonoliteBlockerService : AccessibilityService() {
             return results
         }
 
-        internal val DEFAULT_BROWSER_PACKAGES = setOf(
-            "com.android.chrome",
-            "com.chrome.beta",
-            "com.chrome.dev",
-            "com.chrome.canary",
-            "org.mozilla.firefox",
-            "org.mozilla.firefox_beta",
-            "org.mozilla.focus",
-            "org.mozilla.fenix",
-            "us.spotco.fennec_dos",
-            "io.github.forkmaintainers.iceraven",
-            "com.microsoft.emmx",
-            "com.microsoft.emmx.beta",
-            "com.microsoft.emmx.dev",
-            "com.microsoft.emmx.canary",
-            "com.brave.browser",
-            "com.brave.browser_beta",
-            "com.brave.browser_nightly",
-            "com.opera.browser",
-            "com.opera.mini.native",
-            "com.opera.gx",
-            "com.duckduckgo.mobile.android",
-            "com.sec.android.app.sbrowser",
-            "com.sec.android.app.sbrowser.beta",
-            "com.vivaldi.browser",
-            "com.kiwibrowser.browser",
-            "org.bromite.bromite",
-            "org.cromite.cromite",
-            "org.torproject.torbrowser",
-            "org.chromium.webview_shell",
-            "mark.via.gp",
-            "acr.browser.barebones",
-            "com.yandex.browser",
-            "com.mi.globalbrowser",
-            "com.android.browser",
-            "com.heytap.browser",
-            "com.transsion.phoenix"
-        )
+        internal val DEFAULT_BROWSER_PACKAGES = BrowserUrlExtractor.SUPPORTED_PACKAGE_NAMES
 
         internal val DEFAULT_TRANSIENT_PACKAGES = setOf(
             "com.android.systemui",

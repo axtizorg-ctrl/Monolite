@@ -36,11 +36,12 @@ class TestMonoliteClock(
         wallMillis = cal.timeInMillis
     }
 
-    fun advanceSeconds(seconds: Long) {
-        val delta = seconds * 1000L
-        wallMillis += delta
-        elapsedMillis += delta
+    fun advanceMillis(millis: Long) {
+        wallMillis += millis
+        elapsedMillis += millis
     }
+
+    fun advanceSeconds(seconds: Long) = advanceMillis(seconds * 1000L)
 
     fun advanceMinutes(minutes: Long) = advanceSeconds(minutes * 60L)
 

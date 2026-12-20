@@ -79,6 +79,8 @@ class WhiteNoisePlayer(context: Context) {
     private var focusRequestObj: Any? = null
     private var noisyReceiverRegistered = false
 
+    private val trackLock = Any()
+
     @Volatile
     private var activeTrack: AudioTrack? = null
 
@@ -95,11 +97,12 @@ class WhiteNoisePlayer(context: Context) {
     }
 
     internal fun handleAudioFocusChange(focusChange: Int) {
+        var shouldStop = false
         synchronized(this) {
             when (focusChange) {
                 AudioManager.AUDIOFOCUS_LOSS -> {
                     pausedForTransientFocusLoss = false
-                    stop()
+                    shouldStop = true
                 }
                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                     if (_state.value.isPlaying) {
@@ -119,6 +122,9 @@ class WhiteNoisePlayer(context: Context) {
                     }
                 }
             }
+        }
+        if (shouldStop) {
+            stop()
         }
     }
 
@@ -165,27 +171,38 @@ class WhiteNoisePlayer(context: Context) {
         launchAudioLoop()
     }
 
-    @Synchronized
     fun stop() {
-        pausedForTransientFocusLoss = false
-        startedByFocusTimer = false
-        val job = playJob
-        playJob = null
-        runCatching {
-            activeTrack?.let { track ->
-                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                    track.pause()
-                    track.flush()
-                    track.stop()
-                }
+        val job: Job?
+        val focusReqToAbandon: Any?
+        synchronized(this) {
+            pausedForTransientFocusLoss = false
+            startedByFocusTimer = false
+            job = playJob
+            playJob = null
+            focusReqToAbandon = focusRequestObj
+            focusRequestObj = null
+            unregisterNoisyReceiverIfNeeded()
+            duckMultiplier = 1f
+            if (_state.value.isPlaying) {
+                _state.value = _state.value.copy(isPlaying = false)
             }
         }
+        pauseAndStopActiveTrack()
         job?.cancel()
-        unregisterNoisyReceiverIfNeeded()
-        abandonAudioFocusCompat()
-        duckMultiplier = 1f
-        if (_state.value.isPlaying) {
-            _state.value = _state.value.copy(isPlaying = false)
+        abandonAudioFocusCompat(focusReqToAbandon)
+    }
+
+    private fun pauseAndStopActiveTrack() {
+        synchronized(trackLock) {
+            runCatching {
+                activeTrack?.let { track ->
+                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.pause()
+                        track.flush()
+                        track.stop()
+                    }
+                }
+            }
         }
     }
 
@@ -197,8 +214,8 @@ class WhiteNoisePlayer(context: Context) {
         val jobToJoin: Job?
         synchronized(this) {
             jobToJoin = playJob
-            stop()
         }
+        stop()
         if (jobToJoin != null && !jobToJoin.isCompleted) {
             runCatching {
                 kotlinx.coroutines.runBlocking {
@@ -230,16 +247,29 @@ class WhiteNoisePlayer(context: Context) {
         _state.value = _state.value.copy(volume = clamped)
     }
 
-    @Synchronized
     fun setProfile(profile: WhiteNoiseProfile) {
-        if (activeProfile == profile) return
-        activeProfile = profile
-        prefs.edit().putString(KEY_PROFILE, profile.name).apply()
-        val wasPlaying = _state.value.isPlaying
-        _state.value = _state.value.copy(profile = profile)
+        val wasPlaying: Boolean
+        val oldJob: Job?
+        synchronized(this) {
+            if (activeProfile == profile) return
+            activeProfile = profile
+            prefs.edit().putString(KEY_PROFILE, profile.name).apply()
+            pausedForTransientFocusLoss = false
+            wasPlaying = _state.value.isPlaying
+            oldJob = playJob
+            if (wasPlaying) {
+                playJob = null
+            }
+            _state.value = _state.value.copy(profile = profile)
+        }
         if (wasPlaying) {
-            playJob?.cancel()
-            launchAudioLoop()
+            pauseAndStopActiveTrack()
+            oldJob?.cancel()
+            synchronized(this) {
+                if (_state.value.isPlaying) {
+                    launchAudioLoop()
+                }
+            }
         }
     }
 
@@ -280,12 +310,12 @@ class WhiteNoisePlayer(context: Context) {
         }.getOrDefault(false)
     }
 
-    private fun abandonAudioFocusCompat() {
+    private fun abandonAudioFocusCompat(explicitRequest: Any? = null) {
         val am = audioManager ?: return
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                (focusRequestObj as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
-                focusRequestObj = null
+                val req = explicitRequest ?: focusRequestObj.also { focusRequestObj = null }
+                (req as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
             } else {
                 @Suppress("DEPRECATION")
                 am.abandonAudioFocus(audioFocusListener)
@@ -323,11 +353,14 @@ class WhiteNoisePlayer(context: Context) {
                 AudioFormat.ENCODING_PCM_16BIT
             )
             if (minBufBytes <= 0) {
+                val reqToAbandon: Any?
                 synchronized(this@WhiteNoisePlayer) {
                     unregisterNoisyReceiverIfNeeded()
-                    abandonAudioFocusCompat()
+                    reqToAbandon = focusRequestObj
+                    focusRequestObj = null
                     _state.value = _state.value.copy(isPlaying = false)
                 }
+                abandonAudioFocusCompat(reqToAbandon)
                 return@launch
             }
             val bufferBytes = minBufBytes.coerceAtLeast(16384) * 2
@@ -354,14 +387,19 @@ class WhiteNoisePlayer(context: Context) {
 
             if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
                 runCatching { track?.release() }
+                val reqToAbandon: Any?
                 synchronized(this@WhiteNoisePlayer) {
                     unregisterNoisyReceiverIfNeeded()
-                    abandonAudioFocusCompat()
+                    reqToAbandon = focusRequestObj
+                    focusRequestObj = null
                     _state.value = _state.value.copy(isPlaying = false)
                 }
+                abandonAudioFocusCompat(reqToAbandon)
                 return@launch
             }
-            activeTrack = track
+            synchronized(trackLock) {
+                activeTrack = track
+            }
 
             var exitedDueToFailure = false
             try {
@@ -397,24 +435,31 @@ class WhiteNoisePlayer(context: Context) {
             } catch (_: Throwable) {
                 exitedDueToFailure = true
             } finally {
-                if (activeTrack === track) {
-                    activeTrack = null
-                }
-                runCatching {
-                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                        track.pause()
-                        track.flush()
-                        track.stop()
+                synchronized(trackLock) {
+                    if (activeTrack === track) {
+                        activeTrack = null
                     }
+                    runCatching {
+                        if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                            track.pause()
+                            track.flush()
+                            track.stop()
+                        }
+                    }
+                    runCatching { track.release() }
                 }
-                runCatching { track.release() }
                 if (exitedDueToFailure) {
+                    var reqToAbandon: Any? = null
                     synchronized(this@WhiteNoisePlayer) {
                         if (!pausedForTransientFocusLoss) {
                             unregisterNoisyReceiverIfNeeded()
-                            abandonAudioFocusCompat()
+                            reqToAbandon = focusRequestObj
+                            focusRequestObj = null
                         }
                         _state.value = _state.value.copy(isPlaying = false)
+                    }
+                    if (reqToAbandon != null) {
+                        abandonAudioFocusCompat(reqToAbandon)
                     }
                 }
             }

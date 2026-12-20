@@ -35,6 +35,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
@@ -81,6 +83,9 @@ object PomodoroAlertNotifier {
     private val chimeExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "monolite-timer-alarm").apply { isDaemon = true }
     }
+    private val timeoutScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "monolite-alarm-timeout").apply { isDaemon = true }
+    }
     private val alarmGeneration = AtomicInteger(0)
     private val activeTrackRef = AtomicReference<AudioTrack?>(null)
     private val activePlayerRef = AtomicReference<MediaPlayer?>(null)
@@ -115,10 +120,19 @@ object PomodoroAlertNotifier {
         val mode = runCatching { AlarmSoundMode.valueOf(rawMode ?: "") }
             .getOrDefault(AlarmSoundMode.PHONE_ALARM)
         val customUri = prefs.getString(KEY_CUSTOM_URI, null)?.takeIf { it.isNotBlank() }
-        val customTitle = prefs.getString(KEY_CUSTOM_TITLE, null)?.takeIf { it.isNotBlank() }
-            ?: defaultTitleForMode(mode)
+        val resolvedMode = if (mode == AlarmSoundMode.CUSTOM_URI && customUri == null) {
+            AlarmSoundMode.PHONE_ALARM
+        } else {
+            mode
+        }
+        val customTitle = if (resolvedMode == AlarmSoundMode.CUSTOM_URI) {
+            prefs.getString(KEY_CUSTOM_TITLE, null)?.takeIf { it.isNotBlank() }
+                ?: defaultTitleForMode(resolvedMode)
+        } else {
+            defaultTitleForMode(resolvedMode)
+        }
         _soundPreference.value = AlarmSoundPreference(
-            mode = if (mode == AlarmSoundMode.CUSTOM_URI && customUri == null) AlarmSoundMode.PHONE_ALARM else mode,
+            mode = resolvedMode,
             customUri = customUri,
             customTitle = customTitle
         )
@@ -137,19 +151,20 @@ object PomodoroAlertNotifier {
         val appContext = context.applicationContext
         ensurePrefsLoaded(appContext)
         val current = _soundPreference.value
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedCustomTitle = prefs.getString(KEY_CUSTOM_TITLE, null)?.takeIf { it.isNotBlank() }
+        val resolvedTitle = if (mode == AlarmSoundMode.CUSTOM_URI && current.customUri != null) {
+            savedCustomTitle ?: current.customTitle
+        } else {
+            defaultTitleForMode(mode)
+        }
         val updated = AlarmSoundPreference(
             mode = mode,
-            customUri = if (mode == AlarmSoundMode.CUSTOM_URI) current.customUri else current.customUri,
-            customTitle = if (mode == AlarmSoundMode.CUSTOM_URI && current.customUri != null) {
-                current.customTitle
-            } else {
-                defaultTitleForMode(mode)
-            }
+            customUri = current.customUri,
+            customTitle = resolvedTitle
         )
-        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
+        prefs.edit()
             .putString(KEY_SOUND_MODE, updated.mode.name)
-            .putString(KEY_CUSTOM_TITLE, updated.customTitle)
             .apply()
         _soundPreference.value = updated
     }
@@ -245,7 +260,6 @@ object PomodoroAlertNotifier {
             setSound(null, null)
             enableVibration(false)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            setBypassDnd(true)
         }
         nm.createNotificationChannel(channel)
     }
@@ -356,15 +370,28 @@ object PomodoroAlertNotifier {
 
         // Bring up lock-screen alarm directly if locked/screen-off or already foregrounded;
         // Android also triggers fullScreenPendingIntent automatically via NotificationManager.
+        val hasNotifPerm = hasNotificationPermission(appContext)
         val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val keyguardManager = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         val isInteractive = powerManager?.isInteractive ?: true
         val isLocked = keyguardManager?.isKeyguardLocked ?: false
-        if (!isInteractive || isLocked || !hasNotificationPermission(appContext)) {
-            runCatching { appContext.startActivity(alarmActivityIntent) }
+        var launchedActivity = false
+        if (!isInteractive || isLocked || !hasNotifPerm) {
+            launchedActivity = runCatching {
+                appContext.startActivity(alarmActivityIntent)
+            }.isSuccess
         }
 
-        if (!hasNotificationPermission(appContext)) return
+        if (!hasNotifPerm) {
+            if (!launchedActivity) {
+                // No notification permission and activity launch failed — avoid leaving ringing state stuck with no UI.
+                alarmGeneration.incrementAndGet()
+                _isAlarmRinging.value = false
+                _activeAlarmPayload.value = null
+                stopAlarmAudioAndVibrator(appContext)
+            }
+            return
+        }
 
         val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_monolite)
@@ -384,8 +411,22 @@ object PomodoroAlertNotifier {
             .addAction(0, "Open Focus", contentPendingIntent)
             .build()
 
-        runCatching {
-            NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID, notification)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            try {
+                NotificationManagerCompat.from(appContext).notify(NOTIFICATION_ID, notification)
+            } catch (_: SecurityException) {
+                if (!launchedActivity) {
+                    alarmGeneration.incrementAndGet()
+                    _isAlarmRinging.value = false
+                    _activeAlarmPayload.value = null
+                    stopAlarmAudioAndVibrator(appContext)
+                }
+            }
         }
     }
 
@@ -411,13 +452,14 @@ object PomodoroAlertNotifier {
             stopAlarmPreview(appContext)
             return
         }
-        // Always silence ambient brown/white noise before ringing preview.
-        WhiteNoisePlayer.getInstance(appContext).stopBlocking()
         _isPreviewPlaying.value = true
         val pref = _soundPreference.value
         val myGen = alarmGeneration.incrementAndGet()
         chimeExecutor.execute {
             try {
+                if (alarmGeneration.get() != myGen) return@execute
+                // Always silence ambient brown/white noise off the main thread before ringing preview.
+                WhiteNoisePlayer.getInstance(appContext).stopBlocking()
                 if (alarmGeneration.get() != myGen) return@execute
                 requestAlarmAudioFocus(appContext)
                 val maxPreviewMs = 6_000L
@@ -447,23 +489,25 @@ object PomodoroAlertNotifier {
     }
 
     private fun stopAlarmAudioAndVibrator(appContext: Context) {
-        runCatching {
-            activePlayerRef.getAndSet(null)?.let { player ->
-                runCatching { if (player.isPlaying) player.stop() }
-                runCatching { player.release() }
-            }
+        val playerToStop: MediaPlayer?
+        val trackToStop: AudioTrack?
+        synchronized(trackLock) {
+            playerToStop = activePlayerRef.getAndSet(null)
+            trackToStop = activeTrackRef.getAndSet(null)
         }
-        runCatching {
-            activeTrackRef.getAndSet(null)?.let { track ->
-                runCatching {
-                    if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                        track.pause()
-                        track.flush()
-                        track.stop()
-                    }
+        playerToStop?.let { player ->
+            runCatching { if (player.isPlaying) player.stop() }
+            runCatching { player.release() }
+        }
+        trackToStop?.let { track ->
+            runCatching {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                    track.flush()
+                    track.stop()
                 }
-                runCatching { track.release() }
             }
+            runCatching { track.release() }
         }
         cancelVibration(appContext)
         abandonAlarmAudioFocus(appContext)
@@ -482,12 +526,34 @@ object PomodoroAlertNotifier {
             NotificationManager.INTERRUPTION_FILTER_ALL
         }
 
-        if (shouldVibrate(ringerMode, interruptionFilter)) {
+        val vibrate = shouldVibrate(ringerMode, interruptionFilter)
+        val playSound = shouldPlaySound(ringerMode, interruptionFilter)
+        if (vibrate) {
             triggerAlarmVibrationLoop(context)
         }
-        if (shouldPlaySound(ringerMode, interruptionFilter)) {
+        if (playSound) {
             playAlarmLoopSerialized(context, onAudioFinished)
         } else {
+            if (vibrate) {
+                val myGen = alarmGeneration.incrementAndGet()
+                val appContext = context.applicationContext
+                runCatching {
+                    timeoutScheduler.schedule(
+                        {
+                            if (alarmGeneration.get() == myGen) {
+                                _isAlarmRinging.value = false
+                                _activeAlarmPayload.value = null
+                                cancelVibration(appContext)
+                                runCatching {
+                                    NotificationManagerCompat.from(appContext).cancel(NOTIFICATION_ID)
+                                }
+                            }
+                        },
+                        MAX_ALARM_DURATION_MS,
+                        TimeUnit.MILLISECONDS
+                    )
+                }
+            }
             onAudioFinished?.invoke()
         }
     }
@@ -527,6 +593,8 @@ object PomodoroAlertNotifier {
     private fun playAlarmLoopSerialized(context: Context, onAudioStartedOrDone: (() -> Unit)?) {
         val myGen = alarmGeneration.incrementAndGet()
         val pref = _soundPreference.value
+        val appContext = context.applicationContext
+        val startElapsed = SystemMonoliteClock.elapsedRealtimeMillis()
         chimeExecutor.execute {
             var notifiedCallback = false
             fun signalOnce() {
@@ -540,12 +608,12 @@ object PomodoroAlertNotifier {
                     signalOnce()
                     return@execute
                 }
-                requestAlarmAudioFocus(context)
+                requestAlarmAudioFocus(appContext)
 
                 val usedSystemRingtone = if (pref.mode != AlarmSoundMode.BUILTIN_CHIME) {
-                    val uri = resolveAlarmUri(context, pref)
+                    val uri = resolveAlarmUri(appContext, pref)
                     playMediaPlayerLoop(
-                        context = context,
+                        context = appContext,
                         uri = uri,
                         expectedGen = myGen,
                         maxDurationMs = MAX_ALARM_DURATION_MS,
@@ -565,8 +633,32 @@ object PomodoroAlertNotifier {
             } finally {
                 signalOnce()
                 if (alarmGeneration.get() == myGen) {
-                    cancelVibration(context)
-                    abandonAlarmAudioFocus(context)
+                    abandonAlarmAudioFocus(appContext)
+                    val elapsed = SystemMonoliteClock.elapsedRealtimeMillis() - startElapsed
+                    if (elapsed >= MAX_ALARM_DURATION_MS) {
+                        _isAlarmRinging.value = false
+                        _activeAlarmPayload.value = null
+                        cancelVibration(appContext)
+                        runCatching { NotificationManagerCompat.from(appContext).cancel(NOTIFICATION_ID) }
+                    } else {
+                        val remainingMs = (MAX_ALARM_DURATION_MS - elapsed).coerceAtLeast(1_000L)
+                        runCatching {
+                            timeoutScheduler.schedule(
+                                {
+                                    if (alarmGeneration.get() == myGen) {
+                                        _isAlarmRinging.value = false
+                                        _activeAlarmPayload.value = null
+                                        cancelVibration(appContext)
+                                        runCatching {
+                                            NotificationManagerCompat.from(appContext).cancel(NOTIFICATION_ID)
+                                        }
+                                    }
+                                },
+                                remainingMs,
+                                TimeUnit.MILLISECONDS
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -580,45 +672,74 @@ object PomodoroAlertNotifier {
         onStarted: () -> Unit
     ): Boolean {
         if (uri == null) return false
+        var createdPlayer: MediaPlayer? = null
         return runCatching {
             val player = MediaPlayer()
-            var isPrepared = false
+            createdPlayer = player
+            val errorFlag = AtomicBoolean(false)
+            player.setOnErrorListener { _, _, _ ->
+                errorFlag.set(true)
+                true
+            }
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            player.setDataSource(context, uri)
+            player.isLooping = true
+            // Prepare outside trackLock so acceptAndStopAlarm() never blocks behind slow I/O.
+            player.prepare()
+
+            var started = false
+            val strayPlayer: MediaPlayer?
             synchronized(trackLock) {
-                activePlayerRef.getAndSet(null)?.let { stray ->
-                    runCatching { if (stray.isPlaying) stray.stop() }
-                    runCatching { stray.release() }
-                }
-                player.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                )
-                player.setDataSource(context, uri)
-                player.isLooping = true
-                player.prepare()
-                isPrepared = true
-                if (alarmGeneration.get() == expectedGen) {
-                    activePlayerRef.set(player)
+                if (alarmGeneration.get() == expectedGen && !errorFlag.get()) {
+                    strayPlayer = activePlayerRef.getAndSet(player)
                     player.start()
+                    started = true
+                } else {
+                    strayPlayer = null
                 }
             }
-            if (!isPrepared) {
+            strayPlayer?.let { stray ->
+                runCatching { if (stray.isPlaying) stray.stop() }
+                runCatching { stray.release() }
+            }
+            if (!started) {
                 runCatching { player.release() }
                 return false
             }
+
             onStarted()
             val deadline = SystemMonoliteClock.elapsedRealtimeMillis() + maxDurationMs
             while (alarmGeneration.get() == expectedGen &&
+                !errorFlag.get() &&
                 SystemMonoliteClock.elapsedRealtimeMillis() < deadline
             ) {
                 Thread.sleep(100L)
             }
-            activePlayerRef.compareAndSet(player, null)
-            runCatching { if (player.isPlaying) player.stop() }
-            runCatching { player.release() }
-            true
-        }.getOrElse { false }
+            val shouldRelease = synchronized(trackLock) {
+                activePlayerRef.compareAndSet(player, null)
+            }
+            if (shouldRelease) {
+                runCatching { if (player.isPlaying) player.stop() }
+                runCatching { player.release() }
+            }
+            !errorFlag.get()
+        }.getOrElse {
+            createdPlayer?.let { player ->
+                val owns = synchronized(trackLock) {
+                    activePlayerRef.compareAndSet(player, null)
+                }
+                if (owns || activePlayerRef.get() !== player) {
+                    runCatching { if (player.isPlaying) player.stop() }
+                    runCatching { player.release() }
+                }
+            }
+            false
+        }
     }
 
     private fun playMonoliteBellAlarmLoop(
@@ -626,7 +747,9 @@ object PomodoroAlertNotifier {
         maxDurationMs: Long,
         onStarted: () -> Unit
     ) {
-        runCatching {
+        var track: AudioTrack? = null
+        var started = false
+        try {
             val sampleRate = 22050
             val chimeDurationMs = 1200
             val totalSamples = (sampleRate * chimeDurationMs) / 1000
@@ -654,56 +777,93 @@ object PomodoroAlertNotifier {
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(pcm.size * 2)
 
-            onStarted()
+            val builtTrack = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuffer)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            track = builtTrack
+
+            if (builtTrack.state != AudioTrack.STATE_INITIALIZED) {
+                runCatching { builtTrack.release() }
+                track = null
+                return
+            }
+
+            val strayTrack: AudioTrack?
+            synchronized(trackLock) {
+                if (alarmGeneration.get() != expectedGen) {
+                    strayTrack = null
+                    runCatching { builtTrack.release() }
+                    track = null
+                    return
+                }
+                strayTrack = activeTrackRef.getAndSet(builtTrack)
+            }
+            strayTrack?.let { stray ->
+                runCatching { stray.stop() }
+                runCatching { stray.release() }
+            }
+
+            builtTrack.write(pcm, 0, pcm.size)
             val overallDeadline = SystemMonoliteClock.elapsedRealtimeMillis() + maxDurationMs
             while (alarmGeneration.get() == expectedGen &&
                 SystemMonoliteClock.elapsedRealtimeMillis() < overallDeadline
             ) {
-                synchronized(trackLock) {
-                    activeTrackRef.getAndSet(null)?.let { stray ->
-                        runCatching { stray.stop() }
-                        runCatching { stray.release() }
-                    }
-
-                    val track = AudioTrack.Builder()
-                        .setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_ALARM)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                                .build()
-                        )
-                        .setAudioFormat(
-                            AudioFormat.Builder()
-                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                .setSampleRate(sampleRate)
-                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                                .build()
-                        )
-                        .setBufferSizeInBytes(minBuffer)
-                        .setTransferMode(AudioTrack.MODE_STATIC)
-                        .build()
-
-                    activeTrackRef.set(track)
-                    try {
-                        if (alarmGeneration.get() == expectedGen && track.state == AudioTrack.STATE_INITIALIZED) {
-                            track.write(pcm, 0, pcm.size)
-                            track.play()
-                            val burstDeadline = SystemMonoliteClock.elapsedRealtimeMillis() + chimeDurationMs + 500L
-                            while (alarmGeneration.get() == expectedGen &&
-                                SystemMonoliteClock.elapsedRealtimeMillis() < burstDeadline
-                            ) {
-                                Thread.sleep(50L)
+                val played = synchronized(trackLock) {
+                    if (alarmGeneration.get() == expectedGen && activeTrackRef.get() === builtTrack) {
+                        runCatching {
+                            if (started) {
+                                builtTrack.stop()
+                                builtTrack.reloadStaticData()
                             }
-                        }
-                    } finally {
-                        activeTrackRef.compareAndSet(track, null)
-                        runCatching { track.stop() }
-                        runCatching { track.release() }
+                            builtTrack.play()
+                            true
+                        }.getOrDefault(false)
+                    } else {
+                        false
                     }
                 }
+                if (!played) break
+                if (!started) {
+                    started = true
+                    onStarted()
+                }
+                val burstDeadline = SystemMonoliteClock.elapsedRealtimeMillis() + chimeDurationMs + 500L
+                while (alarmGeneration.get() == expectedGen &&
+                    SystemMonoliteClock.elapsedRealtimeMillis() < burstDeadline
+                ) {
+                    Thread.sleep(50L)
+                }
+            }
+        } catch (_: Throwable) {
+            // Best-effort alarm fallback; finally block releases resources and signals caller.
+        } finally {
+            track?.let { t ->
+                val shouldRelease = synchronized(trackLock) {
+                    activeTrackRef.compareAndSet(t, null)
+                }
+                if (shouldRelease) {
+                    runCatching { t.stop() }
+                    runCatching { t.release() }
+                }
+            }
+            if (!started) {
+                onStarted()
             }
         }
-        onStarted()
     }
 
     private fun requestAlarmAudioFocus(context: Context) {
@@ -718,8 +878,10 @@ object PomodoroAlertNotifier {
                             .build()
                     )
                     .build()
-                am.requestAudioFocus(req)
-                alarmFocusReqRef.set(req)
+                val granted = am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                if (granted) {
+                    alarmFocusReqRef.set(req)
+                }
             } else {
                 @Suppress("DEPRECATION")
                 am.requestAudioFocus(null, AudioManager.STREAM_ALARM, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)

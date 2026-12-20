@@ -430,7 +430,7 @@ class AdaptiveUiCompatibilityTest {
 
     @Test
     @Config(qualifiers = "w360dp-h640dp-xhdpi")
-    fun focusScreen_websitesBlockerTab_rendersVpnCardAndLimitationsNotice() {
+    fun focusScreen_websitesBlockerTab_rendersShieldCardAndLimitationsNotice() {
         val state = sampleUiState()
         composeRule.setContent {
             MonoliteTheme {
@@ -458,7 +458,7 @@ class AdaptiveUiCompatibilityTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("blocker_mode_websites").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("website_vpn_toggle_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("website_shield_status_card").assertIsDisplayed()
         composeRule.onAllNodes(hasScrollToNodeAction())
             .onFirst()
             .performScrollToNode(hasTestTag("website_blocker_limitations_card"))

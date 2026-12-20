@@ -7,8 +7,6 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -81,20 +79,6 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/blocker_accessibility_config" />
-        </service>
-
-        <service
-            android:name=".blocker.MonoliteDnsVpnService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse"
-            android:label="Monolite Website Shield"
-            android:permission="android.permission.BIND_VPN_SERVICE">
-            <intent-filter>
-                <action android:name="android.net.VpnService" />
-            </intent-filter>
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Local on-device DNS firewall for blocking user-selected distracting domains during focus sessions and time-bank limits." />
         </service>
 
         <receiver

@@ -434,9 +434,7 @@ fun MonoliteApp(
                             },
                             onRemoveBlockedDomain = { domain ->
                                 viewModel.removeBlockedDomain(domain)
-                            },
-                            onVpnConsentResult = { granted -> viewModel.onVpnConsentResult(granted) },
-                            onStopWebsiteVpn = { viewModel.stopWebsiteVpn() }
+                            }
                         )
                     }
 

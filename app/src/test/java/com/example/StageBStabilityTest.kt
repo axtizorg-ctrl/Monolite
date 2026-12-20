@@ -3,9 +3,6 @@ package com.example
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.example.blocker.DnsPacketCodec
-import com.example.blocker.MonoliteDnsVpnService
-import com.example.blocker.ParsedTcpPacket
 import com.example.data.HabitScheduleType
 import com.example.data.HabitType
 import com.example.data.MonoliteDatabase
@@ -26,8 +23,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import java.net.InetAddress
-import java.nio.ByteBuffer
 import java.util.Calendar
 import java.util.UUID
 
@@ -227,145 +222,5 @@ class StageBStabilityTest {
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
         assertEquals(0, streak.currentStreak)
         assertTrue("Expected bounded streak scan < 500ms, took ${elapsedMs}ms", elapsedMs < 500L)
-    }
-
-    // --- #21 & VPN website connectivity fixes ---
-
-    @Test
-    fun fix21_and_vpnConnectivity_tcpAndTruncatedDnsPacketHandling() {
-        val srcIp = InetAddress.getByName("10.111.222.1").address
-        val dstIp = InetAddress.getByName("10.111.222.2").address
-
-        // 1. Oversized UDP DNS response -> buildTruncatedDnsPayload sets TC=1 (0x0200) & RCODE=0
-        val udpQuery = DnsPacketCodec.buildTestIpv4DnsQueryPacket("example.com")
-        val parsedUdp = DnsPacketCodec.parseIpUdpDnsPacket(udpQuery)!!
-        val tcPayload = DnsPacketCodec.buildTruncatedDnsPayload(parsedUdp)
-        val tcFlags = DnsPacketCodec.readUInt16(tcPayload, 2)
-        assertTrue((tcFlags and 0x8000) != 0) // QR=1
-        assertTrue((tcFlags and 0x0200) != 0) // TC=1
-        assertEquals(0, DnsPacketCodec.readDnsRcode(tcPayload))
-
-        // 2. Non-53 TCP SYN probe (Android Opportunistic DoT port 853) -> immediate RST|ACK
-        val dotSynRaw = DnsPacketCodec.buildIpv4TcpPacket(
-            srcAddr = srcIp,
-            dstAddr = dstIp,
-            srcPort = 44001,
-            dstPort = 853,
-            seqNumber = 1000L,
-            ackNumber = 0L,
-            flags = DnsPacketCodec.TCP_FLAG_SYN
-        )
-        val parsedDotSyn = DnsPacketCodec.parseIpTcpPacket(dotSynRaw, dnsPortOnly = false)
-        assertNotNull(parsedDotSyn)
-        val sessions = mutableMapOf<MonoliteDnsVpnService.TcpFlowKey, MonoliteDnsVpnService.TcpDnsSession>()
-        val dotOutcome = MonoliteDnsVpnService.processTcpPacketState(parsedDotSyn!!, sessions, nowElapsedMs = 100L)
-        assertEquals(1, dotOutcome.immediatePackets.size)
-        val dotReply = DnsPacketCodec.parseIpTcpPacket(dotOutcome.immediatePackets.first(), dnsPortOnly = false)!!
-        assertTrue(dotReply.isRst)
-        assertTrue(dotReply.isAck)
-        assertTrue(sessions.isEmpty())
-
-        // 3. Port 53 SYN + Retransmitted SYN keeps original server seq & ACK numbers (#21)
-        val syn53Raw = DnsPacketCodec.buildIpv4TcpPacket(
-            srcAddr = dstIp,
-            dstAddr = srcIp,
-            srcPort = 53,
-            dstPort = 53,
-            seqNumber = 5000L,
-            ackNumber = 0L,
-            flags = DnsPacketCodec.TCP_FLAG_SYN
-        ).let {
-            DnsPacketCodec.buildIpv4TcpPacket(
-                srcAddr = srcIp,
-                dstAddr = dstIp,
-                srcPort = 45000,
-                dstPort = 53,
-                seqNumber = 5000L,
-                ackNumber = 0L,
-                flags = DnsPacketCodec.TCP_FLAG_SYN
-            )
-        }
-        val parsedSyn53 = DnsPacketCodec.parseIpTcpPacket(syn53Raw, dnsPortOnly = true)!!
-        val synOutcome1 = MonoliteDnsVpnService.processTcpPacketState(parsedSyn53, sessions, nowElapsedMs = 200L)
-        val synAck1 = DnsPacketCodec.parseIpTcpPacket(synOutcome1.immediatePackets.single())!!
-        val synOutcome2 = MonoliteDnsVpnService.processTcpPacketState(parsedSyn53, sessions, nowElapsedMs = 250L)
-        val synAck2 = DnsPacketCodec.parseIpTcpPacket(synOutcome2.immediatePackets.single())!!
-        assertEquals(synAck1.seqNumber, synAck2.seqNumber)
-        assertEquals(synAck1.ackNumber, synAck2.ackNumber)
-
-        // 4. Invalid TCP DNS declared length (< 12 bytes) -> RST|ACK and session removed (#21)
-        val badFramedPayload = byteArrayOf(0x00, 0x04, 0x01, 0x02, 0x03, 0x04)
-        val badDataPkt = DnsPacketCodec.buildIpv4TcpPacket(
-            srcAddr = srcIp,
-            dstAddr = dstIp,
-            srcPort = 45000,
-            dstPort = 53,
-            seqNumber = 5001L,
-            ackNumber = synAck1.seqNumber + 1L,
-            flags = DnsPacketCodec.TCP_FLAG_PSH or DnsPacketCodec.TCP_FLAG_ACK,
-            payload = badFramedPayload
-        )
-        val parsedBadData = DnsPacketCodec.parseIpTcpPacket(badDataPkt, dnsPortOnly = true)!!
-        val badOutcome = MonoliteDnsVpnService.processTcpPacketState(parsedBadData, sessions, nowElapsedMs = 300L)
-        val badReply = DnsPacketCodec.parseIpTcpPacket(badOutcome.immediatePackets.single())!!
-        assertTrue(badReply.isRst)
-        assertTrue(sessions.isEmpty())
-
-        // 5. Valid TCP DNS flow -> completed query + graceful FIN|ACK teardown when closing = true (no ECONNRESET)
-        val synGood = DnsPacketCodec.parseIpTcpPacket(
-            DnsPacketCodec.buildIpv4TcpPacket(
-                srcAddr = srcIp,
-                dstAddr = dstIp,
-                srcPort = 45001,
-                dstPort = 53,
-                seqNumber = 9000L,
-                ackNumber = 0L,
-                flags = DnsPacketCodec.TCP_FLAG_SYN
-            )
-        )!!
-        val goodSynOutcome = MonoliteDnsVpnService.processTcpPacketState(synGood, sessions, nowElapsedMs = 400L)
-        val goodSynAck = DnsPacketCodec.parseIpTcpPacket(goodSynOutcome.immediatePackets.single())!!
-
-        val dnsRaw = parsedUdp.dnsPayload
-        val framedQuery = ByteBuffer.allocate(2 + dnsRaw.size)
-            .putShort(dnsRaw.size.toShort())
-            .put(dnsRaw)
-            .array()
-        val dataGood = DnsPacketCodec.parseIpTcpPacket(
-            DnsPacketCodec.buildIpv4TcpPacket(
-                srcAddr = srcIp,
-                dstAddr = dstIp,
-                srcPort = 45001,
-                dstPort = 53,
-                seqNumber = 9001L,
-                ackNumber = goodSynAck.seqNumber + 1L,
-                flags = DnsPacketCodec.TCP_FLAG_PSH or DnsPacketCodec.TCP_FLAG_ACK,
-                payload = framedQuery
-            )
-        )!!
-        val dataOutcome = MonoliteDnsVpnService.processTcpPacketState(dataGood, sessions, nowElapsedMs = 410L)
-        assertNotNull(dataOutcome.dnsQueryPayload)
-        val activeSession = dataOutcome.session!!
-        assertTrue(activeSession.completed)
-
-        // Simulate service having sent PSH|ACK|FIN response and marking closing = true
-        activeSession.closing = true
-        activeSession.serverSeq = (activeSession.serverSeq + 45L) and 0xFFFFFFFFL
-        val clientFin = DnsPacketCodec.parseIpTcpPacket(
-            DnsPacketCodec.buildIpv4TcpPacket(
-                srcAddr = srcIp,
-                dstAddr = dstIp,
-                srcPort = 45001,
-                dstPort = 53,
-                seqNumber = dataOutcome.session.clientNextSeq,
-                ackNumber = activeSession.serverSeq,
-                flags = DnsPacketCodec.TCP_FLAG_FIN or DnsPacketCodec.TCP_FLAG_ACK
-            )
-        )!!
-        val finOutcome = MonoliteDnsVpnService.processTcpPacketState(clientFin, sessions, nowElapsedMs = 420L)
-        val finReply = DnsPacketCodec.parseIpTcpPacket(finOutcome.immediatePackets.single())!!
-        assertTrue(finReply.isAck)
-        assertFalse(finReply.isRst)
-        assertTrue(sessions.isEmpty())
     }
 }

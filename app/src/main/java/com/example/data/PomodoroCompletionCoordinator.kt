@@ -45,6 +45,9 @@ object PomodoroCompletionCoordinator {
                         allowanceStore.setFocusSessionActive(false)
                     }
                 }
+                if (live.isRunning && live.remainingSeconds > 0L) {
+                    PomodoroAlarmScheduler.schedule(appContext, live.remainingSeconds)
+                }
                 return@withLock null
             }
 
@@ -212,7 +215,7 @@ class PomodoroCompletionReceiver : BroadcastReceiver() {
             val pm = appContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
             pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "Monolite:PomodoroAlarm")?.apply {
                 setReferenceCounted(false)
-                acquire(10_000L)
+                acquire(30_000L)
             }
         }.getOrNull()
 
@@ -222,6 +225,13 @@ class PomodoroCompletionReceiver : BroadcastReceiver() {
                     context = appContext,
                     awaitAlertAudio = true
                 )
+            } catch (err: Throwable) {
+                Log.e("PomodoroCompletionRcvr", "Completion failed; scheduling retry alarm", err)
+                val snap = runCatching { PomodoroTimerStore.getInstance(appContext).readSnapshot() }.getOrNull()
+                if (snap != null && (snap.hasExpiredJustNow || snap.uiState.isRunning)) {
+                    val delaySec = snap.uiState.remainingSeconds.coerceAtLeast(15L)
+                    PomodoroAlarmScheduler.schedule(appContext, delaySec)
+                }
             } finally {
                 runCatching {
                     if (wakeLock?.isHeld == true) wakeLock.release()

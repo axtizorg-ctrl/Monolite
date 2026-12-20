@@ -6,7 +6,6 @@ import android.content.Intent
 import android.media.AudioManager
 import android.media.ExifInterface
 import androidx.test.core.app.ApplicationProvider
-import com.example.blocker.MonoliteDnsVpnService
 import com.example.data.BootAndTimeSyncReceiver
 import com.example.data.MonoliteClock
 import com.example.data.PhotoStorage
@@ -28,56 +27,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class LowSeverityAuditFixesTest {
-
-    @Test
-    fun l3_evictStaleTcpSessions_prunesEvenBelow32AndEnforcesMaxCap() {
-        val sessions = ConcurrentHashMap<String, MonoliteDnsVpnService.TcpDnsSession>()
-        sessions["stale_1"] = MonoliteDnsVpnService.TcpDnsSession(
-            clientNextSeq = 1L,
-            serverSeq = 1L,
-            lastTouchedElapsedMs = 1_000L
-        )
-        sessions["fresh_1"] = MonoliteDnsVpnService.TcpDnsSession(
-            clientNextSeq = 1L,
-            serverSeq = 1L,
-            lastTouchedElapsedMs = 15_000L
-        )
-
-        val removedIdle = MonoliteDnsVpnService.evictStaleTcpSessionsFromMap(
-            sessions = sessions,
-            nowElapsedMs = 20_000L,
-            idleTimeoutMs = 10_000L,
-            maxSessions = 256
-        )
-        assertEquals(1, removedIdle)
-        assertFalse(sessions.containsKey("stale_1"))
-        assertTrue(sessions.containsKey("fresh_1"))
-
-        sessions.clear()
-        for (i in 1..5) {
-            sessions["s_$i"] = MonoliteDnsVpnService.TcpDnsSession(
-                clientNextSeq = 1L,
-                serverSeq = 1L,
-                lastTouchedElapsedMs = 10_000L + i * 100L
-            )
-        }
-        val removedExcess = MonoliteDnsVpnService.evictStaleTcpSessionsFromMap(
-            sessions = sessions,
-            nowElapsedMs = 11_000L,
-            idleTimeoutMs = 60_000L,
-            maxSessions = 3
-        )
-        assertEquals(2, removedExcess)
-        assertEquals(3, sessions.size)
-        assertFalse(sessions.containsKey("s_1"))
-        assertFalse(sessions.containsKey("s_2"))
-        assertTrue(sessions.containsKey("s_5"))
-    }
 
     @Test
     fun l5_whiteNoisePlayer_failsClosedWhenAudioFocusDenied() {

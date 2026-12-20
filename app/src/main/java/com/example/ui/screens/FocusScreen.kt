@@ -5,7 +5,6 @@ import android.app.Activity
 import android.content.Intent
 import android.media.RingtoneManager
 import android.net.Uri
-import android.net.VpnService
 import android.os.Build
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -75,7 +74,6 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.outlined.VpnLock
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -190,8 +188,6 @@ fun FocusScreen(
     onSetDomainEnabled: (BlockedDomainEntity, Boolean) -> Unit = { _, _ -> },
     onSetDomainIncludeSubdomains: (BlockedDomainEntity, Boolean) -> Unit = { _, _ -> },
     onRemoveBlockedDomain: (String) -> Unit = {},
-    onVpnConsentResult: (Boolean) -> Unit = {},
-    onStopWebsiteVpn: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -218,12 +214,6 @@ fun FocusScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasNotificationPermission = granted || PomodoroAlertNotifier.hasNotificationPermission(context)
-    }
-
-    val vpnPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        onVpnConsentResult(result.resultCode == Activity.RESULT_OK)
     }
 
     val ringtonePickerLauncher = rememberLauncherForActivityResult(
@@ -293,33 +283,6 @@ fun FocusScreen(
 
     val openBatterySettings = {
         OemCompatibilityHelper.openBatterySettingsSafely(context)
-    }
-
-    val openPrivateDnsSettings = {
-        val intent = Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { context.startActivity(intent) }.onFailure {
-            runCatching {
-                context.startActivity(
-                    Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
-            }
-        }
-        Unit
-    }
-
-    val toggleWebsiteVpn = {
-        if (focusState.vpnStatus.isRunning) {
-            onStopWebsiteVpn()
-        } else {
-            val consentIntent = VpnService.prepare(context)
-            if (consentIntent != null) {
-                vpnPermissionLauncher.launch(consentIntent)
-            } else {
-                onVpnConsentResult(true)
-            }
-        }
     }
 
     Box(
@@ -640,10 +603,8 @@ fun FocusScreen(
                         onOpenAccessibilitySettings = openAccessibilitySettings,
                         onOpenAppInfoSettings = openAppInfoSettings,
                         onOpenBatterySettings = openBatterySettings,
-                        onOpenPrivateDnsSettings = openPrivateDnsSettings,
                         onReloadApps = onReloadInstalledApps,
                         onToggleBlockedApp = onToggleBlockedApp,
-                        onToggleWebsiteVpn = toggleWebsiteVpn,
                         onTogglePredefinedDomain = onTogglePredefinedDomain,
                         onAddCustomDomain = onAddCustomDomain,
                         onSetDomainEnabled = onSetDomainEnabled,
@@ -1919,10 +1880,8 @@ private fun AppBlockerTabContent(
     onOpenAccessibilitySettings: () -> Unit,
     onOpenAppInfoSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
-    onOpenPrivateDnsSettings: () -> Unit,
     onReloadApps: () -> Unit,
     onToggleBlockedApp: (InstalledAppInfo, Boolean) -> Unit,
-    onToggleWebsiteVpn: () -> Unit,
     onTogglePredefinedDomain: (String, String, Boolean) -> Unit,
     onAddCustomDomain: (String, Boolean) -> Boolean,
     onSetDomainEnabled: (BlockedDomainEntity, Boolean) -> Unit,
@@ -2176,26 +2135,34 @@ private fun AppBlockerTabContent(
                 }
             }
         } else {
-            // WEBSITES BLOCKER TAB (Shared Screentime Bank + Local On-Device DNS VPN)
+            // WEBSITES BLOCKER TAB (Shared Screentime Bank + Event-Driven Accessibility Shield)
             item {
-                val vpnStatus = focusState.vpnStatus
-                val isBypassedByPrivateDns = vpnStatus.isRunning && vpnStatus.isPrivateDnsActive
-                val isA11yDisabled = !focusState.isAccessibilityEnabled
+                val webStatus = focusState.websiteBlockerStatus
+                val isA11yEnabled = focusState.isAccessibilityEnabled
+                val enabledRuleCount = focusState.blockedDomains.count { it.isEnabled }
+                val extractionState = webStatus.lastExtractionState
+                val isUnverifiedWarning = isA11yEnabled && (
+                    extractionState == com.example.blocker.UrlExtractionState.MISSING_OR_UNREADABLE ||
+                        extractionState == com.example.blocker.UrlExtractionState.UNSUPPORTED_BROWSER
+                    )
                 val statusHeadline = when {
-                    !vpnStatus.isRunning -> "Paused • Tap Enable to filter websites"
-                    isBypassedByPrivateDns -> "Bypassed • Private DNS overrides local filtering"
-                    isA11yDisabled -> "DNS Only • Enable Accessibility for timed tracking"
-                    else -> "Active • ${vpnStatus.blockedAttemptsToday} blocked today"
+                    !isA11yEnabled -> "Paused • Enable Accessibility to block websites"
+                    enabledRuleCount == 0 -> "Ready • Add or enable a website rule"
+                    extractionState == com.example.blocker.UrlExtractionState.UNSUPPORTED_BROWSER ->
+                        "Active • Last browser is unsupported"
+                    extractionState == com.example.blocker.UrlExtractionState.MISSING_OR_UNREADABLE ->
+                        "Active • URL bar unavailable in last browser"
+                    else -> "Active • ${webStatus.blockedCountToday} blocked today"
                 }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("website_vpn_toggle_card")
+                        .testTag("website_shield_status_card")
                         .clip(RoundedCornerShape(20.dp))
-                        .background(if (vpnStatus.isRunning) ObsidianElevated else ObsidianCard)
+                        .background(if (isA11yEnabled) ObsidianElevated else ObsidianCard)
                         .border(
                             width = 1.dp,
-                            color = if (vpnStatus.isRunning && !isBypassedByPrivateDns) {
+                            color = if (isA11yEnabled && !isUnverifiedWarning) {
                                 PureLumen.copy(alpha = 0.55f)
                             } else {
                                 ObsidianBorder
@@ -2219,20 +2186,20 @@ private fun AppBlockerTabContent(
                                 modifier = Modifier
                                     .size(38.dp)
                                     .clip(CircleShape)
-                                    .background(if (vpnStatus.isRunning && !isBypassedByPrivateDns) PureLumen else ObsidianElevated)
+                                    .background(if (isA11yEnabled && !isUnverifiedWarning) PureLumen else ObsidianElevated)
                                     .border(1.dp, ObsidianBorder, CircleShape),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Outlined.VpnLock,
-                                    contentDescription = "Local website blocker VPN",
-                                    tint = if (vpnStatus.isRunning && !isBypassedByPrivateDns) ObsidianVoid else PureLumen,
+                                    imageVector = Icons.Outlined.Language,
+                                    contentDescription = "Accessibility website shield",
+                                    tint = if (isA11yEnabled && !isUnverifiedWarning) ObsidianVoid else PureLumen,
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
                             Column {
                                 Text(
-                                    text = "LOCAL DNS WEBSITE SHIELD",
+                                    text = "ACCESSIBILITY WEBSITE SHIELD",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MutedAsh
                                 )
@@ -2244,41 +2211,60 @@ private fun AppBlockerTabContent(
                             }
                         }
 
-                        Box(
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("website_vpn_toggle_button")
-                                .clip(RoundedCornerShape(50))
-                                .background(if (vpnStatus.isRunning) ObsidianCard else PureLumen)
-                                .border(1.dp, PureLumen.copy(alpha = 0.45f), RoundedCornerShape(50))
-                                .clickable(enabled = !focusState.isStartingVpn, onClick = onToggleWebsiteVpn)
-                                .padding(horizontal = 14.dp, vertical = 10.dp)
-                        ) {
-                            Text(
-                                text = when {
-                                    focusState.isStartingVpn && !vpnStatus.isRunning -> "Starting…"
-                                    vpnStatus.isRunning -> "Pause VPN"
-                                    else -> "Enable VPN"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (vpnStatus.isRunning) PureLumen else ObsidianVoid
-                            )
+                        if (!isA11yEnabled) {
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("website_shield_action_button")
+                                    .clip(RoundedCornerShape(50))
+                                    .background(PureLumen)
+                                    .border(1.dp, PureLumen.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                    .clickable(onClick = onOpenAccessibilitySettings)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = "Enable",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = ObsidianVoid
+                                )
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("website_shield_action_button")
+                                    .clip(RoundedCornerShape(50))
+                                    .background(ObsidianCard)
+                                    .border(1.dp, PureLumen.copy(alpha = 0.35f), RoundedCornerShape(50))
+                                    .clickable(onClick = onOpenAccessibilitySettings)
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = "Settings",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = PureLumen
+                                )
+                            }
                         }
                     }
 
                     Text(
-                        text = if (isBypassedByPrivateDns) {
-                            "Local DNS filtering is currently bypassed by Android Private DNS. Turn Private DNS Off to restore website blocking."
+                        text = if (isA11yEnabled) {
+                            "Event-driven browser address bar detection — no VPN tunnel, no Private DNS conflicts, and zero browsing data leaves your device. Monitoring $enabledRuleCount active domain rule${if (enabledRuleCount == 1) "" else "s"}."
                         } else {
-                            "Runs 100% locally on-device to block distracting domains without sending browsing history to any remote server."
+                            "Monolite blocks distracting websites by reading only the address bar URL of supported browsers via Accessibility Service — no VPN required."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = SilverText
                     )
 
-                    if (vpnStatus.wasRevokedBySystem) {
+                    if (isUnverifiedWarning) {
                         Text(
-                            text = "VPN was paused because Android activated another VPN or revoked tunnel consent. Tap Enable VPN to restore protection.",
+                            text = if (extractionState == com.example.blocker.UrlExtractionState.UNSUPPORTED_BROWSER) {
+                                "The last browser used does not expose a supported address bar. Sites opened in it are treated as unverified — switch to a supported browser for enforcement."
+                            } else {
+                                "Monolite could not read the address bar URL in the last browser window (it may be hidden, scrolled, or private). Unreadable URLs are never assumed safe."
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = PureLumen
                         )
@@ -2304,18 +2290,18 @@ private fun AppBlockerTabContent(
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.WarningAmber,
-                                contentDescription = "Accessibility required for timed website tracking",
+                                contentDescription = "Accessibility required for website blocking",
                                 tint = PureLumen,
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = "ACCESSIBILITY REQUIRED FOR TIMED TRACKING",
+                                text = "ACCESSIBILITY REQUIRED",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = PureLumen
                             )
                         }
                         Text(
-                            text = "Without Accessibility Service, Monolite cannot detect when you stay inside a browser, display the Website Shield overlay, or count down timed website unlock passes accurately.",
+                            text = "Enable Monolite Focus Shield in Accessibility Settings to block selected websites, enforce your Focus lock, and count down timed website unlock passes accurately.",
                             style = MaterialTheme.typography.bodySmall,
                             color = SilverText
                         )
@@ -2326,49 +2312,6 @@ private fun AppBlockerTabContent(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("website_enable_accessibility_button")
-                        )
-                    }
-                }
-            }
-
-            if (focusState.vpnStatus.isPrivateDnsActive) {
-                item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("private_dns_warning_card")
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(ObsidianElevated)
-                            .border(1.dp, PureLumen.copy(alpha = 0.6f), RoundedCornerShape(18.dp))
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.WarningAmber,
-                                contentDescription = "Private DNS active warning",
-                                tint = PureLumen,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = "PRIVATE DNS (DoT) DETECTED",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = PureLumen
-                            )
-                        }
-                        Text(
-                            text = "Android Private DNS (${focusState.vpnStatus.privateDnsServerName ?: "Auto/Encrypted"}) encrypts DNS outside local VPN tunnels, so browsers can bypass domain blocking while Private DNS is active. Set Private DNS to Off in Network Settings for reliable enforcement.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = SilverText
-                        )
-                        MonolitePillButton(
-                            text = "Open Network & Private DNS Settings",
-                            filled = true,
-                            onClick = onOpenPrivateDnsSettings,
-                            modifier = Modifier.fillMaxWidth()
                         )
                     }
                 }
@@ -2595,17 +2538,17 @@ private fun AppBlockerTabContent(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "DNS BLOCKER TECHNICAL LIMITATIONS",
+                            text = "SUPPORTED BROWSERS & LIMITATIONS",
                             style = MaterialTheme.typography.labelSmall,
                             color = PureLumen
                         )
                     }
                     Text(
-                        text = "• Private DNS / Browser DoH: Android Private DNS (DoT) and Chrome \"Use Secure DNS\" bypass local VPN DNS filtering unless set to Off.\n" +
-                            "• Foreground browser detection: Timed website unlock tracking and Website Shield overlay require Accessibility Service and a standard browser app; in-app WebViews or browsers without standard browser intents cannot be tracked as browsers.\n" +
-                            "• Domain-level only: DNS blocks hostnames (e.g. youtube.com), not specific URL paths like youtube.com/shorts while allowing youtube.com.\n" +
-                            "• Unlock expiry & media buffers: Monolite clamps watched DNS TTLs to 1s and resets the DNS tunnel when your Screentime Bank pass hits 0s, but already-buffered video or open WebSockets may keep playing briefly until the next request or connection.\n" +
-                            "• Single VPN slot & direct IPs: Android allows one active VPN at a time, and direct IP connections skip DNS.",
+                        text = "• Reactive blocking: Accessibility detects the address bar URL after navigation begins, so it cannot cancel network requests before a page starts loading.\n" +
+                            "• Fully supported browsers: Chrome (stable/beta/dev/canary), Brave, Edge, Vivaldi, Kiwi, Bromite, Cromite, Firefox / Nightly / Focus / Fennec / Iceraven, Samsung Internet, and DuckDuckGo.\n" +
+                            "• Partial support: Opera, Opera GX, Opera Mini, Tor Browser, Via, Yandex, Mi Browser, and AOSP Browser (view IDs or privacy hardening can hide the address bar).\n" +
+                            "• Unsupported / not guaranteed: In-app WebViews, HeyTap, Phoenix, Lightning Browser, and custom browsers that hide address bar accessibility nodes.\n" +
+                            "• Privacy: Only the address bar URL node is inspected on-device — never passwords, page body text, or off-device telemetry.",
                         style = MaterialTheme.typography.bodySmall,
                         color = SilverText
                     )

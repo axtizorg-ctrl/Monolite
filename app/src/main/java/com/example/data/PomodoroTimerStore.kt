@@ -83,7 +83,10 @@ class PomodoroTimerStore(
             } else {
                 // Reboot detected (elapsedRealtime reset < startedElapsed) or legacy wall-clock entry:
                 // bridge wall-clock delta across reboot and immediately re-anchor monotonic baseline
-                val wallDeltaMs = (nowMillis - startedWall).coerceAtLeast(elapsedNow.coerceAtLeast(0L))
+                val safeElapsed = elapsedNow.coerceAtLeast(0L)
+                val rawWallDeltaMs = if (nowMillis >= startedWall) (nowMillis - startedWall) else 0L
+                val maxDeltaMs = baseRemaining * 1000L
+                val wallDeltaMs = rawWallDeltaMs.coerceAtLeast(safeElapsed).coerceAtMost(maxDeltaMs)
                 val bridgedDeltaSeconds = (wallDeltaMs / 1000L).coerceAtLeast(0L)
                 val bridgedAdded = bridgedDeltaSeconds.coerceAtMost(baseRemaining)
                 val bridgedRemaining = (baseRemaining - bridgedDeltaSeconds).coerceAtLeast(0L)
@@ -175,7 +178,7 @@ class PomodoroTimerStore(
     fun onDeviceBootOrTimeSync(nowMillis: Long = clock.nowMillis()): LivePomodoroSnapshot {
         val snap = readSnapshot(nowMillis)
         if (scheduleAlarms && snap.uiState.isRunning && !snap.hasExpiredJustNow) {
-            PomodoroAlarmScheduler.schedule(appContext, snap.uiState.remainingSeconds)
+            PomodoroAlarmScheduler.schedule(appContext, snap.uiState.remainingSeconds, clock = clock)
         }
         return snap
     }
@@ -204,7 +207,7 @@ class PomodoroTimerStore(
     @Synchronized
     fun finalizeExpiredInterval(expectedToken: String, wasBreak: Boolean): PomodoroUiState {
         val current = readSnapshot()
-        if (!current.hasExpiredJustNow && current.completionToken != expectedToken) {
+        if (!current.hasExpiredJustNow || (expectedToken.isNotBlank() && current.completionToken != expectedToken)) {
             return current.uiState
         }
         return if (wasBreak) resetToIdle() else enterBreakPhase()
@@ -225,6 +228,7 @@ class PomodoroTimerStore(
             .putBoolean(KEY_USED_BLOCKED_DURING_BREAK, false)
             .putLong(KEY_BASE_REMAINING, clampedFocus * 60L)
             .putLong(KEY_BASE_ELAPSED, 0L)
+            .remove(KEY_RUNNING_STARTED_AT)
             .remove(KEY_RUNNING_STARTED_ELAPSED)
             .remove(KEY_SESSION_TOKEN)
             .commit()
@@ -265,7 +269,10 @@ class PomodoroTimerStore(
         if (snap.isRunning) return snap
         val remaining = snap.remainingSeconds
         val elapsedNow = clock.elapsedRealtimeMillis()
-        val token = fullSnap.completionToken.ifBlank {
+        val rawStoredToken = prefs.getString(KEY_SESSION_TOKEN, null)
+        val token = if (!rawStoredToken.isNullOrBlank()) {
+            rawStoredToken
+        } else {
             "pomo_${if (snap.isBreakPhase) "brk" else "foc"}_${UUID.randomUUID()}"
         }
         prefs.edit()
@@ -281,7 +288,7 @@ class PomodoroTimerStore(
                 }
             }
             .commit()
-        if (scheduleAlarms) PomodoroAlarmScheduler.schedule(appContext, remaining)
+        if (scheduleAlarms) PomodoroAlarmScheduler.schedule(appContext, remaining, clock = clock)
         return readSnapshot(nowMillis).uiState
     }
 
@@ -297,6 +304,7 @@ class PomodoroTimerStore(
             .putBoolean(KEY_IS_RUNNING, false)
             .putLong(KEY_BASE_REMAINING, snap.remainingSeconds)
             .putLong(KEY_BASE_ELAPSED, snap.elapsedSeconds)
+            .remove(KEY_RUNNING_STARTED_AT)
             .remove(KEY_RUNNING_STARTED_ELAPSED)
             .commit()
         if (scheduleAlarms) PomodoroAlarmScheduler.cancel(appContext)
@@ -321,6 +329,7 @@ class PomodoroTimerStore(
             .putBoolean(KEY_USED_BLOCKED_DURING_BREAK, false)
             .putLong(KEY_BASE_REMAINING, targetMinutes * 60L)
             .putLong(KEY_BASE_ELAPSED, 0L)
+            .remove(KEY_RUNNING_STARTED_AT)
             .remove(KEY_RUNNING_STARTED_ELAPSED)
             .remove(KEY_SESSION_TOKEN)
             .commit()
@@ -340,6 +349,7 @@ class PomodoroTimerStore(
             .putLong(KEY_LINKED_TASK_ID, -1L)
             .putString(KEY_LINKED_TASK_TITLE, null)
             .putString(KEY_LINKED_TASK_SOURCE, null)
+            .remove(KEY_RUNNING_STARTED_AT)
             .remove(KEY_RUNNING_STARTED_ELAPSED)
             .remove(KEY_SESSION_TOKEN)
             .commit()
@@ -359,6 +369,7 @@ class PomodoroTimerStore(
             .putLong(KEY_LINKED_TASK_ID, -1L)
             .putString(KEY_LINKED_TASK_TITLE, null)
             .putString(KEY_LINKED_TASK_SOURCE, null)
+            .remove(KEY_RUNNING_STARTED_AT)
             .remove(KEY_RUNNING_STARTED_ELAPSED)
             .remove(KEY_SESSION_TOKEN)
             .commit()
