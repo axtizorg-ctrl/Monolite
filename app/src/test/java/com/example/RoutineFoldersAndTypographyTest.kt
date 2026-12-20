@@ -342,7 +342,7 @@ class RoutineFoldersAndTypographyTest {
         composeRule.onNodeWithTag("routine_title_input").performTextInput("Focus Ignition")
         composeRule.onNodeWithTag("folder_chip_5").performScrollTo().performClick()
         composeRule.onNodeWithTag("schedule_day_chip_0").performScrollTo().performClick()
-        composeRule.onNodeWithTag("confirm_routine_button").performScrollTo().performClick()
+        composeRule.onNodeWithTag("confirm_routine_button").performClick()
         composeRule.waitForIdle()
 
         assertEquals(5L, confirmedFolderId)

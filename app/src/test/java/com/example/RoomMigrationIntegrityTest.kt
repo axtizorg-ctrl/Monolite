@@ -93,7 +93,8 @@ class RoomMigrationIntegrityTest {
                 MonoliteDatabase.MIGRATION_7_8,
                 MonoliteDatabase.MIGRATION_8_9,
                 MonoliteDatabase.MIGRATION_9_10,
-                MonoliteDatabase.MIGRATION_10_11
+                MonoliteDatabase.MIGRATION_10_11,
+                MonoliteDatabase.MIGRATION_11_12
             )
             .allowMainThreadQueries()
             .build()
@@ -161,7 +162,8 @@ class RoomMigrationIntegrityTest {
                 MonoliteDatabase.MIGRATION_7_8,
                 MonoliteDatabase.MIGRATION_8_9,
                 MonoliteDatabase.MIGRATION_9_10,
-                MonoliteDatabase.MIGRATION_10_11
+                MonoliteDatabase.MIGRATION_10_11,
+                MonoliteDatabase.MIGRATION_11_12
             )
             .allowMainThreadQueries()
             .build()
@@ -233,7 +235,8 @@ class RoomMigrationIntegrityTest {
                 MonoliteDatabase.MIGRATION_7_8,
                 MonoliteDatabase.MIGRATION_8_9,
                 MonoliteDatabase.MIGRATION_9_10,
-                MonoliteDatabase.MIGRATION_10_11
+                MonoliteDatabase.MIGRATION_10_11,
+                MonoliteDatabase.MIGRATION_11_12
             )
             .allowMainThreadQueries()
             .build()
@@ -300,7 +303,8 @@ class RoomMigrationIntegrityTest {
             .addMigrations(
                 MonoliteDatabase.MIGRATION_8_9,
                 MonoliteDatabase.MIGRATION_9_10,
-                MonoliteDatabase.MIGRATION_10_11
+                MonoliteDatabase.MIGRATION_10_11,
+                MonoliteDatabase.MIGRATION_11_12
             )
             .allowMainThreadQueries()
             .build()
@@ -391,7 +395,8 @@ class RoomMigrationIntegrityTest {
         val roomDb = Room.databaseBuilder(context, MonoliteDatabase::class.java, dbFile.name)
             .addMigrations(
                 MonoliteDatabase.MIGRATION_9_10,
-                MonoliteDatabase.MIGRATION_10_11
+                MonoliteDatabase.MIGRATION_10_11,
+                MonoliteDatabase.MIGRATION_11_12
             )
             .allowMainThreadQueries()
             .build()
@@ -453,7 +458,7 @@ class RoomMigrationIntegrityTest {
         helper.close()
 
         val roomDb = Room.databaseBuilder(context, MonoliteDatabase::class.java, dbFile.name)
-            .addMigrations(MonoliteDatabase.MIGRATION_10_11)
+            .addMigrations(MonoliteDatabase.MIGRATION_10_11, MonoliteDatabase.MIGRATION_11_12)
             .allowMainThreadQueries()
             .build()
         try {
