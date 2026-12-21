@@ -407,16 +407,19 @@ class HighMediumAuditFixesTest {
         assertTrue(db.monoliteDao().getAllTasksOnce().isEmpty())
     }
 
-    // --- M13: Bottom bar 7-tab touch targets >= 48dp ---
+    // --- M13: Bottom bar 4 pinned + More popup touch targets >= 48dp ---
 
     @Test
     @Config(qualifiers = "w412dp-h892dp-xhdpi")
     fun m13_mainBottomBar_allSevenTabsHaveAtLeast48dpTouchTargets() {
-        val tabTags = listOf(
+        val dockTags = listOf(
             "nav_tab_routines",
             "nav_tab_tasks",
             "nav_tab_habits",
             "nav_tab_focus",
+            "nav_tab_more"
+        )
+        val moreTags = listOf(
             "nav_tab_money",
             "nav_tab_bottle",
             "nav_tab_streak"
@@ -430,7 +433,7 @@ class HighMediumAuditFixesTest {
             }
         }
         composeRule.waitForIdle()
-        tabTags.forEach { tag ->
+        dockTags.forEach { tag ->
             val bounds = composeRule.onNodeWithTag(tag).fetchSemanticsNode().touchBoundsInRoot
             with(composeRule.density) {
                 assertTrue(
@@ -439,6 +442,23 @@ class HighMediumAuditFixesTest {
                 )
                 assertTrue(
                     "Tab $tag height ${bounds.height.toDp()} < 48.dp",
+                    bounds.height.toDp() >= 47.9.dp
+                )
+            }
+        }
+
+        // Open dynamic More popup and assert remaining tabs also meet >= 48.dp
+        composeRule.onNodeWithTag("nav_tab_more").performClick()
+        composeRule.waitForIdle()
+        moreTags.forEach { tag ->
+            val bounds = composeRule.onNodeWithTag(tag).fetchSemanticsNode().touchBoundsInRoot
+            with(composeRule.density) {
+                assertTrue(
+                    "More tab $tag width ${bounds.width.toDp()} < 48.dp",
+                    bounds.width.toDp() >= 47.9.dp
+                )
+                assertTrue(
+                    "More tab $tag height ${bounds.height.toDp()} < 48.dp",
                     bounds.height.toDp() >= 47.9.dp
                 )
             }

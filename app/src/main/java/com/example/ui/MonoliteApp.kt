@@ -12,7 +12,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -33,31 +32,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ShowChart
-import androidx.compose.material.icons.automirrored.outlined.ShowChart
-import androidx.compose.material.icons.filled.AccountBalanceWallet
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.filled.Loop
-import androidx.compose.material.icons.filled.Science
-import androidx.compose.material.icons.filled.Timer
-import androidx.compose.material.icons.outlined.AccountBalanceWallet
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.GridView
-import androidx.compose.material.icons.outlined.Loop
-import androidx.compose.material.icons.outlined.Science
-import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -69,8 +54,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,10 +72,12 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.R
+import com.example.ui.components.DynamicFloatingNavDock
 import com.example.ui.components.ObsidianAtmosphere
 import com.example.ui.components.PorscheMilestoneDriftOverlay
 import com.example.ui.components.PorscheMonthEndFailOverlay
 import com.example.ui.components.RoutineEditorDialog
+import com.example.ui.components.TabBarStudioDialog
 import com.example.ui.components.XpPulseBanner
 import com.example.ui.screens.BottleScreen
 import com.example.ui.screens.FocusScreen
@@ -103,7 +89,6 @@ import com.example.ui.screens.NormalTasksScreen
 import com.example.ui.screens.RoutineDetailScreen
 import com.example.ui.screens.RoutinesScreen
 import com.example.ui.screens.StreakScreen
-import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianBorderSubtle
 import com.example.ui.theme.ObsidianCard
 import com.example.ui.theme.ObsidianSurface
@@ -140,6 +125,15 @@ fun MonoliteApp(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: MonoliteRoutes.ROUTINES
     val lifecycleOwner = LocalLifecycleOwner.current
+    val context = LocalContext.current
+    val navDockPrefs = remember(context) { NavDockPreferences(context) }
+    var dockConfig by remember { mutableStateOf(navDockPrefs.load()) }
+    var showRailStudioDialog by remember { mutableStateOf(false) }
+
+    val updateDockConfig: (NavDockConfig) -> Unit = { updated ->
+        dockConfig = updated
+        navDockPrefs.save(updated)
+    }
 
     var showCreateRoutineDialog by remember { mutableStateOf(false) }
     var initialCreateRoutineFolderId by remember { mutableStateOf<Long?>(null) }
@@ -229,7 +223,9 @@ fun MonoliteApp(
             if (useNavRail && showMainNav) {
                 MonoliteNavigationRail(
                     currentRoute = currentRoute,
-                    onNavigate = navigateToTab
+                    dockConfig = dockConfig,
+                    onNavigate = navigateToTab,
+                    onCustomizeClick = { showRailStudioDialog = true }
                 )
             }
 
@@ -241,7 +237,9 @@ fun MonoliteApp(
                     if (showMainNav && !useNavRail) {
                         MonoliteMainBottomBar(
                             currentRoute = currentRoute,
-                            onNavigate = navigateToTab
+                            onNavigate = navigateToTab,
+                            dockConfig = dockConfig,
+                            onUpdateDockConfig = updateDockConfig
                         )
                     }
                 }
@@ -525,30 +523,21 @@ fun MonoliteApp(
             }
         )
     }
+    if (showRailStudioDialog) {
+        TabBarStudioDialog(
+            dockConfig = dockConfig,
+            onUpdateConfig = updateDockConfig,
+            onDismiss = { showRailStudioDialog = false }
+        )
+    }
 }
-
-private data class NavDestinationSpec(
-    val route: String,
-    val labelRes: Int,
-    val selectedIcon: ImageVector,
-    val unselectedIcon: ImageVector,
-    val testTag: String
-)
-
-private val mainNavDestinations = listOf(
-    NavDestinationSpec(MonoliteRoutes.ROUTINES, R.string.nav_routines, Icons.Filled.GridView, Icons.Outlined.GridView, "nav_tab_routines"),
-    NavDestinationSpec(MonoliteRoutes.TASKS, R.string.nav_tasks, Icons.Filled.CheckCircle, Icons.Outlined.CheckCircle, "nav_tab_tasks"),
-    NavDestinationSpec(MonoliteRoutes.HABITS, R.string.nav_habits, Icons.Filled.Loop, Icons.Outlined.Loop, "nav_tab_habits"),
-    NavDestinationSpec(MonoliteRoutes.FOCUS, R.string.nav_focus, Icons.Filled.Timer, Icons.Outlined.Timer, "nav_tab_focus"),
-    NavDestinationSpec(MonoliteRoutes.MONEY, R.string.nav_money, Icons.Filled.AccountBalanceWallet, Icons.Outlined.AccountBalanceWallet, "nav_tab_money"),
-    NavDestinationSpec(MonoliteRoutes.BOTTLE, R.string.nav_bottle, Icons.Filled.Science, Icons.Outlined.Science, "nav_tab_bottle"),
-    NavDestinationSpec(MonoliteRoutes.STREAK, R.string.nav_streak, Icons.AutoMirrored.Filled.ShowChart, Icons.AutoMirrored.Outlined.ShowChart, "nav_tab_streak")
-)
 
 @Composable
 private fun MonoliteNavigationRail(
     currentRoute: String,
-    onNavigate: (String) -> Unit
+    dockConfig: NavDockConfig,
+    onNavigate: (String) -> Unit,
+    onCustomizeClick: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -569,152 +558,140 @@ private fun MonoliteNavigationRail(
         MonoliteLogoMark(modifier = Modifier.size(22.dp))
         Spacer(modifier = Modifier.height(6.dp))
 
-        mainNavDestinations.forEach { dest ->
-            val selected = currentRoute == dest.route
-            val label = stringResource(dest.labelRes)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 52.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(if (selected) PureLumen else ObsidianCard)
-                    .border(
-                        width = 1.dp,
-                        color = if (selected) PureLumen else ObsidianBorderSubtle,
-                        shape = RoundedCornerShape(16.dp)
-                    )
-                    .clickable { onNavigate(dest.route) }
-                    .padding(horizontal = 4.dp, vertical = 8.dp)
-                    .testTag(dest.testTag),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center
-            ) {
-                Icon(
-                    imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                    contentDescription = label,
-                    tint = if (selected) ObsidianVoid else SilverText,
-                    modifier = Modifier.size(19.dp)
-                )
-                Spacer(modifier = Modifier.height(3.dp))
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    color = if (selected) ObsidianVoid else SilverText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+        dockConfig.pinnedDestinations.forEach { dest ->
+            RailNavItem(
+                dest = dest,
+                selected = currentRoute == dest.route,
+                onClick = { onNavigate(dest.route) }
+            )
         }
+
+        HorizontalDivider(
+            color = ObsidianBorderSubtle,
+            thickness = 1.dp,
+            modifier = Modifier.padding(vertical = 4.dp)
+        )
+
+        dockConfig.moreDestinations.forEach { dest ->
+            RailNavItem(
+                dest = dest,
+                selected = currentRoute == dest.route,
+                onClick = { onNavigate(dest.route) }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(ObsidianCard)
+                .border(1.dp, ObsidianBorderSubtle, RoundedCornerShape(16.dp))
+                .clickable(onClick = onCustomizeClick)
+                .padding(horizontal = 4.dp, vertical = 8.dp)
+                .testTag("nav_rail_customize_button"),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Tune,
+                contentDescription = stringResource(R.string.nav_customize_bar),
+                tint = SilverText,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.height(3.dp))
+            Text(
+                text = stringResource(R.string.nav_customize_bar),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                color = SilverText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun RailNavItem(
+    dest: NavDestinationSpec,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val label = stringResource(dest.labelRes)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (selected) PureLumen else ObsidianCard)
+            .border(
+                width = 1.dp,
+                color = if (selected) PureLumen else ObsidianBorderSubtle,
+                shape = RoundedCornerShape(16.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 8.dp)
+            .testTag(dest.testTag),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+            contentDescription = label,
+            tint = if (selected) ObsidianVoid else SilverText,
+            modifier = Modifier.size(19.dp)
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = if (selected) ObsidianVoid else SilverText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
 @Composable
 internal fun MonoliteMainBottomBar(
     currentRoute: String,
-    onNavigate: (String) -> Unit
+    onNavigate: (String) -> Unit,
+    dockConfig: NavDockConfig = NavDockConfig.resetToDefault(),
+    onUpdateDockConfig: (NavDockConfig) -> Unit = {}
 ) {
-    val fontScale = LocalDensity.current.fontScale
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(ObsidianSurface.copy(alpha = 0.96f))
-            .border(1.dp, ObsidianBorderSubtle)
-            .windowInsetsPadding(
-                WindowInsets.navigationBars.union(
-                    WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)
-                )
-            )
-            .padding(horizontal = 6.dp, vertical = 8.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        val fitAllWithoutScroll = maxWidth >= 368.dp && fontScale <= 1.15f
-        if (fitAllWithoutScroll) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 600.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(ObsidianCard)
-                    .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                mainNavDestinations.forEach { dest ->
-                    val selected = currentRoute == dest.route
-                    val label = stringResource(dest.labelRes)
-                    BottomNavTabItem(
-                        label = label,
-                        selected = selected,
-                        icon = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                        onClick = { onNavigate(dest.route) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag(dest.testTag)
-                    )
-                }
-            }
-        } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(50))
-                    .background(ObsidianCard)
-                    .border(1.dp, ObsidianBorder, RoundedCornerShape(50))
-                    .horizontalScroll(rememberScrollState())
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                mainNavDestinations.forEach { dest ->
-                    val selected = currentRoute == dest.route
-                    val label = stringResource(dest.labelRes)
-                    BottomNavTabItem(
-                        label = label,
-                        selected = selected,
-                        icon = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                        onClick = { onNavigate(dest.route) },
-                        modifier = Modifier
-                            .widthIn(min = 52.dp)
-                            .testTag(dest.testTag)
-                    )
-                }
-            }
+    var isMoreMenuOpen by remember { mutableStateOf(false) }
+    var showStudioDialog by remember { mutableStateOf(false) }
+    var studioInitialPinnedRoute by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(currentRoute) {
+        isMoreMenuOpen = false
+    }
+
+    DynamicFloatingNavDock(
+        currentRoute = currentRoute,
+        dockConfig = dockConfig,
+        isMoreMenuOpen = isMoreMenuOpen,
+        onNavigate = onNavigate,
+        onToggleMoreMenu = { isMoreMenuOpen = !isMoreMenuOpen },
+        onDismissMoreMenu = { isMoreMenuOpen = false },
+        onOpenCustomize = { preselectedRoute ->
+            studioInitialPinnedRoute = preselectedRoute
+            showStudioDialog = true
         }
+    )
+
+    if (showStudioDialog) {
+        TabBarStudioDialog(
+            dockConfig = dockConfig,
+            initialSelectedPinnedRoute = studioInitialPinnedRoute,
+            onUpdateConfig = onUpdateDockConfig,
+            onDismiss = {
+                showStudioDialog = false
+                studioInitialPinnedRoute = null
+            }
+        )
     }
 }
 
-@Composable
-private fun BottomNavTabItem(
-    label: String,
-    selected: Boolean,
-    icon: ImageVector,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Column(
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(50))
-            .background(if (selected) PureLumen else ObsidianCard)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 3.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (selected) ObsidianVoid else SilverText,
-            modifier = Modifier.size(16.dp)
-        )
-        Spacer(modifier = Modifier.height(2.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge.copy(fontSize = 10.sp),
-            color = if (selected) ObsidianVoid else SilverText,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
