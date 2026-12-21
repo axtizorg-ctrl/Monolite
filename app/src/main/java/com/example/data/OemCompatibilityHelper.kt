@@ -170,20 +170,14 @@ object OemCompatibilityHelper {
             val batteryListIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            if (batteryListIntent.resolveActivity(context.packageManager) != null) {
-                val started = runCatching { context.startActivity(batteryListIntent) }.isSuccess
-                if (started) return
-            }
+            val started = runCatching { context.startActivity(batteryListIntent) }.isSuccess
+            if (started) return
         }
         openAppInfoSettingsSafely(context)
     }
 
     private fun launchWithFallback(context: Context, intent: Intent) {
-        val started = if (intent.resolveActivity(context.packageManager) != null) {
-            runCatching { context.startActivity(intent) }.isSuccess
-        } else {
-            false
-        }
+        val started = runCatching { context.startActivity(intent) }.isSuccess
         if (!started) {
             openAppInfoSettingsSafely(context)
         }

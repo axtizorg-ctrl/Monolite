@@ -49,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -90,6 +91,9 @@ import java.util.Locale
  */
 class PomodoroAlarmActivity : ComponentActivity() {
 
+    private var resolvedPayloadState by mutableStateOf<PomodoroAlarmPayload?>(null)
+    private var observedRingingTrue = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureLockScreenWindowFlags()
@@ -98,12 +102,21 @@ class PomodoroAlarmActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
 
-        setContent {
-            val payload by PomodoroAlertNotifier.activeAlarmPayload.collectAsStateWithLifecycle()
-            val isRinging by PomodoroAlertNotifier.isAlarmRinging.collectAsStateWithLifecycle()
+        resolvedPayloadState = PomodoroAlertNotifier.resolveAlarmPayload(this, intent)
+        observedRingingTrue = PomodoroAlertNotifier.isAlarmRinging.value
 
-            LaunchedEffect(isRinging, payload) {
-                if (!isRinging && payload == null) {
+        setContent {
+            val livePayload by PomodoroAlertNotifier.activeAlarmPayload.collectAsStateWithLifecycle()
+            val isRinging by PomodoroAlertNotifier.isAlarmRinging.collectAsStateWithLifecycle()
+            val displayPayload = livePayload ?: resolvedPayloadState
+
+            LaunchedEffect(isRinging, livePayload, resolvedPayloadState) {
+                if (isRinging) {
+                    observedRingingTrue = true
+                }
+                val dismissedAfterRinging = observedRingingTrue && !isRinging && livePayload == null
+                val missingEverything = !isRinging && displayPayload == null
+                if (dismissedAfterRinging || missingEverything) {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     finish()
                 }
@@ -114,22 +127,14 @@ class PomodoroAlarmActivity : ComponentActivity() {
             }
 
             MonoliteTheme {
-                PomodoroLockScreenAlarmContent(
-                    payload = payload ?: PomodoroAlarmPayload(
-                        isBreakFinished = false,
-                        title = "Timer Complete",
-                        body = "Tap Accept to stop alarm.",
-                        completedTitle = "Focus Session",
-                        focusedMinutes = 25,
-                        grantedSeconds = 0L,
-                        restMinutes = 5,
-                        skippedBlockedAppsDuringRest = true,
-                        noiseWasStopped = false,
-                        triggeredAtWallMs = System.currentTimeMillis()
-                    ),
-                    onAccept = { acceptAndClose(openFocus = false) },
-                    onAcceptAndOpenFocus = { acceptAndClose(openFocus = true) }
-                )
+                val active = displayPayload
+                if (active != null) {
+                    PomodoroLockScreenAlarmContent(
+                        payload = active,
+                        onAccept = { acceptAndClose(openFocus = false) },
+                        onAcceptAndOpenFocus = { acceptAndClose(openFocus = true) }
+                    )
+                }
             }
         }
     }
@@ -138,6 +143,10 @@ class PomodoroAlarmActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         configureLockScreenWindowFlags()
+        resolvedPayloadState = PomodoroAlertNotifier.resolveAlarmPayload(this, intent)
+        if (PomodoroAlertNotifier.isAlarmRinging.value) {
+            observedRingingTrue = true
+        }
     }
 
     private fun configureLockScreenWindowFlags() {

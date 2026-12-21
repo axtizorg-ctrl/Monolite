@@ -153,6 +153,23 @@ class MonoliteRepository(
         }
     }
 
+    private fun Iterable<TaskEntity>.safeXpSum(): Int {
+        var total = 0L
+        for (task in this) {
+            if (task.xp > 0) {
+                total += task.xp.toLong()
+                if (total >= Int.MAX_VALUE.toLong()) return Int.MAX_VALUE
+            }
+        }
+        return total.toInt()
+    }
+
+    private fun safeAddNonNegativeInt(a: Int, b: Int): Int {
+        return (a.coerceAtLeast(0).toLong() + b.coerceAtLeast(0).toLong())
+            .coerceAtMost(Int.MAX_VALUE.toLong())
+            .toInt()
+    }
+
     private suspend fun readResetState(key: String, nowMillis: Long): String? {
         val dbVal = dao.getAppStateValue(key)
         if (dbVal != null) return dbVal
@@ -372,8 +389,8 @@ class MonoliteRepository(
                     val prevFloorTasks = manualFloorTasksForDate(lastDay, now)
 
                     // Save weekly day record for the day that just ended (keep floor if already logged/reset)
-                    val earned = maxOf(prevFloorXp + completedTasks.sumOf { it.xp }, existingPrevRecord?.xpGained ?: 0)
-                    val completedCount = maxOf(prevFloorTasks + completedTasks.size, existingPrevRecord?.tasksCompleted ?: 0)
+                    val earned = maxOf(safeAddNonNegativeInt(prevFloorXp, completedTasks.safeXpSum()), existingPrevRecord?.xpGained ?: 0)
+                    val completedCount = maxOf(safeAddNonNegativeInt(prevFloorTasks, completedTasks.size), existingPrevRecord?.tasksCompleted ?: 0)
 
                     dao.upsertWeeklyDayRecord(
                         WeeklyDayRecordEntity(
@@ -389,7 +406,7 @@ class MonoliteRepository(
 
                     // Save daily evaluation for Tasks & Routines if not manually logged and any XP/work existed
                     if (completedCount > 0 && dao.getEvaluationByDate(lastDay) == null) {
-                        val totalPlanned = tasks.sumOf { it.xp }.coerceAtLeast(earned)
+                        val totalPlanned = tasks.safeXpSum().coerceAtLeast(earned)
                         val percent = if (totalPlanned > 0) ((earned.toFloat() / totalPlanned.toFloat()) * 100f).roundToInt() else 0
                         val rank = when {
                             percent >= 90 -> "MONOLITH"
@@ -539,8 +556,8 @@ class MonoliteRepository(
         val existing = dao.getWeeklyRecordByDate(today)
         val floorXp = manualFloorXpForDate(today)
         val floorTasks = manualFloorTasksForDate(today)
-        val liveXp = floorXp + completed.sumOf { it.xp }
-        val liveTasks = floorTasks + completed.size
+        val liveXp = safeAddNonNegativeInt(floorXp, completed.safeXpSum())
+        val liveTasks = safeAddNonNegativeInt(floorTasks, completed.size)
 
         dao.upsertWeeklyDayRecord(
             WeeklyDayRecordEntity(
@@ -624,12 +641,27 @@ class MonoliteRepository(
         )
     }
 
-    suspend fun setRoutinePhoto(routineId: Long, uri: Uri): String? {
-        val savedPath = PhotoStorage.saveRoutinePhoto(context, routineId, uri)
-        if (savedPath != null) {
-            dao.updateRoutinePhoto(routineId, savedPath)
+    suspend fun setRoutinePhoto(routineId: Long, uri: Uri): String? = withContext(Dispatchers.IO) {
+        val savedPath = PhotoStorage.saveRoutinePhoto(context, routineId, uri) ?: return@withContext null
+        val persisted = try {
+            runInTransaction {
+                if (dao.getRoutineById(routineId) == null) {
+                    false
+                } else {
+                    dao.updateRoutinePhoto(routineId, savedPath)
+                    true
+                }
+            }
+        } catch (err: Throwable) {
+            PhotoStorage.deleteRoutinePhoto(savedPath)
+            throw err
         }
-        return savedPath
+        if (!persisted) {
+            PhotoStorage.deleteRoutinePhoto(savedPath)
+            null
+        } else {
+            savedPath
+        }
     }
 
     suspend fun removeRoutinePhoto(routine: RoutineEntity) = withContext(Dispatchers.IO) {
@@ -732,9 +764,9 @@ class MonoliteRepository(
             val now = clock.nowMillis()
             val today = CycleResetHelper.currentDayKey(now)
             val tasks = dao.getAllTasksOnce()
-            val totalPlannedXp = tasks.sumOf { it.xp }
+            val totalPlannedXp = tasks.safeXpSum()
             val completed = tasks.filter { it.isCompleted }
-            val earnedXp = completed.sumOf { it.xp }
+            val earnedXp = completed.safeXpSum()
             val completionPercent = if (totalPlannedXp > 0) {
                 ((completed.sumOf {
                     ((it.xp.toFloat() / totalPlannedXp.toFloat()) * 100f).toDouble()
@@ -784,8 +816,8 @@ class MonoliteRepository(
         val existing = dao.getWeeklyRecordByDate(today)
         val prevFloorXp = manualFloorXpForDate(today, now)
         val prevFloorTasks = manualFloorTasksForDate(today, now)
-        val newFloorXp = maxOf(prevFloorXp + completed.sumOf { it.xp }, existing?.xpGained ?: 0)
-        val newFloorTasks = maxOf(prevFloorTasks + completed.size, existing?.tasksCompleted ?: 0)
+        val newFloorXp = maxOf(safeAddNonNegativeInt(prevFloorXp, completed.safeXpSum()), existing?.xpGained ?: 0)
+        val newFloorTasks = maxOf(safeAddNonNegativeInt(prevFloorTasks, completed.size), existing?.tasksCompleted ?: 0)
 
         writeResetState(KEY_MANUAL_RESET_FLOOR_DATE, today, now, prefsMirror)
         writeResetInt(KEY_MANUAL_RESET_FLOOR_XP, newFloorXp, now, prefsMirror)
@@ -931,8 +963,8 @@ class MonoliteRepository(
                     dateKey = today,
                     weekKey = week,
                     dayOfWeekIndex = CycleResetHelper.dayOfWeekIndex(now),
-                    xpGained = maxOf(floorXp + completed.sumOf { it.xp }, existing?.xpGained ?: 0),
-                    tasksCompleted = maxOf(floorTasks + completed.size, existing?.tasksCompleted ?: 0),
+                    xpGained = maxOf(safeAddNonNegativeInt(floorXp, completed.safeXpSum()), existing?.xpGained ?: 0),
+                    tasksCompleted = maxOf(safeAddNonNegativeInt(floorTasks, completed.size), existing?.tasksCompleted ?: 0),
                     focusSeconds = (existing?.focusSeconds ?: 0L) + actualFocusedSeconds
                 )
             )

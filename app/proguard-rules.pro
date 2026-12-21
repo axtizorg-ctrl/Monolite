@@ -30,7 +30,16 @@
 -keep class com.example.ui.*UiState { *; }
 -keep class com.example.ui.PomodoroUiState { *; }
 
+# Persisted enum values resolved via valueOf()
+-keepclassmembers enum com.example.data.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+-keepclassmembers enum com.example.blocker.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
 # Prevent R8 warnings from optional JDK / AndroidX references
 -dontwarn javax.annotation.**
 -dontwarn org.slf4j.**
-

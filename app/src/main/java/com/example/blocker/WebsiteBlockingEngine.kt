@@ -74,6 +74,8 @@ class WebsiteBlockingEngine(
 
     private var cachedDayKey: String = currentDayKey()
     private var cachedBlockedToday: Int = loadPersistedBlockedCount(cachedDayKey)
+    private var pendingBlockedAttemptDomain: String? = null
+    private var pendingBlockedAttemptDayKey: String? = null
 
     fun updateRules(allRules: List<BlockedDomainEntity>) {
         val active = allRules.filter { it.isEnabled }
@@ -127,6 +129,58 @@ class WebsiteBlockingEngine(
             lastBlockedDomain = null
             lastShieldLaunchElapsedMs = 0L
             temporarilyUnlockedDomain = null
+            pendingBlockedAttemptDomain = null
+            pendingBlockedAttemptDayKey = null
+        }
+    }
+
+    /**
+     * Reconciles a Block evaluation result with the actual Android shield launch outcome:
+     * - `launched == true`: confirms the block count & cooldown.
+     * - `wasSkippedBeforeLaunch == true`: foreground changed or close-site suppression active;
+     *   rolls back the tentative block count and clears cooldown so returning blocks immediately.
+     * - `launched == false`: actual startActivity() failure; rolls back the tentative block count
+     *   and keeps a bounded backoff delay to avoid tight launch loops.
+     */
+    fun onShieldLaunchOutcome(
+        domain: String,
+        launched: Boolean,
+        wasSkippedBeforeLaunch: Boolean = false,
+        failureBackoffMs: Long = DEFAULT_FAILURE_BACKOFF_MS
+    ) {
+        val normalized = domain.trim().lowercase(Locale.US)
+        if (normalized.isBlank()) return
+        synchronized(stateLock) {
+            val matchesPending = pendingBlockedAttemptDomain == normalized
+            if (launched) {
+                if (matchesPending) {
+                    pendingBlockedAttemptDomain = null
+                    pendingBlockedAttemptDayKey = null
+                }
+                return
+            }
+            if (matchesPending) {
+                if (pendingBlockedAttemptDayKey == cachedDayKey && cachedBlockedToday > 0) {
+                    cachedBlockedToday -= 1
+                    persistBlockedCountLocked(cachedDayKey, cachedBlockedToday)
+                }
+                pendingBlockedAttemptDomain = null
+                pendingBlockedAttemptDayKey = null
+            }
+            if (wasSkippedBeforeLaunch) {
+                if (lastBlockedDomain == normalized) {
+                    lastBlockedDomain = null
+                    lastShieldLaunchElapsedMs = 0L
+                    lastCanonicalUrl = null
+                    lastEventElapsedMs = 0L
+                }
+            } else {
+                // Keep a short failure backoff relative to shieldCooldownMs without inflating stats.
+                val nowElapsed = clock.elapsedRealtimeMillis()
+                val offset = (shieldCooldownMs - failureBackoffMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+                lastBlockedDomain = normalized
+                lastShieldLaunchElapsedMs = (nowElapsed - offset).coerceAtLeast(1L)
+            }
         }
     }
 
@@ -235,6 +289,8 @@ class WebsiteBlockingEngine(
 
                     rolloverDayIfNeededLocked()
                     cachedBlockedToday += 1
+                    pendingBlockedAttemptDomain = matchingRule.domain
+                    pendingBlockedAttemptDayKey = cachedDayKey
                     persistBlockedCountLocked(cachedDayKey, cachedBlockedToday)
                 }
 
@@ -275,6 +331,7 @@ class WebsiteBlockingEngine(
         private const val KEY_BLOCKED_DAY = "blocked_day"
         private const val KEY_BLOCKED_COUNT = "blocked_count"
         const val DEFAULT_SHIELD_COOLDOWN_MS = 1_200L
+        const val DEFAULT_FAILURE_BACKOFF_MS = 1_200L
         const val DEFAULT_DUPLICATE_WINDOW_MS = 1_000L
 
         fun createDefault(

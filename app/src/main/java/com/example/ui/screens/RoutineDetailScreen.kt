@@ -249,9 +249,11 @@ fun RoutineDetailScreen(
                                 photoPath = routine.photoPath,
                                 defaultArtKey = routine.defaultArtKey,
                                 onPhotoClick = {
-                                    photoPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
+                                    runCatching {
+                                        photoPickerLauncher.launch(
+                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                        )
+                                    }
                                 },
                                 animationTriggerKey = tab
                             )

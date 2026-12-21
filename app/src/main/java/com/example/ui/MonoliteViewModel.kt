@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.util.Log
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -59,6 +60,7 @@ import com.example.data.WeeklyDayRecordEntity
 import com.example.data.WhiteNoisePlayer
 import com.example.data.WhiteNoiseProfile
 import com.example.data.WhiteNoiseUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -90,14 +92,32 @@ import kotlin.math.roundToInt
  * and sums the completed task portions.
  */
 object RingPortionCalculator {
-    fun taskPortionPercent(taskXp: Int, totalXp: Int): Float {
-        if (totalXp <= 0 || taskXp <= 0) return 0f
-        return (taskXp.toFloat() / totalXp.toFloat()) * 100f
+    fun taskPortionPercent(taskXp: Int, totalXp: Int): Float =
+        taskPortionPercent(taskXp, totalXp.toLong())
+
+    fun taskPortionPercent(taskXp: Int, totalXp: Long): Float {
+        if (totalXp <= 0L || taskXp <= 0) return 0f
+        return ((taskXp.toDouble() / totalXp.toDouble()) * 100.0).toFloat()
+    }
+
+    fun safePositiveIntSum(values: Iterable<Int>): Int {
+        var total = 0L
+        for (v in values) {
+            if (v > 0) {
+                total = (total + v.toLong()).coerceAtMost(Int.MAX_VALUE.toLong())
+            }
+        }
+        return total.toInt()
     }
 
     fun completedPercentSum(tasks: List<TaskEntity>): Float {
-        val totalXp = tasks.sumOf { it.xp }
-        if (totalXp <= 0) return 0f
+        var totalXp = 0L
+        for (task in tasks) {
+            if (task.xp > 0) {
+                totalXp += task.xp.toLong()
+            }
+        }
+        if (totalXp <= 0L) return 0f
         return tasks
             .filter { it.isCompleted }
             .sumOf { taskPortionPercent(it.xp, totalXp).toDouble() }
@@ -369,7 +389,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     val activeMonthEndFailOverlay: StateFlow<MonthEndReviewEntity?> = _activeMonthEndFailOverlay.asStateFlow()
 
     private val _pomodoroState = MutableStateFlow(timerStore.readSnapshot().uiState)
-    private val _habitTimerState = MutableStateFlow(habitTimerStore.readSnapshot())
+    private val _habitTimerState = MutableStateFlow(HabitTimerSnapshot())
     private val _rawInstalledApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
     private val _isLoadingApps = MutableStateFlow(true)
     private val initialA11yEnabled = MonoliteBlockerService.isAccessibilityServiceEnabled(application)
@@ -383,9 +403,13 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     private var timerJob: Job? = null
     private var habitTimerJob: Job? = null
+    private var habitRolloverFlushJob: Job? = null
+    private var autoResetRetryJob: Job? = null
     @Volatile
     private var isUiActive: Boolean = true
     private val habitRolloverFlushMutex = Mutex()
+    private val habitRolloverScheduler = SingleFlightRolloverScheduler()
+    private val autoResetRetryState = AutoResetRetryState()
     private val habitTimerMutex = Mutex()
     private val habitTimerOpToken = AtomicLong(0L)
     private val isManualCompleteInFlight = AtomicBoolean(false)
@@ -546,8 +570,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
         val routineProgressList = routines.map { routine ->
             val rTasks = tasksByRoutine[routine.id].orEmpty()
-            val totalXp = rTasks.sumOf { it.xp }
-            val earnedXp = rTasks.filter { it.isCompleted }.sumOf { it.xp }
+            val totalXp = RingPortionCalculator.safePositiveIntSum(rTasks.map { it.xp })
+            val earnedXp = RingPortionCalculator.safePositiveIntSum(rTasks.filter { it.isCompleted }.map { it.xp })
             val percentSum = RingPortionCalculator.completedPercentSum(rTasks)
             val fraction = (percentSum / 100f).coerceIn(0f, 1f)
             val folder = routine.folderId?.let { foldersById[it] }
@@ -626,8 +650,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         }
 
         val normalTasks = tasksByRoutine[null].orEmpty()
-        val normalTotalXp = normalTasks.sumOf { it.xp }
-        val normalEarnedXp = normalTasks.filter { it.isCompleted }.sumOf { it.xp }
+        val normalTotalXp = RingPortionCalculator.safePositiveIntSum(normalTasks.map { it.xp })
+        val normalEarnedXp = RingPortionCalculator.safePositiveIntSum(normalTasks.filter { it.isCompleted }.map { it.xp })
         val normalPercentSum = RingPortionCalculator.completedPercentSum(normalTasks)
         val normalFraction = (normalPercentSum / 100f).coerceIn(0f, 1f)
 
@@ -637,8 +661,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
             .map { it.routine.id }
             .toSet()
         val todayBottleTasks = allTasks.filter { it.routineId == null || scheduledRoutineIdsToday.contains(it.routineId) }
-        val totalPlannedToday = todayBottleTasks.sumOf { it.xp }
-        val earnedToday = todayBottleTasks.filter { it.isCompleted }.sumOf { it.xp }
+        val totalPlannedToday = RingPortionCalculator.safePositiveIntSum(todayBottleTasks.map { it.xp })
+        val earnedToday = RingPortionCalculator.safePositiveIntSum(todayBottleTasks.filter { it.isCompleted }.map { it.xp })
         val bottlePercentSum = RingPortionCalculator.completedPercentSum(todayBottleTasks)
         val bottleFraction = (bottlePercentSum / 100f).coerceIn(0f, 1f)
         val bottlePercent = bottlePercentSum.roundToInt()
@@ -764,8 +788,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         val streakState = StreakUiState(
             weekKey = currentWeek,
             days = weeklyDays,
-            totalWeeklyXp = weeklyDays.sumOf { it.xpGained },
-            totalWeeklyTasks = weeklyDays.sumOf { it.tasksCompleted },
+            totalWeeklyXp = RingPortionCalculator.safePositiveIntSum(weeklyDays.map { it.xpGained }),
+            totalWeeklyTasks = RingPortionCalculator.safePositiveIntSum(weeklyDays.map { it.tasksCompleted }),
             totalWeeklyFocusSeconds = weeklyDays.sumOf { it.focusSeconds },
             activeDaysCount = weeklyDays.count { it.xpGained > 0 || it.tasksCompleted > 0 || it.focusSeconds > 0L },
             currentStreakDays = multiWeekStreak.currentStreakDays,
@@ -830,8 +854,10 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         PomodoroAlertNotifier.ensureChannel(application)
         PomodoroAlertNotifier.getSoundPreference(application)
         viewModelScope.launch {
-            repository.seedStarterDataIfNeeded()
-            repository.ensureDefaultPomodoroPresetsIfNeeded()
+            runCatching { repository.seedStarterDataIfNeeded() }
+                .onFailure { if (it is CancellationException) throw it }
+            runCatching { repository.ensureDefaultPomodoroPresetsIfNeeded() }
+                .onFailure { if (it is CancellationException) throw it }
             checkAutoResetIfNeeded()
             loadInstalledApps()
             syncTimerFromStore()
@@ -944,22 +970,26 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun syncHabitTimerFromStore() {
-        val snap = habitTimerStore.readSnapshot()
-        _habitTimerState.value = snap
-        flushPendingHabitRollovers()
-        if (snap.isRunning && snap.activeHabitId != null) {
-            if (isUiActive && habitTimerJob?.isActive != true) {
-                startHabitTimerTicker()
+        viewModelScope.launch(Dispatchers.IO) {
+            val snap = habitTimerStore.readSnapshot()
+            _habitTimerState.value = snap
+            flushPendingHabitRollovers()
+            withContext(Dispatchers.Main.immediate) {
+                if (snap.isRunning && snap.activeHabitId != null) {
+                    if (isUiActive && habitTimerJob?.isActive != true) {
+                        startHabitTimerTicker()
+                    }
+                } else {
+                    habitTimerJob?.cancel()
+                }
             }
-        } else {
-            habitTimerJob?.cancel()
         }
     }
 
     private fun startHabitTimerTicker() {
         if (!isUiActive) return
         habitTimerJob?.cancel()
-        habitTimerJob = viewModelScope.launch {
+        habitTimerJob = viewModelScope.launch(Dispatchers.IO) {
             while (isActive && isUiActive) {
                 delay(1_000L)
                 val snap = habitTimerStore.readSnapshot()
@@ -972,14 +1002,31 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun flushPendingHabitRollovers() {
-        if (habitTimerStore.peekPendingRolloverSessions().isEmpty()) return
-        viewModelScope.launch {
-            flushPendingHabitRolloversInternal()
+    private fun flushPendingHabitRollovers(force: Boolean = false) {
+        val nowElapsed = clock.elapsedRealtimeMillis()
+        if (!habitRolloverScheduler.tryAcquire(nowElapsed, force)) return
+        habitRolloverFlushJob = viewModelScope.launch(Dispatchers.IO) {
+            var remainingPending = true
+            try {
+                val pendingBefore = habitTimerStore.peekPendingRolloverSessions()
+                if (pendingBefore.isEmpty()) {
+                    remainingPending = false
+                    return@launch
+                }
+                flushPendingHabitRolloversInternal()
+                remainingPending = habitTimerStore.peekPendingRolloverSessions().isNotEmpty()
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                Log.w(TAG, "Pending habit rollover flush failed; will retry with backoff", err)
+                remainingPending = true
+            } finally {
+                habitRolloverScheduler.release(clock.elapsedRealtimeMillis(), remainingPending)
+            }
         }
     }
 
-    private suspend fun flushPendingHabitRolloversInternal(): Long {
+    private suspend fun flushPendingHabitRolloversInternal(): Long = withContext(Dispatchers.IO) {
         var newlyLoggedSeconds = 0L
         habitRolloverFlushMutex.withLock {
             val pending = habitTimerStore.peekPendingRolloverSessions()
@@ -994,14 +1041,18 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                         endedAt = claimed.endedAt,
                         sessionId = claimed.sessionId
                     )
-                }.getOrDefault(false)
+                }.getOrElse { err ->
+                    if (err is CancellationException) throw err
+                    Log.w(TAG, "Failed to persist habit rollover session ${claimed.sessionId}", err)
+                    false
+                }
                 if (persisted) {
                     habitTimerStore.ackPendingRolloverSessions(setOf(claimed.sessionId))
                     newlyLoggedSeconds += claimed.durationSeconds
                 }
             }
         }
-        return newlyLoggedSeconds
+        newlyLoggedSeconds
     }
 
     private fun loadInstalledApps(forceSpinner: Boolean = _rawInstalledApps.value.isEmpty()) {
@@ -1022,7 +1073,10 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                     .mapNotNull { info ->
                         val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
                         if (pkg == app.packageName) return@mapNotNull null
-                        val label = info.loadLabel(pm).toString().takeIf { it.isNotBlank() } ?: pkg
+                        val label = runCatching { info.loadLabel(pm).toString() }
+                            .getOrNull()
+                            ?.takeIf { it.isNotBlank() }
+                            ?: pkg
                         InstalledAppInfo(
                             packageName = pkg,
                             appName = label,
@@ -1038,19 +1092,47 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun checkAutoResetIfNeeded() {
+        if (!autoResetRetryState.tryAcquire()) return
         viewModelScope.launch {
-            val outcome = repository.checkAndPerformCycleResets()
-            refreshDateKeysFromClock()
-            if (outcome.didDailyReset) {
-                allowanceStore.refreshState()
-                syncHabitTimerFromStore()
+            var retryDelayMs: Long? = null
+            try {
+                val outcome = withContext(Dispatchers.IO) {
+                    repository.checkAndPerformCycleResets()
+                }
+                autoResetRetryState.markSuccess()
+                autoResetRetryJob?.cancel()
+                autoResetRetryJob = null
+                refreshDateKeysFromClock()
+                if (outcome.didDailyReset) {
+                    allowanceStore.refreshState()
+                    syncHabitTimerFromStore()
+                }
+                if (outcome.monthEndFailureReview != null) {
+                    _activeMonthEndFailOverlay.value = outcome.monthEndFailureReview
+                } else if (outcome.didWeeklyReset) {
+                    _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Monday 12:00 AM weekly rollover")
+                } else if (outcome.didDailyReset) {
+                    _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "12:00 AM reset • Daily history saved")
+                }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                retryDelayMs = autoResetRetryState.recordFailureAndNextDelayMs()
+                Log.w(
+                    TAG,
+                    "Auto-reset check failed (retryDelayMs=$retryDelayMs); preserving existing user progress",
+                    err
+                )
+            } finally {
+                autoResetRetryState.release()
             }
-            if (outcome.monthEndFailureReview != null) {
-                _activeMonthEndFailOverlay.value = outcome.monthEndFailureReview
-            } else if (outcome.didWeeklyReset) {
-                _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "Monday 12:00 AM weekly rollover")
-            } else if (outcome.didDailyReset) {
-                _xpPulse.value = XpPulseEvent(xpDelta = 0, label = "12:00 AM reset • Daily history saved")
+
+            if (retryDelayMs != null) {
+                autoResetRetryJob?.cancel()
+                autoResetRetryJob = viewModelScope.launch {
+                    delay(retryDelayMs)
+                    checkAutoResetIfNeeded()
+                }
             }
         }
     }
@@ -1130,7 +1212,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun toggleHabitPaused(habit: HabitEntity) {
         viewModelScope.launch {
             val updated = repository.toggleHabitPaused(habit.id) ?: return@launch
-            if (updated.isPaused && habitTimerStore.readSnapshot().activeHabitId == updated.id) {
+            val activeHabitId = withContext(Dispatchers.IO) { habitTimerStore.readSnapshot().activeHabitId }
+            if (updated.isPaused && activeHabitId == updated.id) {
                 stopAndSaveHabitTimerInternal()
             }
             _xpPulse.value = XpPulseEvent(
@@ -1143,7 +1226,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun toggleHabitArchived(habit: HabitEntity) {
         viewModelScope.launch {
             val updated = repository.toggleHabitArchived(habit.id) ?: return@launch
-            if (updated.isArchived && habitTimerStore.readSnapshot().activeHabitId == updated.id) {
+            val activeHabitId = withContext(Dispatchers.IO) { habitTimerStore.readSnapshot().activeHabitId }
+            if (updated.isArchived && activeHabitId == updated.id) {
                 stopAndSaveHabitTimerInternal()
             }
             _xpPulse.value = XpPulseEvent(
@@ -1155,7 +1239,8 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     fun deleteHabitPreserveHistory(habitId: Long) {
         viewModelScope.launch {
-            if (habitTimerStore.readSnapshot().activeHabitId == habitId) {
+            val activeHabitId = withContext(Dispatchers.IO) { habitTimerStore.readSnapshot().activeHabitId }
+            if (activeHabitId == habitId) {
                 stopAndSaveHabitTimerInternal()
             }
             repository.deleteHabitPreserveHistory(habitId)
@@ -1199,7 +1284,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
 
     fun startHabitTimer(habitId: Long) {
         val opToken = habitTimerOpToken.incrementAndGet()
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             habitTimerMutex.withLock {
                 if (habitTimerOpToken.get() != opToken) return@withLock
                 val existing = habitTimerStore.readSnapshot()
@@ -1211,8 +1296,10 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                 val started = habitTimerStore.start(habitId)
                 _habitTimerState.value = started
                 flushPendingHabitRolloversInternal()
-                if (habitTimerOpToken.get() == opToken) {
-                    startHabitTimerTicker()
+                withContext(Dispatchers.Main.immediate) {
+                    if (habitTimerOpToken.get() == opToken) {
+                        startHabitTimerTicker()
+                    }
                 }
             }
         }
@@ -1221,7 +1308,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun pauseHabitTimer() {
         val opToken = habitTimerOpToken.incrementAndGet()
         habitTimerJob?.cancel()
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             habitTimerMutex.withLock {
                 if (habitTimerOpToken.get() != opToken) return@withLock
                 _habitTimerState.value = habitTimerStore.pause()
@@ -1241,8 +1328,11 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
         habitTimerOpToken.incrementAndGet()
         habitTimerJob?.cancel()
         habitTimerMutex.withLock {
-            val queued = habitTimerStore.stopAndQueueSessions()
-            _habitTimerState.value = habitTimerStore.readSnapshot()
+            val (queued, latestSnap) = withContext(Dispatchers.IO) {
+                val q = habitTimerStore.stopAndQueueSessions()
+                q to habitTimerStore.readSnapshot()
+            }
+            _habitTimerState.value = latestSnap
             val loggedSeconds = flushPendingHabitRolloversInternal()
             val totalForBanner = if (loggedSeconds > 0L) loggedSeconds else queued.sumOf { it.durationSeconds }
             if (loggedSeconds > 0L) {
@@ -1262,7 +1352,7 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     fun discardHabitTimer() {
         val opToken = habitTimerOpToken.incrementAndGet()
         habitTimerJob?.cancel()
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             habitTimerMutex.withLock {
                 if (habitTimerOpToken.get() != opToken) return@withLock
                 _habitTimerState.value = habitTimerStore.discard()
@@ -1403,12 +1493,14 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     private fun startTickerLoop() {
         if (!isUiActive) return
         timerJob?.cancel()
-        timerJob = viewModelScope.launch {
+        timerJob = viewModelScope.launch(Dispatchers.IO) {
             while (isActive && isUiActive) {
                 delay(1_000L)
                 val snap = timerStore.readSnapshot()
                 if (snap.hasExpiredJustNow) {
-                    finishPomodoroInterval()
+                    withContext(Dispatchers.Main.immediate) {
+                        finishPomodoroInterval()
+                    }
                     break
                 } else if (!snap.uiState.isRunning) {
                     _pomodoroState.value = snap.uiState
@@ -1473,16 +1565,26 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
                     completionToken = token
                 )
                 timerJob?.cancel()
-                timerStore.clearTaskAndResetToIdle()
+                withContext(Dispatchers.IO) {
+                    timerStore.clearTaskAndResetToIdle()
+                }
                 allowanceStore.setFocusSessionActive(false)
                 whiteNoisePlayer.stop()
-                _pomodoroState.value = timerStore.readSnapshot().uiState
+                _pomodoroState.value = withContext(Dispatchers.IO) { timerStore.readSnapshot().uiState }
                 val bannerMsg = if (uiSnap.linkedTaskId != null) {
                     "Task done • +${formatMinutesOrSeconds(grantedSeconds)} stacked"
                 } else {
                     "Focus saved • +${formatMinutesOrSeconds(grantedSeconds)} stacked"
                 }
                 _xpPulse.value = XpPulseEvent(xpDelta = 0, label = bannerMsg)
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                Log.w(TAG, "Failed to save manual Pomodoro completion; preserving timer state", err)
+                _xpPulse.value = XpPulseEvent(
+                    xpDelta = 0,
+                    label = "Could not save focus session • Please try again"
+                )
             } finally {
                 isManualCompleteInFlight.set(false)
             }
@@ -1504,30 +1606,43 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     private fun finishPomodoroInterval() {
         timerJob?.cancel()
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                whiteNoisePlayer.stopBlocking()
-            }
-            val result = PomodoroCompletionCoordinator.completeExpiredIfNeeded(getApplication())
-            if (result != null) {
-                _pomodoroState.value = result.nextUiState
-                _xpPulse.value = if (result.wasBreak) {
-                    if (result.skippedBlockedAppsDuringRest && result.grantedSeconds > 0L) {
+            try {
+                withContext(Dispatchers.IO) {
+                    whiteNoisePlayer.stopBlocking()
+                }
+                val result = withContext(Dispatchers.IO) {
+                    PomodoroCompletionCoordinator.completeExpiredIfNeeded(getApplication())
+                }
+                if (result != null) {
+                    _pomodoroState.value = result.nextUiState
+                    _xpPulse.value = if (result.wasBreak) {
+                        if (result.skippedBlockedAppsDuringRest && result.grantedSeconds > 0L) {
+                            XpPulseEvent(
+                                xpDelta = 0,
+                                label = "Rest complete • +${formatMinutesOrSeconds(result.grantedSeconds)} stacked for skipping apps!"
+                            )
+                        } else {
+                            XpPulseEvent(xpDelta = 0, label = "Rest finished • Ready to focus")
+                        }
+                    } else {
                         XpPulseEvent(
                             xpDelta = 0,
-                            label = "Rest complete • +${formatMinutesOrSeconds(result.grantedSeconds)} stacked for skipping apps!"
+                            label = "Focus complete • +${formatMinutesOrSeconds(result.grantedSeconds)} stacked in bank"
                         )
-                    } else {
-                        XpPulseEvent(xpDelta = 0, label = "Rest finished • Ready to focus")
                     }
                 } else {
-                    XpPulseEvent(
-                        xpDelta = 0,
-                        label = "Focus complete • +${formatMinutesOrSeconds(result.grantedSeconds)} stacked in bank"
-                    )
+                    _pomodoroState.value = withContext(Dispatchers.IO) { timerStore.readSnapshot().uiState }
+                    allowanceStore.refreshState()
                 }
-            } else {
-                _pomodoroState.value = timerStore.readSnapshot().uiState
-                allowanceStore.refreshState()
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                Log.w(TAG, "Failed to finalize expired Pomodoro interval; timer remains recoverable", err)
+                _pomodoroState.value = withContext(Dispatchers.IO) { timerStore.readSnapshot().uiState }
+                _xpPulse.value = XpPulseEvent(
+                    xpDelta = 0,
+                    label = "Timer finished • Save pending, please retry"
+                )
             }
         }
     }
@@ -1567,7 +1682,96 @@ class MonoliteViewModel(application: Application) : AndroidViewModel(application
     override fun onCleared() {
         timerJob?.cancel()
         habitTimerJob?.cancel()
+        habitRolloverFlushJob?.cancel()
+        autoResetRetryJob?.cancel()
         super.onCleared()
+    }
+
+    companion object {
+        private const val TAG = "MonoliteViewModel"
+    }
+
+    /**
+     * Prevents every 1-second habit timer tick from spawning another coroutine waiting behind
+     * habitRolloverFlushMutex during persistent DB failures (#37).
+     */
+    internal class SingleFlightRolloverScheduler(
+        private val baseBackoffMs: Long = 1_000L,
+        private val maxBackoffMs: Long = 60_000L
+    ) {
+        private val lock = Any()
+        private var inFlight = false
+        var consecutiveFailures: Int = 0
+            private set
+        var nextAllowedAtElapsedMs: Long = 0L
+            private set
+
+        fun tryAcquire(nowElapsedMs: Long, force: Boolean = false): Boolean {
+            synchronized(lock) {
+                if (inFlight) return false
+                if (!force && nowElapsedMs < nextAllowedAtElapsedMs) return false
+                inFlight = true
+                return true
+            }
+        }
+
+        fun release(nowElapsedMs: Long, hasRemainingPending: Boolean) {
+            synchronized(lock) {
+                inFlight = false
+                if (hasRemainingPending) {
+                    consecutiveFailures += 1
+                    val shift = (consecutiveFailures - 1).coerceAtMost(10)
+                    val backoffMs = (baseBackoffMs * (1L shl shift)).coerceAtMost(maxBackoffMs)
+                    nextAllowedAtElapsedMs = nowElapsedMs + backoffMs
+                } else {
+                    consecutiveFailures = 0
+                    nextAllowedAtElapsedMs = 0L
+                }
+            }
+        }
+    }
+
+    /**
+     * Single-flight bounded exponential retry coordinator for automatic cycle resets (#38).
+     */
+    internal class AutoResetRetryState(
+        private val baseDelayMs: Long = 2_000L,
+        private val maxDelayMs: Long = 60_000L,
+        private val maxRetries: Int = 5
+    ) {
+        private val lock = Any()
+        private var inFlight = false
+        var attemptCount: Int = 0
+            private set
+
+        fun tryAcquire(): Boolean {
+            synchronized(lock) {
+                if (inFlight) return false
+                inFlight = true
+                return true
+            }
+        }
+
+        fun markSuccess() {
+            synchronized(lock) {
+                attemptCount = 0
+            }
+        }
+
+        fun recordFailureAndNextDelayMs(): Long? {
+            synchronized(lock) {
+                attemptCount += 1
+                if (attemptCount > maxRetries) return null
+                val shift = (attemptCount - 1).coerceAtMost(8)
+                return (baseDelayMs * (1L shl shift)).coerceAtMost(maxDelayMs)
+            }
+        }
+
+        fun release() {
+            synchronized(lock) {
+                inFlight = false
+            }
+        }
     }
 
     fun toggleBlockedApp(app: InstalledAppInfo, blocked: Boolean) {

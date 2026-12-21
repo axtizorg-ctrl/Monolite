@@ -10,6 +10,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Build
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -216,6 +217,10 @@ class WhiteNoisePlayer(context: Context) {
             jobToJoin = playJob
         }
         stop()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            // Never block the UI thread with runBlocking; stop() already paused the track and cancelled the job.
+            return
+        }
         if (jobToJoin != null && !jobToJoin.isCompleted) {
             runCatching {
                 kotlinx.coroutines.runBlocking {

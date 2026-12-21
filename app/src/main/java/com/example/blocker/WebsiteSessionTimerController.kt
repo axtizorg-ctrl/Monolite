@@ -111,9 +111,11 @@ class WebsiteSessionTimerController(
 
             return when (snapshot) {
                 BrowserSiteSnapshot.DeviceLockedOrOff -> {
-                    isPaused = trackedBlockedDomain != null
+                    val previousDomain = trackedBlockedDomain
+                    trackedBlockedDomain = null
+                    isPaused = previousDomain != null
                     lastPresenceState = WebsitePresenceState.PAUSED_DEVICE_LOCKED
-                    WebsiteTimerTickAction.Pause(lastPresenceState, trackedBlockedDomain)
+                    WebsiteTimerTickAction.Pause(lastPresenceState, previousDomain)
                 }
                 BrowserSiteSnapshot.OwnAppForeground -> {
                     isPaused = trackedBlockedDomain != null
@@ -121,35 +123,47 @@ class WebsiteSessionTimerController(
                     WebsiteTimerTickAction.Pause(lastPresenceState, trackedBlockedDomain)
                 }
                 BrowserSiteSnapshot.TransientOverlay -> {
-                    // Preserve existing session state while IME/permission dialogs briefly float over the browser
-                    if (trackedBlockedDomain != null && trackedBrowserPackage != null) {
+                    // Only continue ticking across transient IME/permission overlays when the user was
+                    // actively unpaused on a confirmed blocked site — never after visiting a safe site,
+                    // New Tab, Monolite, another app, or while the screen is locked.
+                    val activeBrowser = trackedBrowserPackage
+                    val activeDomain = trackedBlockedDomain
+                    if (lastPresenceState == WebsitePresenceState.ON_BLOCKED_SITE &&
+                        !isPaused &&
+                        activeDomain != null &&
+                        activeBrowser != null
+                    ) {
                         if (canOpenBlockedNow) {
-                            isPaused = false
-                            lastPresenceState = WebsitePresenceState.ON_BLOCKED_SITE
                             WebsiteTimerTickAction.TickConsumeOneSecond(
-                                browserPackage = trackedBrowserPackage!!,
-                                matchedDomain = trackedBlockedDomain!!,
-                                displayHost = trackedBlockedDomain!!
+                                browserPackage = activeBrowser,
+                                matchedDomain = activeDomain,
+                                displayHost = activeDomain
                             )
                         } else {
-                            WebsiteTimerTickAction.Pause(lastPresenceState, trackedBlockedDomain)
+                            WebsiteTimerTickAction.Pause(lastPresenceState, activeDomain)
                         }
+                    } else if (lastPresenceState != WebsitePresenceState.IDLE) {
+                        WebsiteTimerTickAction.Pause(lastPresenceState, activeDomain)
                     } else {
                         WebsiteTimerTickAction.Idle
                     }
                 }
                 is BrowserSiteSnapshot.OtherApp -> {
-                    isPaused = trackedBlockedDomain != null
+                    val previousDomain = trackedBlockedDomain
+                    trackedBlockedDomain = null
+                    isPaused = previousDomain != null
                     lastPresenceState = WebsitePresenceState.PAUSED_LEFT_BROWSER
-                    WebsiteTimerTickAction.Pause(lastPresenceState, trackedBlockedDomain)
+                    WebsiteTimerTickAction.Pause(lastPresenceState, previousDomain)
                 }
                 is BrowserSiteSnapshot.NoUrlInBrowser -> {
                     // e.g. New Tab page, tab switcher, or unreadable toolbar with no hidden URL text.
                     // Never burn the user's stacked screentime when we cannot confirm they are on the blocked site.
                     trackedBrowserPackage = snapshot.browserPackage
-                    isPaused = trackedBlockedDomain != null
+                    val previousDomain = trackedBlockedDomain
+                    trackedBlockedDomain = null
+                    isPaused = previousDomain != null
                     lastPresenceState = WebsitePresenceState.PAUSED_NEW_TAB_OR_UNKNOWN
-                    WebsiteTimerTickAction.Pause(lastPresenceState, trackedBlockedDomain)
+                    WebsiteTimerTickAction.Pause(lastPresenceState, previousDomain)
                 }
                 is BrowserSiteSnapshot.UrlVisible -> {
                     evaluateUrlLocked(
@@ -184,10 +198,13 @@ class WebsiteSessionTimerController(
         trackedBrowserPackage = browserPackage
         val matchedRule = DomainMatcher.findMatchingRuleForUrl(url, enabledRules)
         if (matchedRule == null || !scheduleActivePredicate(matchedRule, nowWallMs)) {
-            // User navigated to a safe website (or schedule ended): pause timer immediately.
+            // User navigated to a safe website (or schedule ended): clear stale blocked domain
+            // and pause immediately so overlays/keyboards on safe pages can never burn allowance.
+            val previousDomain = trackedBlockedDomain
+            trackedBlockedDomain = null
             isPaused = true
             lastPresenceState = WebsitePresenceState.PAUSED_SAFE_SITE
-            return WebsiteTimerTickAction.Pause(WebsitePresenceState.PAUSED_SAFE_SITE, trackedBlockedDomain)
+            return WebsiteTimerTickAction.Pause(WebsitePresenceState.PAUSED_SAFE_SITE, previousDomain)
         }
 
         trackedBlockedDomain = matchedRule.domain

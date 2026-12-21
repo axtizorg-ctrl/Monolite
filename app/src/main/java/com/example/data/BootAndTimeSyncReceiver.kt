@@ -3,14 +3,11 @@ package com.example.data
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 
 /**
- * Restores active Pomodoro timer alarms, reconciles expired intervals, and checks cycle rollovers
- * after device reboot, manual time/timezone changes, or app updates.
+ * Restores active Pomodoro timer alarms, reconciles expired intervals, updates exact/inexact
+ * scheduling when alarm permission changes, and checks cycle rollovers after device reboot,
+ * manual time/timezone changes, or app updates.
  */
 class BootAndTimeSyncReceiver : BroadcastReceiver() {
 
@@ -20,12 +17,18 @@ class BootAndTimeSyncReceiver : BroadcastReceiver() {
 
         val pendingResult = goAsync()
         val appContext = context.applicationContext
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            try {
-                val timerStore = PomodoroTimerStore.getInstance(appContext)
-                timerStore.onDeviceBootOrTimeSync()
-                PomodoroCompletionCoordinator.completeExpiredIfNeeded(appContext)
+        val isPermissionChange = action == ACTION_EXACT_ALARM_PERMISSION_CHANGED
 
+        BroadcastAsyncRunner.runBounded(
+            tag = TAG,
+            pendingResult = pendingResult,
+            timeoutMs = BroadcastAsyncRunner.DEFAULT_BROADCAST_TIMEOUT_MS
+        ) {
+            val timerStore = PomodoroTimerStore.getInstance(appContext)
+            timerStore.onDeviceBootOrTimeSync()
+            PomodoroCompletionCoordinator.completeExpiredIfNeeded(appContext)
+
+            if (!isPermissionChange) {
                 val db = MonoliteDatabase.getInstance(appContext)
                 val repo = MonoliteRepository(
                     context = appContext,
@@ -33,18 +36,20 @@ class BootAndTimeSyncReceiver : BroadcastReceiver() {
                     database = db
                 )
                 repo.checkAndPerformCycleResets()
-            } finally {
-                pendingResult.finish()
             }
         }
     }
 
     companion object {
-        private val ALLOWED_ACTIONS = setOf(
+        private const val TAG = "BootAndTimeSyncRcvr"
+        private const val ACTION_EXACT_ALARM_PERMISSION_CHANGED =
+            "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED"
+        internal val ALLOWED_ACTIONS = setOf(
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
-            Intent.ACTION_MY_PACKAGE_REPLACED
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            ACTION_EXACT_ALARM_PERMISSION_CHANGED
         )
     }
 }

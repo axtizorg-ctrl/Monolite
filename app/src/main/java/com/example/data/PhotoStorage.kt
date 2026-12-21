@@ -42,46 +42,52 @@ object PhotoStorage {
                     inSampleSize = sampleSize
                     inPreferredConfig = Bitmap.Config.ARGB_8888
                 }
-                val decoded = resolver.openInputStream(sourceUri)?.use { input ->
-                    BitmapFactory.decodeStream(input, null, decodeOpts)
-                } ?: return@runCatching null
+                var decoded: Bitmap? = null
+                var finalBitmap: Bitmap? = null
+                try {
+                    val loaded = resolver.openInputStream(sourceUri)?.use { input ->
+                        BitmapFactory.decodeStream(input, null, decodeOpts)
+                    } ?: return@runCatching null
+                    decoded = loaded
 
-                val orientation = runCatching {
-                    resolver.openInputStream(sourceUri)?.use { exifStream ->
-                        ExifInterface(exifStream).getAttributeInt(
-                            ExifInterface.TAG_ORIENTATION,
-                            ExifInterface.ORIENTATION_NORMAL
-                        )
-                    } ?: ExifInterface.ORIENTATION_NORMAL
-                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+                    val orientation = runCatching {
+                        resolver.openInputStream(sourceUri)?.use { exifStream ->
+                            ExifInterface(exifStream).getAttributeInt(
+                                ExifInterface.TAG_ORIENTATION,
+                                ExifInterface.ORIENTATION_NORMAL
+                            )
+                        } ?: ExifInterface.ORIENTATION_NORMAL
+                    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
-                val finalBitmap = applyExifAndScale(decoded, orientation, MAX_PHOTO_DIMENSION_PX)
+                    val transformed = applyExifAndScale(loaded, orientation, MAX_PHOTO_DIMENSION_PX)
+                    finalBitmap = transformed
 
-                val dir = File(context.filesDir, "routine_photos").apply { mkdirs() }
-                val destination = File(dir, "routine_${routineId}_${clock.nowMillis()}.jpg")
-                val writeSuccess = runCatching {
-                    destination.outputStream().use { output ->
-                        finalBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)
+                    val dir = File(context.filesDir, "routine_photos").apply { mkdirs() }
+                    val destination = File(dir, "routine_${routineId}_${clock.nowMillis()}.jpg")
+                    val writeSuccess = runCatching {
+                        destination.outputStream().use { output ->
+                            transformed.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)
+                        }
+                    }.getOrDefault(false)
+
+                    if (!writeSuccess || !destination.exists() || destination.length() <= 0L) {
+                        destination.delete()
+                        return@runCatching null
                     }
-                }.getOrDefault(false)
 
-                if (finalBitmap !== decoded && !finalBitmap.isRecycled) {
-                    finalBitmap.recycle()
+                    dir.listFiles()
+                        ?.filter { it.name.startsWith("routine_${routineId}_") && it.absolutePath != destination.absolutePath }
+                        ?.forEach { it.delete() }
+
+                    destination.absolutePath
+                } finally {
+                    finalBitmap?.let { bmp ->
+                        if (bmp !== decoded && !bmp.isRecycled) bmp.recycle()
+                    }
+                    decoded?.let { bmp ->
+                        if (!bmp.isRecycled) bmp.recycle()
+                    }
                 }
-                if (!decoded.isRecycled) {
-                    decoded.recycle()
-                }
-
-                if (!writeSuccess || !destination.exists() || destination.length() <= 0L) {
-                    destination.delete()
-                    return@runCatching null
-                }
-
-                dir.listFiles()
-                    ?.filter { it.name.startsWith("routine_${routineId}_") && it.absolutePath != destination.absolutePath }
-                    ?.forEach { it.delete() }
-
-                destination.absolutePath
             }.getOrNull()
         }
 

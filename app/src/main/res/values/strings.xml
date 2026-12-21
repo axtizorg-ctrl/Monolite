@@ -1,5 +1,5 @@
-<resources>
-    <string name="app_name">Monolite</string>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="app_name" translatable="false" tools:ignore="Typos">Monolite</string>
     <string name="nav_routines">Routines</string>
     <string name="nav_tasks">Tasks</string>
     <string name="nav_habits">Habits</string>
@@ -32,8 +32,6 @@
     <string name="nav_close_menu">Close menu</string>
     <string name="nav_more_hint">Long-press any dock tab to customize</string>
     <string name="nav_live_preview">LIVE DOCK PREVIEW</string>
-    <string name="routines_title">Monolite</string>
-    <string name="routines_subtitle">Discipline, distilled.</string>
     <string name="new_routine">New Routine</string>
     <string name="new_task">Add Task</string>
     <string name="tab_progress">Ring</string>
@@ -41,12 +39,10 @@
     <string name="upload_photo">Upload Photo</string>
     <string name="change_photo">Change Photo</string>
     <string name="evaluate_day">Evaluate Day</string>
-    <string name="daily_log">Daily Log</string>
-    <string name="reset_day_tasks">Reset Checkboxes</string>
     <string name="no_tasks_yet">No tasks yet</string>
     <string name="no_routines_yet">No routines created yet</string>
     <string name="no_evaluations_yet">No daily evaluations logged yet</string>
-    <string name="accessibility_service_label">Monolite Focus Shield</string>
+    <string name="accessibility_service_label" translatable="false" tools:ignore="Typos">Monolite Focus Shield</string>
     <string name="accessibility_service_description">Detects foreground app switches for apps you choose to lock and reads only the address bar URL in supported browsers to block distracting websites on-device until you spend stacked focus time. Never reads passwords, web page body text, or personal content, and never sends data off-device.</string>
     <string name="alarm_accept">Accept</string>
     <string name="alarm_accept_and_open">Accept &amp; Open Focus</string>
@@ -55,6 +51,10 @@
     <string name="alarm_noise_stopped">Brown / white noise stopped</string>
     <string name="routines_tab_today">Today</string>
     <string name="routines_tab_all">All Routines</string>
-    <string name="new_folder">New Folder</string>
+    <string name="accessibility_disclosure_title">Focus Shield Accessibility Disclosure</string>
+    <string name="accessibility_disclosure_body" tools:ignore="Typos">Monolite uses Android\'s Accessibility Service solely to enforce the app and website locks you configure:\n\n• Foreground apps: Detects when an app you selected to lock opens so Focus Shield can pause access until you spend stacked focus time.\n• Browser address bar only: Reads the URL bar in supported browsers to block domains you add and pause/resume timed unlock passes.\n\nMonolite never reads passwords, messages, web page body text, or financial data, and operates completely offline with zero data leaving your device. You can disable this permission anytime in Android Settings.</string>
+    <string name="accessibility_disclosure_agree">Agree &amp; Open Settings</string>
+    <string name="accessibility_disclosure_decline">Not Now</string>
+    <string name="accessibility_inline_disclosure" tools:ignore="Typos">Monolite detects foreground packages for apps you lock and reads only supported browser address bars — never passwords, page text, or personal data, and never leaves your device.</string>
     <string name="ungrouped_routines">Unscheduled</string>
 </resources>

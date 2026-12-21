@@ -75,6 +75,7 @@ import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Timer
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -86,7 +87,10 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.res.stringResource
+import com.example.R
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -201,6 +205,7 @@ fun FocusScreen(
     var showCustomPresetDialog by remember { mutableStateOf(false) }
     var showCustomRatioDialog by remember { mutableStateOf(false) }
     var showSpendBankDialog by remember { mutableStateOf(false) }
+    var showAccessibilityDisclosure by remember { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var customDomainInput by rememberSaveable { mutableStateOf("") }
     var customIncludeSubdomains by rememberSaveable { mutableStateOf(true) }
@@ -274,7 +279,11 @@ fun FocusScreen(
     }
 
     val openAccessibilitySettings = {
-        OemCompatibilityHelper.openAccessibilitySettingsSafely(context)
+        if (focusState.isAccessibilityEnabled) {
+            OemCompatibilityHelper.openAccessibilitySettingsSafely(context)
+        } else {
+            showAccessibilityDisclosure = true
+        }
     }
 
     val openAppInfoSettings = {
@@ -510,7 +519,9 @@ fun FocusScreen(
                         hasNotificationPermission = hasNotificationPermission,
                         onRequestNotificationPermission = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                runCatching {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
                             }
                         },
                         onOpenAppNotificationSettings = openAppInfoSettings,
@@ -527,7 +538,9 @@ fun FocusScreen(
                                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                             ) {
                                 promptedNotifOnce = true
-                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                runCatching {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
                             }
                             onToggleRunning()
                         },
@@ -586,7 +599,9 @@ fun FocusScreen(
                         hasNotificationPermission = hasNotificationPermission,
                         onRequestNotificationPermission = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                runCatching {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
                             }
                         },
                         searchQuery = searchQuery,
@@ -666,6 +681,53 @@ fun FocusScreen(
             onSpendExactSeconds = { secs ->
                 onSpendStackedSeconds(secs)
                 showSpendBankDialog = false
+            }
+        )
+    }
+
+    if (showAccessibilityDisclosure) {
+        AlertDialog(
+            onDismissRequest = { showAccessibilityDisclosure = false },
+            containerColor = ObsidianElevated,
+            titleContentColor = PureLumen,
+            textContentColor = SilverText,
+            title = {
+                Text(
+                    text = stringResource(R.string.accessibility_disclosure_title),
+                    style = MaterialTheme.typography.titleMedium
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.accessibility_disclosure_body),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SilverText
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showAccessibilityDisclosure = false },
+                    modifier = Modifier.testTag("accessibility_disclosure_decline_button")
+                ) {
+                    Text(
+                        text = stringResource(R.string.accessibility_disclosure_decline),
+                        color = SilverText
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showAccessibilityDisclosure = false
+                        OemCompatibilityHelper.openAccessibilitySettingsSafely(context)
+                    },
+                    modifier = Modifier.testTag("accessibility_disclosure_agree_button")
+                ) {
+                    Text(
+                        text = stringResource(R.string.accessibility_disclosure_agree),
+                        color = PureLumen
+                    )
+                }
             }
         )
     }
@@ -1979,7 +2041,7 @@ private fun AppBlockerTabContent(
                         )
                         if (!focusState.isAccessibilityEnabled) {
                             Text(
-                                text = "Monolite only checks foreground app packages and never reads screen text, passwords, or financial data.",
+                                text = stringResource(R.string.accessibility_inline_disclosure),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = SilverText
                             )

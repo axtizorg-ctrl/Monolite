@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.TextUtils
+import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.InputMethodManager
@@ -26,15 +27,22 @@ import com.example.data.PomodoroCompletionCoordinator
 import com.example.data.PomodoroTimerStore
 import com.example.data.ScreenAllowanceStore
 import com.example.data.SystemMonoliteClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -69,23 +77,29 @@ class MonoliteBlockerService : AccessibilityService() {
     private var knownBrowserPackages: Set<String> = DEFAULT_BROWSER_PACKAGES
 
     private var monitorJob: Job? = null
+    private var blockedAppsObserverJob: Job? = null
+    private var blockedDomainsObserverJob: Job? = null
     private val tickerWakeChannel = Channel<Unit>(Channel.CONFLATED)
     private var screenReceiverRegistered = false
-    private val shieldLock = Any()
     private val evaluationMutex = Mutex()
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    @Volatile
-    private var lastShieldLaunchAt = 0L
+    private val shieldLaunchTracker = ShieldLaunchTracker(
+        successCooldownMs = SHIELD_COOLDOWN_MS,
+        failureBackoffMs = FAILED_LAUNCH_RETRY_BACKOFF_MS
+    )
+    private val closeSiteSuppression = CloseSiteSuppressionState()
+    private var closeSiteBackRunnable: Runnable? = null
+    private var closeSiteVerifyRunnable: Runnable? = null
 
-    @Volatile
-    private var lastShieldPackage: String? = null
-
-    @Volatile
-    private var lastImeRefreshAt = 0L
-
-    @Volatile
-    private var lastBrowserRefreshAt = 0L
+    private val imeRefreshThrottle = RefreshThrottleState(
+        successIntervalMs = IME_REFRESH_INTERVAL_MS,
+        failureBackoffMs = REFRESH_RETRY_BACKOFF_MS
+    )
+    private val browserRefreshThrottle = RefreshThrottleState(
+        successIntervalMs = BROWSER_REFRESH_INTERVAL_MS,
+        failureBackoffMs = REFRESH_RETRY_BACKOFF_MS
+    )
 
     @Volatile
     private var lastContentCheckPkg: String? = null
@@ -118,7 +132,29 @@ class MonoliteBlockerService : AccessibilityService() {
                 Intent.ACTION_USER_PRESENT -> {
                     tickerWakeChannel.trySend(Unit)
                     val pkg = currentForegroundPackage
-                    if (pkg != null && isPackageKnownBrowser(pkg) && ::websiteEngine.isInitialized && websiteEngine.hasActiveRules()) {
+                    if (pkg != null && blockedApps.containsKey(pkg)) {
+                        val timerStore = PomodoroTimerStore.getInstance(this@MonoliteBlockerService)
+                        val allowance = ScreenAllowanceStore.getInstance(this@MonoliteBlockerService)
+                        allowance.refreshState()
+                        if (timerStore.readSnapshot().hasExpiredJustNow) {
+                            serviceScope.launch {
+                                PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
+                                allowance.refreshState()
+                                if (shouldLaunchAppShield(
+                                        blockedPkg = pkg,
+                                        currentForegroundPkg = currentForegroundPackage,
+                                        isBlockedRuleActive = blockedApps.containsKey(pkg),
+                                        canOpenBlockedNow = allowance.canOpenBlockedAppNow(),
+                                        isDeviceAwakeAndUnlocked = isDeviceAwakeAndUnlocked()
+                                    )
+                                ) {
+                                    launchShield(pkg, blockedApps[pkg] ?: pkg)
+                                }
+                            }
+                        } else if (!allowance.canOpenBlockedAppNow()) {
+                            launchShield(pkg, blockedApps[pkg] ?: pkg)
+                        }
+                    } else if (pkg != null && isPackageKnownBrowser(pkg) && ::websiteEngine.isInitialized && websiteEngine.hasActiveRules()) {
                         evaluateForegroundBrowser(pkg, className = null, bypassThrottle = true)
                     }
                 }
@@ -142,17 +178,31 @@ class MonoliteBlockerService : AccessibilityService() {
         }
 
         val dao = MonoliteDatabase.getInstance(this).monoliteDao()
-        serviceScope.launch {
-            PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
-            dao.observeBlockedApps().collect { list ->
+        blockedAppsObserverJob?.cancel()
+        blockedAppsObserverJob = serviceScope.launch {
+            try {
+                PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                Log.w(TAG, "Initial Pomodoro expiry reconciliation failed; continuing app observer", err)
+            }
+            observeWithRecovery(
+                tag = "blocked_apps",
+                flowProvider = { dao.observeBlockedApps() }
+            ).collect { list ->
                 val map = list.associate { it.packageName to it.appName }
                 blockedApps = map
                 hasBlockedApps.value = map.isNotEmpty()
                 tickerWakeChannel.trySend(Unit)
             }
         }
-        serviceScope.launch {
-            dao.observeBlockedDomains().collect { rules ->
+        blockedDomainsObserverJob?.cancel()
+        blockedDomainsObserverJob = serviceScope.launch {
+            observeWithRecovery(
+                tag = "blocked_domains",
+                flowProvider = { dao.observeBlockedDomains() }
+            ).collect { rules ->
                 websiteEngine.updateRules(rules)
                 publishWebsiteStatus()
                 val fgPkg = currentForegroundPackage
@@ -222,11 +272,7 @@ class MonoliteBlockerService : AccessibilityService() {
         val previousPkg = currentForegroundPackage
         currentForegroundPackage = pkg
         if (previousPkg != pkg) {
-            synchronized(shieldLock) {
-                if (pkg != lastShieldPackage) {
-                    lastShieldPackage = null
-                }
-            }
+            shieldLaunchTracker.clearForPackageSwitch(pkg)
         }
 
         val isBrowser = isPackageKnownBrowser(pkg)
@@ -248,7 +294,14 @@ class MonoliteBlockerService : AccessibilityService() {
                 serviceScope.launch {
                     PomodoroCompletionCoordinator.completeExpiredIfNeeded(this@MonoliteBlockerService)
                     allowance.refreshState()
-                    if (!allowance.canOpenBlockedAppNow()) {
+                    val stillBlocked = shouldLaunchAppShield(
+                        blockedPkg = pkg,
+                        currentForegroundPkg = currentForegroundPackage,
+                        isBlockedRuleActive = blockedApps.containsKey(pkg),
+                        canOpenBlockedNow = allowance.canOpenBlockedAppNow(),
+                        isDeviceAwakeAndUnlocked = isDeviceAwakeAndUnlocked()
+                    )
+                    if (stillBlocked) {
                         launchShield(pkg, blockedApps[pkg] ?: pkg)
                     }
                 }
@@ -324,11 +377,33 @@ class MonoliteBlockerService : AccessibilityService() {
 
                 when (result) {
                     is WebsiteEvaluationResult.Block -> {
+                        val canLaunchNow = shouldLaunchWebsiteShield(
+                            expectedBrowserPkg = browserPackage,
+                            currentForegroundPkg = currentForegroundPackage,
+                            isDeviceAwakeAndUnlocked = isDeviceAwakeAndUnlocked(),
+                            suppressUntilElapsedMs = suppressShieldUntilElapsedMs,
+                            nowElapsedMs = clock.elapsedRealtimeMillis(),
+                            canOpenBlockedNow = allowance.canOpenBlockedAppNow()
+                        )
+                        if (!canLaunchNow) {
+                            websiteEngine.onShieldLaunchOutcome(
+                                domain = result.rule.domain,
+                                launched = false,
+                                wasSkippedBeforeLaunch = true
+                            )
+                            return@withLock
+                        }
                         lastExtractionState = UrlExtractionState.VERIFIED_URL
                         lastBlockedWebsiteDomain = result.rule.domain
                         websiteTimerController.clearSession()
                         allowance.clearActiveWebsiteBrowserSession()
-                        launchWebsiteShieldInternal(result.rule.domain, browserPackage)
+                        val launched = launchWebsiteShieldInternal(result.rule.domain, browserPackage)
+                        websiteEngine.onShieldLaunchOutcome(
+                            domain = result.rule.domain,
+                            launched = launched,
+                            wasSkippedBeforeLaunch = false,
+                            failureBackoffMs = FAILED_LAUNCH_RETRY_BACKOFF_MS
+                        )
                     }
                     is WebsiteEvaluationResult.Allow -> {
                         when (result.reason) {
@@ -384,9 +459,7 @@ class MonoliteBlockerService : AccessibilityService() {
         if (::websiteEngine.isInitialized) {
             websiteEngine.clearShieldCooldown()
         }
-        synchronized(shieldLock) {
-            lastShieldPackage = null
-        }
+        shieldLaunchTracker.clearAll()
         val fgPkg = currentForegroundPackage ?: return
         if (!isDeviceAwakeAndUnlocked()) return
 
@@ -443,6 +516,9 @@ class MonoliteBlockerService : AccessibilityService() {
             activeRuleCount = if (::websiteEngine.isInitialized) websiteEngine.activeRuleCount() else 0,
             blockedCountToday = if (::websiteEngine.isInitialized) websiteEngine.getBlockedCountToday() else 0
         )
+        blockedAppsObserverJob?.cancel()
+        blockedDomainsObserverJob?.cancel()
+        cancelPendingCloseSiteCallbacks()
         mainHandler.removeCallbacksAndMessages(null)
         unregisterScreenStateReceiver()
         tickerWakeChannel.close()
@@ -472,25 +548,40 @@ class MonoliteBlockerService : AccessibilityService() {
 
     private fun refreshImePackagesIfNeeded(force: Boolean = false) {
         val now = clock.elapsedRealtimeMillis()
-        if (!force && now - lastImeRefreshAt < 60_000L) return
-        lastImeRefreshAt = now
+        if (!imeRefreshThrottle.tryStart(now, force)) return
         serviceScope.launch {
-            runCatching {
+            var succeeded = false
+            try {
                 val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                val imePkgs = imm?.enabledInputMethodList?.mapNotNull { it.packageName }.orEmpty()
+                    ?: throw IllegalStateException("InputMethodManager unavailable")
+                val imePkgs = imm.enabledInputMethodList.mapNotNull { it.packageName }
                 transientOverlayPackages = DEFAULT_TRANSIENT_PACKAGES + imePkgs
+                succeeded = true
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                Log.w(TAG, "Failed to refresh enabled IME packages; will retry after backoff", err)
+            } finally {
+                imeRefreshThrottle.finish(clock.elapsedRealtimeMillis(), succeeded)
             }
         }
     }
 
     private fun refreshBrowserPackagesIfNeeded(force: Boolean = false) {
         val now = clock.elapsedRealtimeMillis()
-        if (!force && now - lastBrowserRefreshAt < 120_000L) return
-        lastBrowserRefreshAt = now
+        if (!browserRefreshThrottle.tryStart(now, force)) return
         serviceScope.launch {
-            runCatching {
+            var succeeded = false
+            try {
                 val discovered = discoverInstalledBrowserPackages(this@MonoliteBlockerService)
                 knownBrowserPackages = DEFAULT_BROWSER_PACKAGES + discovered
+                succeeded = true
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                Log.w(TAG, "Failed to refresh installed browser packages; will retry after backoff", err)
+            } finally {
+                browserRefreshThrottle.finish(clock.elapsedRealtimeMillis(), succeeded)
             }
         }
     }
@@ -500,11 +591,16 @@ class MonoliteBlockerService : AccessibilityService() {
     }
 
     private fun isDeviceAwakeAndUnlocked(): Boolean {
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val isInteractive = pm?.isInteractive ?: true
-        if (!isInteractive) return false
-        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-        return km?.isKeyguardLocked != true
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val isInteractive = pm?.isInteractive ?: true
+            if (!isInteractive) return false
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            km?.isKeyguardLocked != true
+        } catch (err: RuntimeException) {
+            Log.w(TAG, "Unable to inspect power/keyguard state; assuming locked safely", err)
+            false
+        }
     }
 
     private fun startForegroundUsageTicker() {
@@ -557,9 +653,8 @@ class MonoliteBlockerService : AccessibilityService() {
 
                 allowance.refreshState()
                 val latestPkg = currentForegroundPackage
-                val stillApp = latestPkg != null && blockedApps.containsKey(latestPkg)
 
-                if (stillApp && latestPkg != null) {
+                if (latestPkg != null && blockedApps.containsKey(latestPkg)) {
                     if (!allowance.canOpenBlockedAppNow()) {
                         launchShield(latestPkg, blockedApps[latestPkg] ?: latestPkg)
                     } else {
@@ -709,18 +804,28 @@ class MonoliteBlockerService : AccessibilityService() {
         }
     }
 
+    private fun cancelPendingCloseSiteCallbacks() {
+        closeSiteBackRunnable?.let { mainHandler.removeCallbacks(it) }
+        closeSiteVerifyRunnable?.let { mainHandler.removeCallbacks(it) }
+        closeSiteBackRunnable = null
+        closeSiteVerifyRunnable = null
+    }
+
     private fun scheduleCloseBlockedWebsite(domain: String?, browserPackage: String?) {
         val targetBrowser = browserPackage?.takeIf { it.isNotBlank() } ?: lastForegroundBrowser
         val normalizedDomain = domain?.trim()?.lowercase(java.util.Locale.US)?.takeIf { it.isNotBlank() }
-        suppressShieldUntilElapsedMs = clock.elapsedRealtimeMillis() + CLOSE_SITE_SUPPRESS_MS
+        val token = closeSiteSuppression.beginClose(clock.elapsedRealtimeMillis(), CLOSE_SITE_SUPPRESS_MS)
+        suppressShieldUntilElapsedMs = closeSiteSuppression.suppressUntilElapsedMs
+        cancelPendingCloseSiteCallbacks()
         websiteTimerController.clearSession()
         ScreenAllowanceStore.getInstance(this).clearActiveWebsiteBrowserSession()
         if (::websiteEngine.isInitialized) {
             websiteEngine.clearShieldCooldown()
         }
 
-        mainHandler.postDelayed({
-            if (activeServiceInstance !== this) return@postDelayed
+        val backRunnable = Runnable {
+            if (activeServiceInstance !== this || !closeSiteSuppression.isCurrentToken(token)) return@Runnable
+            closeSiteBackRunnable = null
             val root = runCatching { rootInActiveWindow }.getOrNull()
             val activePkg = root?.packageName?.toString()
             if (root != null) recycleNodeCompat(root)
@@ -734,39 +839,60 @@ class MonoliteBlockerService : AccessibilityService() {
                 performGlobalAction(GLOBAL_ACTION_BACK)
                 // Safety net: if a redirect loop or single-tab deep link keeps the blocked site open,
                 // step out to Home so the user is never trapped on the blocked page.
-                mainHandler.postDelayed({
-                    if (activeServiceInstance !== this) return@postDelayed
-                    val checkPkg = targetBrowser ?: activePkg ?: return@postDelayed
+                val verifyRunnable = Runnable {
+                    if (activeServiceInstance !== this || !closeSiteSuppression.isCurrentToken(token)) return@Runnable
+                    closeSiteVerifyRunnable = null
+                    val checkPkg = targetBrowser ?: activePkg ?: run {
+                        if (closeSiteSuppression.clearIfCurrent(token)) {
+                            suppressShieldUntilElapsedMs = 0L
+                        }
+                        return@Runnable
+                    }
                     val checkSnap = inspectCurrentBrowserOnMainThread(checkPkg)
+                    val activeRules = if (::websiteEngine.isInitialized) websiteEngine.getActiveRules() else emptyList()
                     val stillBlocked = when (checkSnap) {
                         is BrowserSiteSnapshot.UrlVisible -> {
                             normalizedDomain != null &&
-                                DomainMatcher.findMatchingRuleForUrl(checkSnap.url, websiteEngine.getActiveRules())?.domain == normalizedDomain
+                                DomainMatcher.findMatchingRuleForUrl(checkSnap.url, activeRules)?.domain == normalizedDomain
                         }
                         is BrowserSiteSnapshot.UrlHiddenButPresent -> {
                             normalizedDomain != null &&
-                                DomainMatcher.findMatchingRuleForUrl(checkSnap.url, websiteEngine.getActiveRules())?.domain == normalizedDomain
+                                DomainMatcher.findMatchingRuleForUrl(checkSnap.url, activeRules)?.domain == normalizedDomain
                         }
                         else -> false
                     }
                     if (stillBlocked) {
                         performGlobalAction(GLOBAL_ACTION_HOME)
                     }
-                    suppressShieldUntilElapsedMs = 0L
-                }, CLOSE_SITE_VERIFY_DELAY_MS)
+                    if (closeSiteSuppression.clearIfCurrent(token)) {
+                        suppressShieldUntilElapsedMs = 0L
+                    }
+                }
+                closeSiteVerifyRunnable = verifyRunnable
+                mainHandler.postDelayed(verifyRunnable, CLOSE_SITE_VERIFY_DELAY_MS)
             } else {
-                suppressShieldUntilElapsedMs = 0L
+                if (closeSiteSuppression.clearIfCurrent(token)) {
+                    suppressShieldUntilElapsedMs = 0L
+                }
             }
-        }, CLOSE_SITE_BACK_DELAY_MS)
+        }
+        closeSiteBackRunnable = backRunnable
+        mainHandler.postDelayed(backRunnable, CLOSE_SITE_BACK_DELAY_MS)
     }
 
     private fun launchShield(blockedPkg: String, blockedName: String) {
+        val allowance = ScreenAllowanceStore.getInstance(this)
+        val stillAllowedToLaunch = shouldLaunchAppShield(
+            blockedPkg = blockedPkg,
+            currentForegroundPkg = currentForegroundPackage,
+            isBlockedRuleActive = blockedApps.containsKey(blockedPkg),
+            canOpenBlockedNow = allowance.canOpenBlockedAppNow(),
+            isDeviceAwakeAndUnlocked = isDeviceAwakeAndUnlocked()
+        )
+        if (!stillAllowedToLaunch) return
+
         val now = clock.elapsedRealtimeMillis()
-        synchronized(shieldLock) {
-            if (blockedPkg == lastShieldPackage && now - lastShieldLaunchAt < 750L) return
-            lastShieldLaunchAt = now
-            lastShieldPackage = blockedPkg
-        }
+        if (!shieldLaunchTracker.tryBeginLaunch(blockedPkg, now)) return
 
         val intent = Intent(this, BlockShieldActivity::class.java).apply {
             addFlags(
@@ -779,10 +905,30 @@ class MonoliteBlockerService : AccessibilityService() {
             putExtra(BlockShieldActivity.EXTRA_BLOCKED_PACKAGE, blockedPkg)
             putExtra(BlockShieldActivity.EXTRA_IS_WEBSITE, false)
         }
-        runCatching { startActivity(intent) }
+        val launched = try {
+            startActivity(intent)
+            true
+        } catch (err: Throwable) {
+            Log.w(TAG, "Failed to launch app shield for $blockedPkg; scheduling retry backoff", err)
+            false
+        }
+        shieldLaunchTracker.completeLaunch(blockedPkg, clock.elapsedRealtimeMillis(), launched)
     }
 
     private fun launchWebsiteShieldInternal(domain: String, browserPackage: String? = lastForegroundBrowser): Boolean {
+        val expectedBrowser = browserPackage?.takeIf { it.isNotBlank() }
+        val allowance = ScreenAllowanceStore.getInstance(this)
+        if (expectedBrowser != null && !shouldLaunchWebsiteShield(
+                expectedBrowserPkg = expectedBrowser,
+                currentForegroundPkg = currentForegroundPackage,
+                isDeviceAwakeAndUnlocked = isDeviceAwakeAndUnlocked(),
+                suppressUntilElapsedMs = suppressShieldUntilElapsedMs,
+                nowElapsedMs = clock.elapsedRealtimeMillis(),
+                canOpenBlockedNow = allowance.canOpenBlockedAppNow()
+            )
+        ) {
+            return false
+        }
         val intent = Intent(this, BlockShieldActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -793,11 +939,15 @@ class MonoliteBlockerService : AccessibilityService() {
             putExtra(BlockShieldActivity.EXTRA_BLOCKED_APP_NAME, domain)
             putExtra(BlockShieldActivity.EXTRA_BLOCKED_PACKAGE, domain)
             putExtra(BlockShieldActivity.EXTRA_IS_WEBSITE, true)
-            if (!browserPackage.isNullOrBlank()) {
-                putExtra(BlockShieldActivity.EXTRA_BROWSER_PACKAGE, browserPackage)
+            if (expectedBrowser != null) {
+                putExtra(BlockShieldActivity.EXTRA_BROWSER_PACKAGE, expectedBrowser)
             }
         }
-        return runCatching { startActivity(intent) }.isSuccess
+        return runCatching {
+            startActivity(intent)
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to launch website shield for $domain", err)
+        }.isSuccess
     }
 
     @Suppress("DEPRECATION")
@@ -808,11 +958,78 @@ class MonoliteBlockerService : AccessibilityService() {
     }
 
     companion object {
+        private const val TAG = "MonoliteBlockerSvc"
         private const val CONTENT_EVENT_THROTTLE_MS = 250L
         private const val WEBSITE_CHECK_INTERVAL_MS = 1_000L
         private const val CLOSE_SITE_BACK_DELAY_MS = 180L
         private const val CLOSE_SITE_VERIFY_DELAY_MS = 380L
         private const val CLOSE_SITE_SUPPRESS_MS = 1_800L
+        internal const val SHIELD_COOLDOWN_MS = 750L
+        internal const val FAILED_LAUNCH_RETRY_BACKOFF_MS = 1_500L
+        internal const val IME_REFRESH_INTERVAL_MS = 60_000L
+        internal const val BROWSER_REFRESH_INTERVAL_MS = 120_000L
+        internal const val REFRESH_RETRY_BACKOFF_MS = 5_000L
+        internal const val OBSERVER_RETRY_BASE_DELAY_MS = 500L
+        internal const val OBSERVER_RETRY_MAX_DELAY_MS = 30_000L
+
+        internal fun shouldLaunchAppShield(
+            blockedPkg: String,
+            currentForegroundPkg: String?,
+            isBlockedRuleActive: Boolean,
+            canOpenBlockedNow: Boolean,
+            isDeviceAwakeAndUnlocked: Boolean
+        ): Boolean {
+            return blockedPkg.isNotBlank() &&
+                currentForegroundPkg == blockedPkg &&
+                isBlockedRuleActive &&
+                !canOpenBlockedNow &&
+                isDeviceAwakeAndUnlocked
+        }
+
+        internal fun shouldLaunchWebsiteShield(
+            expectedBrowserPkg: String,
+            currentForegroundPkg: String?,
+            isDeviceAwakeAndUnlocked: Boolean,
+            suppressUntilElapsedMs: Long,
+            nowElapsedMs: Long,
+            canOpenBlockedNow: Boolean
+        ): Boolean {
+            return expectedBrowserPkg.isNotBlank() &&
+                currentForegroundPkg == expectedBrowserPkg &&
+                isDeviceAwakeAndUnlocked &&
+                nowElapsedMs >= suppressUntilElapsedMs &&
+                !canOpenBlockedNow
+        }
+
+        /**
+         * Wraps a Room observation Flow with controlled exponential backoff recovery so transient
+         * database exceptions never silently kill app- or website-blocking rule streams.
+         * CancellationException always propagates immediately.
+         */
+        internal fun <T> observeWithRecovery(
+            tag: String,
+            flowProvider: () -> Flow<T>,
+            baseDelayMs: Long = OBSERVER_RETRY_BASE_DELAY_MS,
+            maxDelayMs: Long = OBSERVER_RETRY_MAX_DELAY_MS,
+            onError: (Throwable, Long, Int) -> Unit = { err, backoffMs, attempt ->
+                Log.w(TAG, "Observer '$tag' failed (attempt=$attempt); retrying in ${backoffMs}ms", err)
+            }
+        ): Flow<T> {
+            var attempt = 0
+            return flow<T> {
+                emitAll(
+                    flowProvider().onEach { attempt = 0 }
+                )
+            }.retryWhen { cause, _ ->
+                if (cause is CancellationException) return@retryWhen false
+                attempt = (attempt + 1).coerceAtLeast(1)
+                val shift = (attempt - 1).coerceAtMost(10)
+                val backoffMs = (baseDelayMs * (1L shl shift)).coerceAtMost(maxDelayMs)
+                onError(cause, backoffMs, attempt)
+                delay(backoffMs)
+                true
+            }
+        }
 
         @Volatile
         private var activeServiceInstance: MonoliteBlockerService? = null
@@ -824,9 +1041,7 @@ class MonoliteBlockerService : AccessibilityService() {
             val service = activeServiceInstance ?: return
             if (!packageName.isNullOrBlank()) {
                 service.currentForegroundPackage = packageName
-                synchronized(service.shieldLock) {
-                    service.lastShieldPackage = null
-                }
+                service.shieldLaunchTracker.clearAll()
                 service.tickerWakeChannel.trySend(Unit)
             }
         }
@@ -838,14 +1053,14 @@ class MonoliteBlockerService : AccessibilityService() {
                 service.currentForegroundPackage = resolvedBrowser
                 service.lastForegroundBrowser = resolvedBrowser
             }
+            service.closeSiteSuppression.cancelAll()
+            service.cancelPendingCloseSiteCallbacks()
             service.suppressShieldUntilElapsedMs = 0L
             service.websiteTimerController.onWebsiteSessionStarted(resolvedBrowser, domain)
             if (service::websiteEngine.isInitialized) {
                 service.websiteEngine.markWebsiteUnlockedTemporarily(domain)
             }
-            synchronized(service.shieldLock) {
-                service.lastShieldPackage = null
-            }
+            service.shieldLaunchTracker.clearAll()
             service.tickerWakeChannel.trySend(Unit)
         }
 
@@ -857,9 +1072,7 @@ class MonoliteBlockerService : AccessibilityService() {
 
         fun clearShieldCooldown() {
             val service = activeServiceInstance ?: return
-            synchronized(service.shieldLock) {
-                service.lastShieldPackage = null
-            }
+            service.shieldLaunchTracker.clearAll()
             if (service::websiteEngine.isInitialized) {
                 service.websiteEngine.clearShieldCooldown()
             }
@@ -947,20 +1160,182 @@ class MonoliteBlockerService : AccessibilityService() {
         )
 
         fun isAccessibilityServiceEnabled(context: Context): Boolean {
-            val expectedComponent = ComponentName(context, MonoliteBlockerService::class.java)
-            val enabledServices = Settings.Secure.getString(
-                context.contentResolver,
-                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-            ) ?: return false
-            val splitter = TextUtils.SimpleStringSplitter(':')
-            splitter.setString(enabledServices)
-            while (splitter.hasNext()) {
-                val component = ComponentName.unflattenFromString(splitter.next())
-                if (component == expectedComponent) {
-                    return true
+            return try {
+                val expectedComponent = ComponentName(context, MonoliteBlockerService::class.java)
+                val enabledServices = Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ) ?: return false
+                val splitter = TextUtils.SimpleStringSplitter(':')
+                splitter.setString(enabledServices)
+                while (splitter.hasNext()) {
+                    val component = ComponentName.unflattenFromString(splitter.next())
+                    if (component == expectedComponent) {
+                        return true
+                    }
+                }
+                false
+            } catch (err: SecurityException) {
+                Log.w(TAG, "Unable to read enabled accessibility services due to SecurityException", err)
+                false
+            } catch (err: RuntimeException) {
+                Log.w(TAG, "Unable to inspect enabled accessibility services", err)
+                false
+            }
+        }
+    }
+
+    /**
+     * Tracks app-shield launch cooldown strictly after successful launches while keeping a brief
+     * backoff on failed attempts to prevent rapid startActivity() failure loops (#6).
+     */
+    internal class ShieldLaunchTracker(
+        private val successCooldownMs: Long = SHIELD_COOLDOWN_MS,
+        private val failureBackoffMs: Long = FAILED_LAUNCH_RETRY_BACKOFF_MS
+    ) {
+        private val lock = Any()
+        private var inFlightPackage: String? = null
+        var lastShieldPackage: String? = null
+            private set
+        var lastShieldLaunchAt: Long = 0L
+            private set
+        var lastFailedPackage: String? = null
+            private set
+        var lastFailedAt: Long = 0L
+            private set
+
+        fun tryBeginLaunch(pkg: String, nowElapsedMs: Long): Boolean {
+            synchronized(lock) {
+                if (inFlightPackage == pkg) return false
+                if (pkg == lastShieldPackage && nowElapsedMs - lastShieldLaunchAt < successCooldownMs) {
+                    return false
+                }
+                if (pkg == lastFailedPackage && nowElapsedMs - lastFailedAt < failureBackoffMs) {
+                    return false
+                }
+                inFlightPackage = pkg
+                return true
+            }
+        }
+
+        fun completeLaunch(pkg: String, completedAtElapsedMs: Long, succeeded: Boolean) {
+            synchronized(lock) {
+                if (inFlightPackage == pkg) {
+                    inFlightPackage = null
+                }
+                if (succeeded) {
+                    lastShieldPackage = pkg
+                    lastShieldLaunchAt = completedAtElapsedMs
+                    lastFailedPackage = null
+                    lastFailedAt = 0L
+                } else {
+                    lastFailedPackage = pkg
+                    lastFailedAt = completedAtElapsedMs
                 }
             }
-            return false
+        }
+
+        fun clearForPackageSwitch(newPkg: String) {
+            synchronized(lock) {
+                if (newPkg != lastShieldPackage) {
+                    lastShieldPackage = null
+                }
+                if (newPkg != lastFailedPackage) {
+                    lastFailedPackage = null
+                    lastFailedAt = 0L
+                }
+            }
+        }
+
+        fun clearAll() {
+            synchronized(lock) {
+                lastShieldPackage = null
+                lastShieldLaunchAt = 0L
+                lastFailedPackage = null
+                lastFailedAt = 0L
+            }
+        }
+    }
+
+    /**
+     * Token-guarded suppression state so earlier Close site callbacks cannot clear
+     * suppression while a newer close operation is still pending (#7).
+     */
+    internal class CloseSiteSuppressionState {
+        private val lock = Any()
+        private var activeToken: Long = 0L
+        @Volatile
+        var suppressUntilElapsedMs: Long = 0L
+            private set
+
+        fun beginClose(nowElapsedMs: Long, suppressDurationMs: Long): Long {
+            synchronized(lock) {
+                val nextToken = activeToken + 1L
+                activeToken = nextToken
+                suppressUntilElapsedMs = nowElapsedMs + suppressDurationMs
+                return nextToken
+            }
+        }
+
+        fun isCurrentToken(token: Long): Boolean = synchronized(lock) { token == activeToken && token > 0L }
+
+        fun clearIfCurrent(token: Long): Boolean {
+            synchronized(lock) {
+                if (token != activeToken) return false
+                suppressUntilElapsedMs = 0L
+                return true
+            }
+        }
+
+        fun cancelAll() {
+            synchronized(lock) {
+                activeToken += 1L
+                suppressUntilElapsedMs = 0L
+            }
+        }
+    }
+
+    /**
+     * Updates success timestamp only when refresh succeeds; failed attempts use a shorter
+     * retry backoff instead of silently suppressing refreshes for the full interval (#8).
+     */
+    internal class RefreshThrottleState(
+        private val successIntervalMs: Long,
+        private val failureBackoffMs: Long
+    ) {
+        private val lock = Any()
+        private var inFlight: Boolean = false
+        var lastSuccessAtMs: Long = 0L
+            private set
+        var lastFailureAtMs: Long = 0L
+            private set
+
+        fun tryStart(nowElapsedMs: Long, force: Boolean = false): Boolean {
+            synchronized(lock) {
+                if (inFlight) return false
+                if (!force) {
+                    if (lastSuccessAtMs > 0L && nowElapsedMs - lastSuccessAtMs < successIntervalMs) {
+                        return false
+                    }
+                    if (lastFailureAtMs > 0L && nowElapsedMs - lastFailureAtMs < failureBackoffMs) {
+                        return false
+                    }
+                }
+                inFlight = true
+                return true
+            }
+        }
+
+        fun finish(nowElapsedMs: Long, succeeded: Boolean) {
+            synchronized(lock) {
+                inFlight = false
+                if (succeeded) {
+                    lastSuccessAtMs = nowElapsedMs
+                    lastFailureAtMs = 0L
+                } else {
+                    lastFailureAtMs = nowElapsedMs
+                }
+            }
         }
     }
 }

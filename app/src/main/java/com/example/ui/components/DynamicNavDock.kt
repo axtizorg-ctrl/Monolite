@@ -1021,8 +1021,9 @@ fun TabBarStudioDialog(
                                     )
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        if (selectedMoreRoute != null) {
-                                            onUpdateConfig(dockConfig.swapPinnedWithMore(dest.route, selectedMoreRoute!!))
+                                        val pendingMore = selectedMoreRoute
+                                        if (pendingMore != null) {
+                                            onUpdateConfig(dockConfig.swapPinnedWithMore(dest.route, pendingMore))
                                             selectedMoreRoute = null
                                             selectedPinnedRoute = null
                                         } else {
@@ -1147,8 +1148,9 @@ fun TabBarStudioDialog(
                                     )
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        if (selectedMoreRoute != null) {
-                                            onUpdateConfig(dockConfig.swapPinnedWithMore(dest.route, selectedMoreRoute!!))
+                                        val pendingMore = selectedMoreRoute
+                                        if (pendingMore != null) {
+                                            onUpdateConfig(dockConfig.swapPinnedWithMore(dest.route, pendingMore))
                                             selectedMoreRoute = null
                                             selectedPinnedRoute = null
                                         } else {
@@ -1271,8 +1273,9 @@ fun TabBarStudioDialog(
                                     )
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        if (selectedPinnedRoute != null) {
-                                            onUpdateConfig(dockConfig.swapPinnedWithMore(selectedPinnedRoute!!, dest.route))
+                                        val pendingPinned = selectedPinnedRoute
+                                        if (pendingPinned != null) {
+                                            onUpdateConfig(dockConfig.swapPinnedWithMore(pendingPinned, dest.route))
                                             selectedPinnedRoute = null
                                             selectedMoreRoute = null
                                         } else {

@@ -304,6 +304,7 @@ class ScreenAllowanceStore(
      */
     @Synchronized
     fun grantFocusReward(actualFocusedSeconds: Long): Long {
+        if (actualFocusedSeconds <= 0L) return 0L
         val current = readSnapshot()
         val granted = ScreenAllowanceMath.computeGrantedUnlockSeconds(
             actualFocusedSeconds = actualFocusedSeconds,

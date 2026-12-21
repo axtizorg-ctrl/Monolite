@@ -3,6 +3,7 @@ package com.example.blocker
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -74,6 +75,7 @@ import com.example.ui.theme.ObsidianVoid
 import com.example.ui.theme.PureLumen
 import com.example.ui.theme.SilverText
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 class BlockShieldActivity : ComponentActivity() {
@@ -89,6 +91,9 @@ class BlockShieldActivity : ComponentActivity() {
     private var blockedPackageState by mutableStateOf<String?>(null)
     private var isWebsiteState by mutableStateOf(false)
     private var browserPackageState by mutableStateOf<String?>(null)
+    private val spendInFlight = AtomicBoolean(false)
+    private var isSpendingState by mutableStateOf(false)
+    private var spendErrorState by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -185,6 +190,28 @@ class BlockShieldActivity : ComponentActivity() {
                         )
 
                         Spacer(modifier = Modifier.height(14.dp))
+
+                        val spendError = spendErrorState
+                        if (spendError != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 12.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(ObsidianElevated)
+                                    .border(1.dp, PureLumen.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                                    .testTag("shield_spend_error_banner")
+                            ) {
+                                Text(
+                                    text = spendError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PureLumen,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
 
                         if (!allowance.isFocusSessionActive && bankedSeconds > 0L) {
                             Column(
@@ -308,22 +335,15 @@ class BlockShieldActivity : ComponentActivity() {
                                     )
 
                                     MonolitePillButton(
-                                        text = "Spend ${formatCompactDuration(safeSpendSecs)} on $blockedAppName",
+                                        text = if (isSpendingState) {
+                                            "Unlocking $blockedAppName..."
+                                        } else {
+                                            "Spend ${formatCompactDuration(safeSpendSecs)} on $blockedAppName"
+                                        },
                                         filled = true,
+                                        enabled = !isSpendingState,
                                         onClick = {
-                                            val spent = allowanceStore.spendFromBank(safeSpendSecs)
-                                            if (spent > 0L) {
-                                                if (isWebsiteState) {
-                                                    blockedPackageState?.let { allowanceStore.recordBlockedWebsiteAccess(it) }
-                                                    MonoliteBlockerService.markWebsiteUnlockedTemporarily(
-                                                        blockedPackageState,
-                                                        browserPackageState
-                                                    )
-                                                } else {
-                                                    MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
-                                                }
-                                            }
-                                            finish()
+                                            attemptSpendFromBank(allowanceStore, safeSpendSecs)
                                         },
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -387,22 +407,15 @@ class BlockShieldActivity : ComponentActivity() {
 
                                     val chosenSecs = selectedSpendSecs.coerceIn(1L, bankedSeconds)
                                     MonolitePillButton(
-                                        text = "Spend ${chosenSecs}s on $blockedAppName",
+                                        text = if (isSpendingState) {
+                                            "Unlocking $blockedAppName..."
+                                        } else {
+                                            "Spend ${chosenSecs}s on $blockedAppName"
+                                        },
                                         filled = true,
+                                        enabled = !isSpendingState,
                                         onClick = {
-                                            val spent = allowanceStore.spendFromBank(chosenSecs)
-                                            if (spent > 0L) {
-                                                if (isWebsiteState) {
-                                                    blockedPackageState?.let { allowanceStore.recordBlockedWebsiteAccess(it) }
-                                                    MonoliteBlockerService.markWebsiteUnlockedTemporarily(
-                                                        blockedPackageState,
-                                                        browserPackageState
-                                                    )
-                                                } else {
-                                                    MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
-                                                }
-                                            }
-                                            finish()
+                                            attemptSpendFromBank(allowanceStore, chosenSecs)
                                         },
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -446,7 +459,10 @@ class BlockShieldActivity : ComponentActivity() {
                                     )
                                     putExtra(EXTRA_OPEN_FOCUS, true)
                                 }
-                                startActivity(launch)
+                                runCatching { startActivity(launch) }
+                                    .onFailure { err ->
+                                        Log.w("BlockShieldActivity", "Failed to open MainActivity focus screen", err)
+                                    }
                                 finish()
                             },
                             modifier = Modifier
@@ -490,6 +506,9 @@ class BlockShieldActivity : ComponentActivity() {
         blockedPackageState = intent.getStringExtra(EXTRA_BLOCKED_PACKAGE)
         isWebsiteState = intent.getBooleanExtra(EXTRA_IS_WEBSITE, false)
         browserPackageState = intent.getStringExtra(EXTRA_BROWSER_PACKAGE)
+        spendInFlight.set(false)
+        isSpendingState = false
+        spendErrorState = null
         val store = ScreenAllowanceStore.getInstance(this)
         store.refreshState()
         syncPomodoroAndAllowance(store)
@@ -519,12 +538,58 @@ class BlockShieldActivity : ComponentActivity() {
             addCategory(Intent.CATEGORY_HOME)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
-        startActivity(homeIntent)
+        runCatching { startActivity(homeIntent) }
+            .onFailure { err ->
+                Log.w("BlockShieldActivity", "Failed to launch home screen intent", err)
+            }
         if (removeTask) {
             finishAndRemoveTask()
         } else {
             finish()
         }
+    }
+
+    internal fun attemptSpendFromBank(allowanceStore: ScreenAllowanceStore, requestedSeconds: Long): Boolean {
+        if (!spendInFlight.compareAndSet(false, true)) {
+            return false
+        }
+        isSpendingState = true
+        spendErrorState = null
+
+        val spent = runCatching {
+            allowanceStore.spendFromBank(requestedSeconds)
+        }.getOrElse {
+            0L
+        }
+
+        if (spent > 0L) {
+            if (isWebsiteState) {
+                blockedPackageState?.let { allowanceStore.recordBlockedWebsiteAccess(it) }
+                MonoliteBlockerService.markWebsiteUnlockedTemporarily(
+                    blockedPackageState,
+                    browserPackageState
+                )
+            } else {
+                MonoliteBlockerService.markAppUnlockedInForeground(blockedPackageState)
+            }
+            finish()
+            return true
+        }
+
+        // Spend failed or was rejected (e.g., focus mode started, bank emptied, or storage write failed).
+        // Release the guard and surface a clear message instead of silently closing the shield.
+        val latest = allowanceStore.refreshState()
+        spendErrorState = when {
+            latest.isFocusSessionActive ->
+                "Focus session is active — apps stay locked until your timer ends."
+            latest.bankedVaultSeconds <= 0L ->
+                "No stacked screentime remaining to spend."
+            else ->
+                "Could not spend screentime right now. Please try again."
+        }
+        isSpendingState = false
+        spendInFlight.set(false)
+        return false
     }
 
     private fun syncPomodoroAndAllowance(allowanceStore: ScreenAllowanceStore) {

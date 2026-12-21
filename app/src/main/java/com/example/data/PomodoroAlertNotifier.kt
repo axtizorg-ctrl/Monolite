@@ -78,6 +78,31 @@ object PomodoroAlertNotifier {
     private const val KEY_SOUND_MODE = "alarm_sound_mode"
     private const val KEY_CUSTOM_URI = "alarm_custom_uri"
     private const val KEY_CUSTOM_TITLE = "alarm_custom_title"
+    private const val KEY_ACTIVE_ALARM_ACTIVE = "active_alarm_is_active"
+    private const val KEY_ACTIVE_ALARM_IS_BREAK = "active_alarm_is_break"
+    private const val KEY_ACTIVE_ALARM_TITLE = "active_alarm_title"
+    private const val KEY_ACTIVE_ALARM_BODY = "active_alarm_body"
+    private const val KEY_ACTIVE_ALARM_COMPLETED_TITLE = "active_alarm_completed_title"
+    private const val KEY_ACTIVE_ALARM_FOCUSED_MINS = "active_alarm_focused_mins"
+    private const val KEY_ACTIVE_ALARM_GRANTED_SECS = "active_alarm_granted_secs"
+    private const val KEY_ACTIVE_ALARM_REST_MINS = "active_alarm_rest_mins"
+    private const val KEY_ACTIVE_ALARM_SKIPPED_APPS = "active_alarm_skipped_apps"
+    private const val KEY_ACTIVE_ALARM_NOISE_STOPPED = "active_alarm_noise_stopped"
+    private const val KEY_ACTIVE_ALARM_TRIGGERED_AT = "active_alarm_triggered_at"
+    private const val KEY_DISMISSED_TRIGGERED_AT = "active_alarm_dismissed_triggered_at"
+    private const val RECOVERY_NOTIFICATION_ID = 4112
+    internal const val MAX_PERSISTED_ALARM_AGE_MS = 24L * 60L * 60L * 1000L
+    internal const val EXTRA_HAS_ALARM_PAYLOAD = "extra_has_alarm_payload"
+    internal const val EXTRA_ALARM_IS_BREAK = "extra_alarm_is_break"
+    internal const val EXTRA_ALARM_TITLE = "extra_alarm_title"
+    internal const val EXTRA_ALARM_BODY = "extra_alarm_body"
+    internal const val EXTRA_ALARM_COMPLETED_TITLE = "extra_alarm_completed_title"
+    internal const val EXTRA_ALARM_FOCUSED_MINS = "extra_alarm_focused_mins"
+    internal const val EXTRA_ALARM_GRANTED_SECS = "extra_alarm_granted_secs"
+    internal const val EXTRA_ALARM_REST_MINS = "extra_alarm_rest_mins"
+    internal const val EXTRA_ALARM_SKIPPED_APPS = "extra_alarm_skipped_apps"
+    internal const val EXTRA_ALARM_NOISE_STOPPED = "extra_alarm_noise_stopped"
+    internal const val EXTRA_ALARM_TRIGGERED_AT = "extra_alarm_triggered_at"
     private const val MAX_ALARM_DURATION_MS = 180_000L
 
     private val chimeExecutor = Executors.newSingleThreadExecutor { r ->
@@ -110,6 +135,180 @@ object PomodoroAlertNotifier {
     fun getSoundPreference(context: Context): AlarmSoundPreference {
         ensurePrefsLoaded(context.applicationContext)
         return _soundPreference.value
+    }
+
+    internal fun writePayloadToIntent(intent: Intent, payload: PomodoroAlarmPayload) {
+        intent.putExtra(EXTRA_HAS_ALARM_PAYLOAD, true)
+        intent.putExtra(EXTRA_ALARM_IS_BREAK, payload.isBreakFinished)
+        intent.putExtra(EXTRA_ALARM_TITLE, payload.title)
+        intent.putExtra(EXTRA_ALARM_BODY, payload.body)
+        intent.putExtra(EXTRA_ALARM_COMPLETED_TITLE, payload.completedTitle)
+        intent.putExtra(EXTRA_ALARM_FOCUSED_MINS, payload.focusedMinutes)
+        intent.putExtra(EXTRA_ALARM_GRANTED_SECS, payload.grantedSeconds)
+        intent.putExtra(EXTRA_ALARM_REST_MINS, payload.restMinutes)
+        intent.putExtra(EXTRA_ALARM_SKIPPED_APPS, payload.skippedBlockedAppsDuringRest)
+        intent.putExtra(EXTRA_ALARM_NOISE_STOPPED, payload.noiseWasStopped)
+        intent.putExtra(EXTRA_ALARM_TRIGGERED_AT, payload.triggeredAtWallMs)
+    }
+
+    internal fun readPayloadFromIntent(
+        intent: Intent?,
+        nowWallMs: Long = SystemMonoliteClock.nowMillis()
+    ): PomodoroAlarmPayload? {
+        if (intent == null || !intent.getBooleanExtra(EXTRA_HAS_ALARM_PAYLOAD, false)) return null
+        val title = intent.getStringExtra(EXTRA_ALARM_TITLE)?.takeIf { it.isNotBlank() } ?: return null
+        val completedTitle = intent.getStringExtra(EXTRA_ALARM_COMPLETED_TITLE)?.takeIf { it.isNotBlank() } ?: return null
+        val triggeredAt = intent.getLongExtra(EXTRA_ALARM_TRIGGERED_AT, 0L)
+        if (triggeredAt <= 0L || nowWallMs - triggeredAt > MAX_PERSISTED_ALARM_AGE_MS) return null
+        return PomodoroAlarmPayload(
+            isBreakFinished = intent.getBooleanExtra(EXTRA_ALARM_IS_BREAK, false),
+            title = title,
+            body = intent.getStringExtra(EXTRA_ALARM_BODY).orEmpty().ifBlank { "Tap Accept to stop alarm." },
+            completedTitle = completedTitle,
+            focusedMinutes = intent.getIntExtra(EXTRA_ALARM_FOCUSED_MINS, 0).coerceAtLeast(0),
+            grantedSeconds = intent.getLongExtra(EXTRA_ALARM_GRANTED_SECS, 0L).coerceAtLeast(0L),
+            restMinutes = intent.getIntExtra(EXTRA_ALARM_REST_MINS, 5).coerceAtLeast(1),
+            skippedBlockedAppsDuringRest = intent.getBooleanExtra(EXTRA_ALARM_SKIPPED_APPS, true),
+            noiseWasStopped = intent.getBooleanExtra(EXTRA_ALARM_NOISE_STOPPED, false),
+            triggeredAtWallMs = triggeredAt
+        )
+    }
+
+    internal fun saveActiveAlarmPayload(context: Context, payload: PomodoroAlarmPayload) {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ACTIVE_ALARM_ACTIVE, true)
+            .putBoolean(KEY_ACTIVE_ALARM_IS_BREAK, payload.isBreakFinished)
+            .putString(KEY_ACTIVE_ALARM_TITLE, payload.title)
+            .putString(KEY_ACTIVE_ALARM_BODY, payload.body)
+            .putString(KEY_ACTIVE_ALARM_COMPLETED_TITLE, payload.completedTitle)
+            .putInt(KEY_ACTIVE_ALARM_FOCUSED_MINS, payload.focusedMinutes)
+            .putLong(KEY_ACTIVE_ALARM_GRANTED_SECS, payload.grantedSeconds)
+            .putInt(KEY_ACTIVE_ALARM_REST_MINS, payload.restMinutes)
+            .putBoolean(KEY_ACTIVE_ALARM_SKIPPED_APPS, payload.skippedBlockedAppsDuringRest)
+            .putBoolean(KEY_ACTIVE_ALARM_NOISE_STOPPED, payload.noiseWasStopped)
+            .putLong(KEY_ACTIVE_ALARM_TRIGGERED_AT, payload.triggeredAtWallMs)
+            .commit()
+    }
+
+    internal fun loadPersistedAlarmPayload(
+        context: Context,
+        nowWallMs: Long = SystemMonoliteClock.nowMillis()
+    ): PomodoroAlarmPayload? {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_ACTIVE_ALARM_ACTIVE, false)) return null
+        val title = prefs.getString(KEY_ACTIVE_ALARM_TITLE, null)?.takeIf { it.isNotBlank() } ?: return null
+        val completedTitle = prefs.getString(KEY_ACTIVE_ALARM_COMPLETED_TITLE, null)?.takeIf { it.isNotBlank() } ?: return null
+        val triggeredAt = prefs.getLong(KEY_ACTIVE_ALARM_TRIGGERED_AT, 0L)
+        if (triggeredAt <= 0L || nowWallMs - triggeredAt > MAX_PERSISTED_ALARM_AGE_MS) {
+            clearActiveAlarmPayload(context, triggeredAt)
+            return null
+        }
+        return PomodoroAlarmPayload(
+            isBreakFinished = prefs.getBoolean(KEY_ACTIVE_ALARM_IS_BREAK, false),
+            title = title,
+            body = prefs.getString(KEY_ACTIVE_ALARM_BODY, null).orEmpty().ifBlank { "Tap Accept to stop alarm." },
+            completedTitle = completedTitle,
+            focusedMinutes = prefs.getInt(KEY_ACTIVE_ALARM_FOCUSED_MINS, 0).coerceAtLeast(0),
+            grantedSeconds = prefs.getLong(KEY_ACTIVE_ALARM_GRANTED_SECS, 0L).coerceAtLeast(0L),
+            restMinutes = prefs.getInt(KEY_ACTIVE_ALARM_REST_MINS, 5).coerceAtLeast(1),
+            skippedBlockedAppsDuringRest = prefs.getBoolean(KEY_ACTIVE_ALARM_SKIPPED_APPS, true),
+            noiseWasStopped = prefs.getBoolean(KEY_ACTIVE_ALARM_NOISE_STOPPED, false),
+            triggeredAtWallMs = triggeredAt
+        )
+    }
+
+    internal fun clearActiveAlarmPayload(context: Context, dismissedTriggeredAtWallMs: Long = 0L) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val effectiveDismissed = if (dismissedTriggeredAtWallMs > 0L) {
+            dismissedTriggeredAtWallMs
+        } else {
+            prefs.getLong(KEY_ACTIVE_ALARM_TRIGGERED_AT, 0L)
+        }
+        prefs.edit()
+            .putBoolean(KEY_ACTIVE_ALARM_ACTIVE, false)
+            .remove(KEY_ACTIVE_ALARM_IS_BREAK)
+            .remove(KEY_ACTIVE_ALARM_TITLE)
+            .remove(KEY_ACTIVE_ALARM_BODY)
+            .remove(KEY_ACTIVE_ALARM_COMPLETED_TITLE)
+            .remove(KEY_ACTIVE_ALARM_FOCUSED_MINS)
+            .remove(KEY_ACTIVE_ALARM_GRANTED_SECS)
+            .remove(KEY_ACTIVE_ALARM_REST_MINS)
+            .remove(KEY_ACTIVE_ALARM_SKIPPED_APPS)
+            .remove(KEY_ACTIVE_ALARM_NOISE_STOPPED)
+            .remove(KEY_ACTIVE_ALARM_TRIGGERED_AT)
+            .apply {
+                if (effectiveDismissed > 0L) {
+                    putLong(KEY_DISMISSED_TRIGGERED_AT, effectiveDismissed)
+                }
+            }
+            .commit()
+    }
+
+    /**
+     * Resolves the alarm payload reliably across process death without displaying stale dismissed alarms (#21):
+     * 1. Live in-memory payload
+     * 2. Persisted active alarm payload (not dismissed and <= 24h old)
+     * 3. Validated Intent extras (only if not explicitly dismissed and <= 24h old)
+     */
+    fun resolveAlarmPayload(
+        context: Context,
+        intent: Intent?,
+        nowWallMs: Long = SystemMonoliteClock.nowMillis()
+    ): PomodoroAlarmPayload? {
+        _activeAlarmPayload.value?.let { return it }
+        loadPersistedAlarmPayload(context, nowWallMs)?.let { persisted ->
+            _activeAlarmPayload.value = persisted
+            return persisted
+        }
+        val fromIntent = readPayloadFromIntent(intent, nowWallMs) ?: return null
+        val dismissedAt = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_DISMISSED_TRIGGERED_AT, 0L)
+        if (dismissedAt > 0L && fromIntent.triggeredAtWallMs == dismissedAt) {
+            return null
+        }
+        return fromIntent
+    }
+
+    fun notifyCompletionNeedsManualRecovery(context: Context) {
+        val appContext = context.applicationContext
+        ensureChannel(appContext)
+        if (!hasNotificationPermission(appContext)) return
+        val tapIntent = Intent(appContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(BlockShieldActivity.EXTRA_OPEN_FOCUS, true)
+        }
+        val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val contentIntent = runCatching {
+            PendingIntent.getActivity(appContext, RECOVERY_NOTIFICATION_ID, tapIntent, piFlags)
+        }.getOrNull() ?: return
+        val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_monolite)
+            .setContentTitle("Timer finished — open Monolite")
+            .setContentText("Your completed Pomodoro is saved. Open Monolite to claim your reward.")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(contentIntent)
+            .build()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            try {
+                NotificationManagerCompat.from(appContext).notify(RECOVERY_NOTIFICATION_ID, notification)
+            } catch (_: SecurityException) {
+                // Permission revoked concurrently — safe no-op.
+            }
+        }
     }
 
     @Synchronized
@@ -234,34 +433,40 @@ object PomodoroAlertNotifier {
 
     fun canUseFullScreenIntentCompat(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return true
-        return nm.canUseFullScreenIntent()
+        return runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return@runCatching true
+            nm.canUseFullScreenIntent()
+        }.getOrDefault(false)
     }
 
     fun canScheduleExactAlarmsCompat(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
-        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return true
-        return am.canScheduleExactAlarms()
+        return runCatching {
+            val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return@runCatching true
+            am.canScheduleExactAlarms()
+        }.getOrDefault(false)
     }
 
     fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (nm.getNotificationChannel(CHANNEL_ID) != null) return
 
-        // Channel itself is silent because Monolite manages alarm audio & haptic loop directly
-        // after synchronously turning off white/brown noise, preventing dual-audio overlap.
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "Pomodoro Timer Alerts",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Lock-screen alarm & high-priority alert when a focus or rest timer finishes."
-            setSound(null, null)
-            enableVibration(false)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            // Channel itself is silent because Monolite manages alarm audio & haptic loop directly
+            // after synchronously turning off white/brown noise, preventing dual-audio overlap.
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Pomodoro Timer Alerts",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Lock-screen alarm & high-priority alert when a focus or rest timer finishes."
+                setSound(null, null)
+                enableVibration(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+            nm.createNotificationChannel(channel)
         }
-        nm.createNotificationChannel(channel)
     }
 
     fun hasNotificationPermission(context: Context): Boolean {
@@ -321,6 +526,7 @@ object PomodoroAlertNotifier {
             triggeredAtWallMs = SystemMonoliteClock.nowMillis()
         )
         _activeAlarmPayload.value = payload
+        saveActiveAlarmPayload(appContext, payload)
         _isAlarmRinging.value = true
         _isPreviewPlaying.value = false
 
@@ -332,28 +538,33 @@ object PomodoroAlertNotifier {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP
+            writePayloadToIntent(this, payload)
         }
         val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         } else {
             PendingIntent.FLAG_UPDATE_CURRENT
         }
-        val fullScreenPendingIntent = PendingIntent.getActivity(
-            appContext,
-            REQUEST_CODE_FULL_SCREEN,
-            alarmActivityIntent,
-            piFlags
-        )
+        val fullScreenPendingIntent = runCatching {
+            PendingIntent.getActivity(
+                appContext,
+                REQUEST_CODE_FULL_SCREEN,
+                alarmActivityIntent,
+                piFlags
+            )
+        }.getOrNull()
 
         val dismissIntent = Intent(appContext, PomodoroAlarmDismissReceiver::class.java).apply {
             action = PomodoroAlarmDismissReceiver.ACTION_DISMISS_ALARM
         }
-        val dismissPendingIntent = PendingIntent.getBroadcast(
-            appContext,
-            REQUEST_CODE_ACCEPT,
-            dismissIntent,
-            piFlags
-        )
+        val dismissPendingIntent = runCatching {
+            PendingIntent.getBroadcast(
+                appContext,
+                REQUEST_CODE_ACCEPT,
+                dismissIntent,
+                piFlags
+            )
+        }.getOrNull()
 
         val tapIntent = Intent(appContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -361,20 +572,24 @@ object PomodoroAlertNotifier {
                 Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(BlockShieldActivity.EXTRA_OPEN_FOCUS, true)
         }
-        val contentPendingIntent = PendingIntent.getActivity(
-            appContext,
-            NOTIFICATION_ID,
-            tapIntent,
-            piFlags
-        )
+        val contentPendingIntent = runCatching {
+            PendingIntent.getActivity(
+                appContext,
+                NOTIFICATION_ID,
+                tapIntent,
+                piFlags
+            )
+        }.getOrNull()
 
         // Bring up lock-screen alarm directly if locked/screen-off or already foregrounded;
         // Android also triggers fullScreenPendingIntent automatically via NotificationManager.
         val hasNotifPerm = hasNotificationPermission(appContext)
-        val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val keyguardManager = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-        val isInteractive = powerManager?.isInteractive ?: true
-        val isLocked = keyguardManager?.isKeyguardLocked ?: false
+        val isInteractive = runCatching {
+            (appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
+        }.getOrDefault(true)
+        val isLocked = runCatching {
+            (appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked ?: false
+        }.getOrDefault(false)
         var launchedActivity = false
         if (!isInteractive || isLocked || !hasNotifPerm) {
             launchedActivity = runCatching {
@@ -388,12 +603,13 @@ object PomodoroAlertNotifier {
                 alarmGeneration.incrementAndGet()
                 _isAlarmRinging.value = false
                 _activeAlarmPayload.value = null
+                clearActiveAlarmPayload(appContext, payload.triggeredAtWallMs)
                 stopAlarmAudioAndVibrator(appContext)
             }
             return
         }
 
-        val notification = NotificationCompat.Builder(appContext, CHANNEL_ID)
+        val notificationBuilder = NotificationCompat.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_monolite)
             .setContentTitle(title)
             .setContentText(body)
@@ -404,12 +620,18 @@ object PomodoroAlertNotifier {
             .setOngoing(true)
             .setAutoCancel(false)
             .setSilent(true)
-            .setContentIntent(fullScreenPendingIntent)
-            .setFullScreenIntent(fullScreenPendingIntent, true)
-            .setDeleteIntent(dismissPendingIntent)
-            .addAction(0, appContext.getString(R.string.alarm_accept), dismissPendingIntent)
-            .addAction(0, "Open Focus", contentPendingIntent)
-            .build()
+        fullScreenPendingIntent?.let {
+            notificationBuilder.setContentIntent(it)
+            notificationBuilder.setFullScreenIntent(it, true)
+        }
+        dismissPendingIntent?.let {
+            notificationBuilder.setDeleteIntent(it)
+            notificationBuilder.addAction(0, appContext.getString(R.string.alarm_accept), it)
+        }
+        contentPendingIntent?.let {
+            notificationBuilder.addAction(0, "Open Focus", it)
+        }
+        val notification = notificationBuilder.build()
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(
@@ -424,6 +646,7 @@ object PomodoroAlertNotifier {
                     alarmGeneration.incrementAndGet()
                     _isAlarmRinging.value = false
                     _activeAlarmPayload.value = null
+                    clearActiveAlarmPayload(appContext, payload.triggeredAtWallMs)
                     stopAlarmAudioAndVibrator(appContext)
                 }
             }
@@ -435,10 +658,12 @@ object PomodoroAlertNotifier {
      */
     fun acceptAndStopAlarm(context: Context) {
         val appContext = context.applicationContext
+        val previousTriggeredAt = _activeAlarmPayload.value?.triggeredAtWallMs ?: 0L
         alarmGeneration.incrementAndGet()
         _isAlarmRinging.value = false
         _isPreviewPlaying.value = false
         _activeAlarmPayload.value = null
+        clearActiveAlarmPayload(appContext, previousTriggeredAt)
 
         stopAlarmAudioAndVibrator(appContext)
         runCatching { WhiteNoisePlayer.getInstance(appContext).stop() }
@@ -517,11 +742,13 @@ object PomodoroAlertNotifier {
         context: Context,
         onAudioFinished: (() -> Unit)?
     ) {
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        val ringerMode = audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+        val ringerMode = runCatching {
+            (context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.ringerMode
+        }.getOrNull() ?: AudioManager.RINGER_MODE_NORMAL
         val interruptionFilter = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            nm?.currentInterruptionFilter ?: NotificationManager.INTERRUPTION_FILTER_ALL
+            runCatching {
+                (context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.currentInterruptionFilter
+            }.getOrNull() ?: NotificationManager.INTERRUPTION_FILTER_ALL
         } else {
             NotificationManager.INTERRUPTION_FILTER_ALL
         }
@@ -541,8 +768,10 @@ object PomodoroAlertNotifier {
                     timeoutScheduler.schedule(
                         {
                             if (alarmGeneration.get() == myGen) {
+                                val prevAt = _activeAlarmPayload.value?.triggeredAtWallMs ?: 0L
                                 _isAlarmRinging.value = false
                                 _activeAlarmPayload.value = null
+                                clearActiveAlarmPayload(appContext, prevAt)
                                 cancelVibration(appContext)
                                 runCatching {
                                     NotificationManagerCompat.from(appContext).cancel(NOTIFICATION_ID)
@@ -636,8 +865,10 @@ object PomodoroAlertNotifier {
                     abandonAlarmAudioFocus(appContext)
                     val elapsed = SystemMonoliteClock.elapsedRealtimeMillis() - startElapsed
                     if (elapsed >= MAX_ALARM_DURATION_MS) {
+                        val prevAt = _activeAlarmPayload.value?.triggeredAtWallMs ?: 0L
                         _isAlarmRinging.value = false
                         _activeAlarmPayload.value = null
+                        clearActiveAlarmPayload(appContext, prevAt)
                         cancelVibration(appContext)
                         runCatching { NotificationManagerCompat.from(appContext).cancel(NOTIFICATION_ID) }
                     } else {
@@ -646,8 +877,10 @@ object PomodoroAlertNotifier {
                             timeoutScheduler.schedule(
                                 {
                                     if (alarmGeneration.get() == myGen) {
+                                        val prevAt = _activeAlarmPayload.value?.triggeredAtWallMs ?: 0L
                                         _isAlarmRinging.value = false
                                         _activeAlarmPayload.value = null
+                                        clearActiveAlarmPayload(appContext, prevAt)
                                         cancelVibration(appContext)
                                         runCatching {
                                             NotificationManagerCompat.from(appContext).cancel(NOTIFICATION_ID)
@@ -867,8 +1100,8 @@ object PomodoroAlertNotifier {
     }
 
     private fun requestAlarmAudioFocus(context: Context) {
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return@runCatching
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(
@@ -890,8 +1123,8 @@ object PomodoroAlertNotifier {
     }
 
     private fun abandonAlarmAudioFocus(context: Context) {
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         runCatching {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return@runCatching
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 (alarmFocusReqRef.getAndSet(null) as? AudioFocusRequest)?.let { am.abandonAudioFocusRequest(it) }
             } else {
